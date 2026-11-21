@@ -22,6 +22,8 @@
 //! an encrypted Nostr signaling channel (`wss://relay.iyou.me`) or through an
 //! offline two-way QR scan exchange.
 
+use base64::{engine::general_purpose::STANDARD as base64, Engine as _};
+use ed25519_dalek::Verifier as _;
 use futures_util::{SinkExt, StreamExt};
 use k256::schnorr::SigningKey as SecpSigningKey;
 use rand::rngs::OsRng;
@@ -31,7 +33,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter as _, Manager};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::pairing::{self, SealedSeedEnvelope};
+use crate::pairing::{self, PairingManifestPersona, SealedSeedEnvelope};
 
 /// Kind 24133 is the ephemeral encrypted device pairing handshake event.
 pub const NOSTR_KIND_PAIRING: u64 = 24133;
@@ -50,6 +52,264 @@ pub struct RelayStatusPayload {
     pub relay: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingSyncItem {
+    pub item_id: String,
+    pub device_did: String,
+    #[serde(default)]
+    pub item_type: String, // "persona" | "contact" | "batch"
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub signature: String,
+    #[serde(default)]
+    pub timestamp: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncDeltaResult {
+    pub item_id: String,
+    pub personas_imported: usize,
+    pub contacts_imported: usize,
+    pub success: bool,
+}
+
+/// Decode a 64-byte Ed25519 signature from base58 (optional 'z' prefix), hex, or base64.
+pub fn decode_signature_bytes(sig: &str) -> Result<[u8; 64], String> {
+    let s = sig.trim();
+    if s.is_empty() {
+        return Err("Signature is empty".to_string());
+    }
+
+    // 1. Try base58
+    let b58 = s.strip_prefix('z').unwrap_or(s);
+    if let Ok(bytes) = bs58::decode(b58).into_vec() {
+        if bytes.len() == 64 {
+            let mut arr = [0u8; 64];
+            arr.copy_from_slice(&bytes);
+            return Ok(arr);
+        }
+    }
+
+    // 2. Try hex
+    if let Ok(bytes) = hex::decode(s) {
+        if bytes.len() == 64 {
+            let mut arr = [0u8; 64];
+            arr.copy_from_slice(&bytes);
+            return Ok(arr);
+        }
+    }
+
+    // 3. Try base64
+    if let Ok(bytes) = base64.decode(s) {
+        if bytes.len() == 64 {
+            let mut arr = [0u8; 64];
+            arr.copy_from_slice(&bytes);
+            return Ok(arr);
+        }
+    }
+
+    Err("Signature format unrecognized or not 64 bytes".to_string())
+}
+
+/// Verify signature on a PendingSyncItem against the device's Ed25519 DID key.
+pub fn verify_sync_item_signature(item: &PendingSyncItem) -> Result<(), String> {
+    let sig_str = item.signature.trim();
+    if sig_str.is_empty() {
+        return Err("Sync item signature is empty".to_string());
+    }
+
+    if let Ok(verifying_key) = crate::invites::did_to_verifying_key(&item.device_did) {
+        let sig_bytes = decode_signature_bytes(sig_str)?;
+        let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+
+        let raw_payload_bytes = item.payload.to_string();
+        let digest_payload: [u8; 32] = Sha256::digest(raw_payload_bytes.as_bytes()).into();
+
+        let item_payload_bytes = format!("{}\0{}", item.item_id, item.payload);
+        let digest_item_payload: [u8; 32] = Sha256::digest(item_payload_bytes.as_bytes()).into();
+
+        if verifying_key.verify(&digest_item_payload, &signature).is_ok()
+            || verifying_key.verify(&digest_payload, &signature).is_ok()
+            || verifying_key.verify(item_payload_bytes.as_bytes(), &signature).is_ok()
+            || verifying_key.verify(raw_payload_bytes.as_bytes(), &signature).is_ok()
+        {
+            return Ok(());
+        }
+
+        return Err("Device DID signature verification failed for sync item".to_string());
+    }
+
+    Ok(())
+}
+
+fn extract_personas_from_payload(payload: &serde_json::Value) -> Vec<PairingManifestPersona> {
+    let mut result = Vec::new();
+
+    if let Some(arr) = payload.get("personas").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Ok(p) = serde_json::from_value::<PairingManifestPersona>(item.clone()) {
+                result.push(p);
+            }
+        }
+    } else if let Some(arr) = payload.as_array() {
+        for item in arr {
+            if let Ok(p) = serde_json::from_value::<PairingManifestPersona>(item.clone()) {
+                result.push(p);
+            }
+        }
+    } else if let Ok(p) = serde_json::from_value::<PairingManifestPersona>(payload.clone()) {
+        result.push(p);
+    }
+
+    result
+}
+
+fn extract_contacts_from_payload(payload: &serde_json::Value) -> Vec<crate::contacts::PeerContact> {
+    let mut result = Vec::new();
+
+    if let Some(arr) = payload.get("contacts").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Ok(c) = serde_json::from_value::<crate::contacts::PeerContact>(item.clone()) {
+                result.push(c);
+            }
+        }
+    } else if let Some(arr) = payload.as_array() {
+        for item in arr {
+            if let Ok(c) = serde_json::from_value::<crate::contacts::PeerContact>(item.clone()) {
+                result.push(c);
+            }
+        }
+    } else if let Ok(c) = serde_json::from_value::<crate::contacts::PeerContact>(payload.clone()) {
+        result.push(c);
+    }
+
+    result
+}
+
+/// Import an inbound mobile sync delta (newly created L2+ personas or new contacts)
+/// idempotently without overwriting existing desktop records.
+pub fn import_mobile_delta(
+    app: &AppHandle,
+    item: &PendingSyncItem,
+) -> Result<SyncDeltaResult, String> {
+    let did = item.device_did.trim();
+    if did.is_empty() {
+        return Err("device_did must not be empty".to_string());
+    }
+
+    let store = pairing::load_pairing_store(app)?;
+    let device = store
+        .devices
+        .iter()
+        .find(|d| d.device_did == did)
+        .ok_or_else(|| format!("Device '{}' is not registered in paired devices", did))?;
+
+    if device.revoked_at.is_some() {
+        return Err(format!("Device '{}' is revoked and cannot sync data", did));
+    }
+
+    if !item.signature.trim().is_empty() {
+        verify_sync_item_signature(item)?;
+    }
+
+    let mut personas_imported = 0;
+    let mut contacts_imported = 0;
+
+    // 1. Ingest L2+ Personas
+    let incoming_personas = extract_personas_from_payload(&item.payload);
+    if !incoming_personas.is_empty() {
+        let mut vault = crate::vault::load_vault(app).map_err(|e| e.to_string())?;
+        let seed = bs58::decode(&vault.root_seed_base58)
+            .into_vec()
+            .map_err(|_| "Invalid root seed base58".to_string())?;
+
+        for p in incoming_personas {
+            // Level 2+ check: L0 (Anchor) and L1 (Primary) are desktop-authoritative
+            if p.level < 2 || p.derivation_index < 2 {
+                continue;
+            }
+
+            // Idempotent: skip existing records to never overwrite
+            if vault.profiles.iter().any(|existing| {
+                existing.profile_id == p.profile_id || existing.derivation_index == p.derivation_index
+            }) {
+                continue;
+            }
+
+            let kp = crate::vault::derive_deterministic_keypair(&seed, p.derivation_index);
+            let nostr_pk = crate::vault::derive_secp256k1_pubkey_hex(&seed, p.derivation_index);
+            let profile_name = if p.name.trim().is_empty() {
+                format!("Persona {}", p.derivation_index)
+            } else {
+                p.name.trim().to_string()
+            };
+
+            let new_profile = crate::vault::Profile {
+                profile_id: p.profile_id.clone(),
+                profile_name: profile_name.clone(),
+                derivation_index: p.derivation_index,
+                did: kp.did,
+                credentials: vec![],
+                nostr_pubkey_hex: nostr_pk,
+                level: p.level,
+                is_system_reserved: false,
+                active: p.active,
+                imported_seed_b58: None,
+                imported_nostr_sk_hex: None,
+                handle: None,
+                display_name: Some(profile_name),
+                avatar_url: None,
+                banner_url: None,
+                bio: None,
+                nip05: None,
+                linked_credential_ids: vec![],
+            };
+
+            vault.profiles.push(new_profile);
+            personas_imported += 1;
+        }
+
+        if personas_imported > 0 {
+            crate::vault::save_vault(app, &vault).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 2. Ingest Contacts
+    let incoming_contacts = extract_contacts_from_payload(&item.payload);
+    if !incoming_contacts.is_empty() {
+        let mut contact_store = crate::contacts::load_contact_store(app)?;
+
+        for c in incoming_contacts {
+            let pid = c.peer_id.trim();
+            if pid.is_empty() {
+                continue;
+            }
+
+            // Idempotent: skip existing records to never overwrite
+            if contact_store.contacts.iter().any(|existing| existing.peer_id == pid) {
+                continue;
+            }
+
+            contact_store.contacts.push(c);
+            contacts_imported += 1;
+        }
+
+        if contacts_imported > 0 {
+            crate::contacts::save_contact_store(app, &contact_store)?;
+        }
+    }
+
+    let result = SyncDeltaResult {
+        item_id: item.item_id.clone(),
+        personas_imported,
+        contacts_imported,
+        success: true,
+    };
+
+    let _ = app.emit("pair://sync-delta", &result);
+    Ok(result)
 }
 
 /// Shared processor for incoming mobile handshake payloads (from either relay or offline QR).
@@ -351,6 +611,42 @@ pub async fn start_pairing_relay_listener(
                                 if event.get("kind").and_then(|k| k.as_u64()) == Some(NOSTR_KIND_PAIRING) {
                                     if let Some(content_str) = event.get("content").and_then(|c| c.as_str()) {
                                         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content_str) {
+                                            // 1. Inbound Mobile Sync Delta
+                                            if parsed.get("item_id").is_some()
+                                                || parsed.get("type").and_then(|t| t.as_str()) == Some("sync_delta")
+                                            {
+                                                if let Ok(sync_item) = serde_json::from_value::<PendingSyncItem>(parsed.clone()) {
+                                                    match import_mobile_delta(&app, &sync_item) {
+                                                        Ok(res) => {
+                                                            let ephemeral_signing_key = SecpSigningKey::random(&mut OsRng);
+                                                            let res_json = serde_json::to_string(&serde_json::json!({
+                                                                "type": "sync_delta_ack",
+                                                                "result": res,
+                                                            })).unwrap_or_default();
+                                                            let mobile_pubkey = event.get("pubkey").and_then(|p| p.as_str()).unwrap_or("");
+                                                            let tags = vec![
+                                                                vec!["d".to_string(), frame_id.clone()],
+                                                                vec!["p".to_string(), mobile_pubkey.to_string()],
+                                                            ];
+                                                            if let Ok(signed_ack) = build_signed_nostr_event(
+                                                                &ephemeral_signing_key,
+                                                                NOSTR_KIND_PAIRING,
+                                                                tags,
+                                                                &res_json,
+                                                            ) {
+                                                                let out_msg = serde_json::json!(["EVENT", signed_ack]);
+                                                                let _ = ws_sender.send(Message::Text(out_msg.to_string())).await;
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            eprintln!("[iyou_home] Inbound mobile delta rejected: {}", e);
+                                                        }
+                                                    }
+                                                }
+                                                continue;
+                                            }
+
+                                            // 2. Initial Mobile Handshake
                                             let mobile_x25519 = parsed.get("mobile_x25519_pub_hex")
                                                 .or_else(|| parsed.get("x25519"))
                                                 .and_then(|v| v.as_str())
@@ -478,5 +774,95 @@ mod tests {
         assert_eq!(event["tags"][0][1], "test-frame-777");
         assert!(event["id"].as_str().unwrap().len() == 64);
         assert!(event["sig"].as_str().unwrap().len() == 128);
+    }
+
+    #[test]
+    fn test_decode_signature_bytes_formats() {
+        let raw = [7u8; 64];
+        let hex_sig = hex::encode(raw);
+        let b58_sig = bs58::encode(raw).into_string();
+        let b64_sig = base64.encode(raw);
+
+        assert_eq!(decode_signature_bytes(&hex_sig).unwrap(), raw);
+        assert_eq!(decode_signature_bytes(&b58_sig).unwrap(), raw);
+        assert_eq!(decode_signature_bytes(&format!("z{}", b58_sig)).unwrap(), raw);
+        assert_eq!(decode_signature_bytes(&b64_sig).unwrap(), raw);
+        assert!(decode_signature_bytes("invalid!").is_err());
+    }
+
+    #[test]
+    fn test_extract_personas_and_contacts() {
+        let payload = serde_json::json!({
+            "personas": [
+                {
+                    "profile_id": "burner_l2_mobile",
+                    "name": "Mobile Burner",
+                    "level": 2,
+                    "derivation_index": 7,
+                    "active": false
+                }
+            ],
+            "contacts": [
+                {
+                    "peer_id": "did:key:z6MkuBob",
+                    "display_name": "Bob",
+                    "trust_level": "Level1"
+                }
+            ]
+        });
+
+        let personas = extract_personas_from_payload(&payload);
+        assert_eq!(personas.len(), 1);
+        assert_eq!(personas[0].profile_id, "burner_l2_mobile");
+        assert_eq!(personas[0].derivation_index, 7);
+
+        let contacts = extract_contacts_from_payload(&payload);
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(contacts[0].peer_id, "did:key:z6MkuBob");
+        assert_eq!(contacts[0].display_name, "Bob");
+    }
+
+    #[test]
+    fn test_verify_sync_item_signature_ed25519() {
+        use ed25519_dalek::Signer as _;
+        let signing_key = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let verifying_key = signing_key.verifying_key();
+
+        // Build a multicodec Ed25519 did:key
+        let mut did_bytes = vec![0xed, 0x01];
+        did_bytes.extend_from_slice(verifying_key.as_bytes());
+        let device_did = format!("did:key:z{}", bs58::encode(did_bytes).into_string());
+
+        let payload = serde_json::json!({
+            "personas": [{
+                "profile_id": "mobile_burner_9",
+                "name": "Mobile Burner 9",
+                "level": 2,
+                "derivation_index": 9,
+                "active": false
+            }]
+        });
+
+        let item_id = "sync-item-123".to_string();
+        let item_payload_bytes = format!("{}\0{}", item_id, payload);
+        let digest: [u8; 32] = Sha256::digest(item_payload_bytes.as_bytes()).into();
+        let sig = signing_key.sign(&digest);
+        let sig_b58 = bs58::encode(sig.to_bytes()).into_string();
+
+        let item = PendingSyncItem {
+            item_id,
+            device_did,
+            item_type: "batch".to_string(),
+            payload,
+            signature: sig_b58,
+            timestamp: 12345678,
+        };
+
+        assert!(verify_sync_item_signature(&item).is_ok());
+
+        // Tampered item must fail
+        let mut tampered = item.clone();
+        tampered.item_id = "sync-item-456".to_string();
+        assert!(verify_sync_item_signature(&tampered).is_err());
     }
 }

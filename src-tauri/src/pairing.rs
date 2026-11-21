@@ -110,6 +110,55 @@ pub struct SealedSeedEnvelope {
     pub ciphertext_b64: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingManifestPersona {
+    pub profile_id: String,
+    pub name: String,
+    pub level: u8,
+    pub derivation_index: u32,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingManifestV2 {
+    pub ver: u8, // 2
+    pub root_seed_hex: String,
+    pub personas: Vec<PairingManifestPersona>,
+    pub contacts: Vec<serde_json::Value>,
+}
+
+/// Construct the v2 pairing manifest carrying the root seed, persona profiles,
+/// and local contact graph.
+pub fn build_pairing_manifest_v2(
+    vault_store: &crate::vault::VaultStore,
+    contact_store: &crate::contacts::ContactStore,
+) -> Result<PairingManifestV2, String> {
+    let seed = crate::vault::decode_root_seed(vault_store)?;
+    let personas = vault_store
+        .profiles
+        .iter()
+        .map(|p| PairingManifestPersona {
+            profile_id: p.profile_id.clone(),
+            name: p.profile_name.clone(),
+            level: p.level,
+            derivation_index: p.derivation_index,
+            active: p.active,
+        })
+        .collect();
+    let contacts = contact_store
+        .contacts
+        .iter()
+        .filter_map(|c| serde_json::to_value(c).ok())
+        .collect();
+
+    Ok(PairingManifestV2 {
+        ver: 2,
+        root_seed_hex: hex::encode(seed),
+        personas,
+        contacts,
+    })
+}
+
 // ---------- Helpers ----------
 
 fn unix_now() -> u64 {
@@ -399,7 +448,7 @@ pub fn seal_seed_frame(
     frame: &ActivePairFrame,
     mobile_x25519_pub_hex: &str,
     device_did: &str,
-    seed: &[u8],
+    payload: &[u8],
 ) -> Result<Vec<u8>, String> {
     let did = device_did.trim();
     if did.is_empty() {
@@ -424,7 +473,7 @@ pub fn seal_seed_frame(
         .encrypt(
             &gcm_nonce,
             aes_gcm::aead::Payload {
-                msg: seed,
+                msg: payload,
                 aad: aad.as_bytes(),
             },
         )
@@ -440,8 +489,9 @@ pub fn seal_seed_frame(
 }
 
 /// Consume a live frame, verify freshness + verification code, load the vault
-/// root seed and seal it for the mobile device's X25519 key. Seed memory is
-/// zeroized on drop; only the ciphertext envelope is returned.
+/// root seed, personas, and contacts, and seal the v2 manifest for the mobile
+/// device's X25519 key. Manifest memory is zeroized on drop; only the ciphertext
+/// envelope is returned.
 pub fn seal_seed_for_device(
     app: &AppHandle,
     state: &PairFrameState,
@@ -478,8 +528,12 @@ pub fn seal_seed_for_device(
     }
 
     let vault_store = vault::load_vault(app).map_err(|e| e.to_string())?;
-    let seed = Zeroizing::new(vault::decode_root_seed(&vault_store)?);
-    seal_seed_frame(&frame, mobile_x25519_pub_hex, device_did, &seed)
+    let contact_store = crate::contacts::load_contact_store(app).unwrap_or_default();
+    let manifest = build_pairing_manifest_v2(&vault_store, &contact_store)?;
+    let manifest_bytes = serde_json::to_vec(&manifest)
+        .map_err(|e| format!("Manifest serialization failed: {}", e))?;
+    let payload = Zeroizing::new(manifest_bytes);
+    seal_seed_frame(&frame, mobile_x25519_pub_hex, device_did, &payload)
 }
 
 /// Bind a mobile device DID to this vault and persist it. Re-pairing an
@@ -768,5 +822,127 @@ mod tests {
         // Pruning should leave exactly two live frames.
         let guard = state.frames.lock().unwrap();
         assert_eq!(guard.len(), 2);
+    }
+
+    #[test]
+    fn test_pairing_manifest_v2_sealing_roundtrip() {
+        let state = PairFrameState::default();
+        let resp = begin_pairing(&state).unwrap();
+        let guard = state.frames.lock().unwrap();
+        let frame = guard.get(&resp.frame_id).unwrap().clone_for_test();
+
+        let root_seed = [42u8; 32];
+        let root_seed_b58 = bs58::encode(root_seed).into_string();
+        let mock_vault = crate::vault::VaultStore {
+            root_seed_base58: root_seed_b58,
+            profiles: vec![
+                crate::vault::Profile {
+                    profile_id: "primary".to_string(),
+                    profile_name: "Primary Persona".to_string(),
+                    derivation_index: 1,
+                    did: "did:key:z6Mkprimary".to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "010203".to_string(),
+                    level: 1,
+                    is_system_reserved: false,
+                    active: true,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: Some("prime".to_string()),
+                    display_name: Some("Primary Persona".to_string()),
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: None,
+                    linked_credential_ids: vec![],
+                },
+                crate::vault::Profile {
+                    profile_id: "burner_custom_5".to_string(),
+                    profile_name: "Custom Burner 5".to_string(),
+                    derivation_index: 5,
+                    did: "did:key:z6Mkburner5".to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "050505".to_string(),
+                    level: 2,
+                    is_system_reserved: false,
+                    active: false,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: None,
+                    display_name: Some("Custom Burner 5".to_string()),
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: None,
+                    linked_credential_ids: vec![],
+                },
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+
+        let mock_contacts = crate::contacts::ContactStore {
+            contacts: vec![
+                crate::contacts::PeerContact {
+                    peer_id: "did:key:z6Mkpeer1".to_string(),
+                    display_name: "Alice Peer".to_string(),
+                    trust_level: crate::contacts::TrustLevel::Level1,
+                    disclosed_aliases: vec!["alice_sock".to_string()],
+                    attestation_receipt: None,
+                    badge: None,
+                    is_mutual: true,
+                    created_at: 1000,
+                    updated_at: 1000,
+                },
+            ],
+        };
+
+        let manifest = build_pairing_manifest_v2(&mock_vault, &mock_contacts).unwrap();
+        assert_eq!(manifest.ver, 2);
+        assert_eq!(manifest.root_seed_hex, hex::encode(root_seed));
+        assert_eq!(manifest.personas.len(), 2);
+        assert_eq!(manifest.personas[1].derivation_index, 5);
+        assert_eq!(manifest.personas[1].name, "Custom Burner 5");
+        assert_eq!(manifest.contacts.len(), 1);
+
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+
+        let mut mobile_bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut mobile_bytes);
+        let mobile_secret = StaticSecret::from(mobile_bytes);
+        let mobile_pub_hex = hex::encode(PublicKey::from(&mobile_secret).as_bytes());
+
+        let envelope_bytes =
+            seal_seed_frame(&frame, &mobile_pub_hex, "did:key:testcompanion", &manifest_bytes).unwrap();
+        let envelope: SealedSeedEnvelope = serde_json::from_slice(&envelope_bytes).unwrap();
+
+        // Decrypt on mobile side
+        let shared = mobile_secret.diffie_hellman(&pub_from_hex(&frame.ephemeral_pub_hex));
+        let hk = Hkdf::<Sha256>::new(Some(&frame.nonce[..]), shared.as_bytes());
+        let mut key = [0u8; 32];
+        hk.expand(PAIRING_HKDF_INFO, &mut key).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let iv = base64.decode(&envelope.iv_b64).unwrap();
+        let ct = base64.decode(&envelope.ciphertext_b64).unwrap();
+        let aad = format!("{}\0{}", "did:key:testcompanion", frame.frame_id);
+        let decrypted_bytes = cipher
+            .decrypt(
+                Nonce::from_slice(&iv),
+                Payload {
+                    msg: &ct,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .expect("decryption of manifest v2 must succeed");
+
+        let decrypted_manifest: PairingManifestV2 = serde_json::from_slice(&decrypted_bytes).unwrap();
+        assert_eq!(decrypted_manifest.ver, 2);
+        assert_eq!(decrypted_manifest.root_seed_hex, hex::encode(root_seed));
+        assert_eq!(decrypted_manifest.personas.len(), 2);
+        assert_eq!(decrypted_manifest.personas[1].derivation_index, 5);
+        assert_eq!(decrypted_manifest.contacts.len(), 1);
     }
 }

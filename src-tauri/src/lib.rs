@@ -3146,6 +3146,14 @@ fn pair_process_offline_response(
 }
 
 #[tauri::command]
+fn pair_import_mobile_delta(
+    app: AppHandle,
+    item: pairing_transport::PendingSyncItem,
+) -> Result<pairing_transport::SyncDeltaResult, String> {
+    pairing_transport::import_mobile_delta(&app, &item)
+}
+
+#[tauri::command]
 fn pair_seal_seed_for_device(
     app: AppHandle,
     state: State<'_, pairing::PairFrameState>,
@@ -4275,6 +4283,7 @@ pub fn run() {
             pair_begin,
             pair_cancel,
             pair_process_offline_response,
+            pair_import_mobile_delta,
             pair_seal_seed_for_device,
             pair_confirm,
             pair_list_devices,
