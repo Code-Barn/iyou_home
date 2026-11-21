@@ -19,12 +19,10 @@ import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { Profile, TlsStatus, UpdateMetadata, UpdatePreferences } from "../lib/types";
+import { Profile, UpdateMetadata, UpdatePreferences, EnclaveStatusPayload } from "../lib/types";
 import QuickDispatchModal from "./QuickDispatchModal";
 import UpdateVettingModal from "./updater/UpdateVettingModal";
 import pkg from "../../package.json";
-
-type ServiceStatus = "running" | "stopped" | "starting";
 
 interface GlobalStatusBarProps {
   onNavigateEnclave: () => void;
@@ -42,31 +40,20 @@ export default function GlobalStatusBar({
   onNavigateEnclave,
   activeProfile: propActiveProfile,
 }: GlobalStatusBarProps) {
-  const [statuses, setStatuses] = useState<Record<string, ServiceStatus>>({});
   const [localActiveProfile, setLocalActiveProfile] = useState<Profile | null>(null);
   const activeProfile = propActiveProfile !== undefined ? propActiveProfile : localActiveProfile;
   const [copiedDid, setCopiedDid] = useState(false);
-  const [lastSyncedAt, setLastSyncedAt] = useState<number>(0);
   const [isDispatchOpen, setIsDispatchOpen] = useState(false);
 
   // Update check states
   const [availableUpdate, setAvailableUpdate] = useState<UpdateMetadata | null>(null);
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
-  const [tlsStatus, setTlsStatus] = useState<TlsStatus | null>(null);
+  const [enclaveStatus, setEnclaveStatus] = useState<EnclaveStatusPayload | null>(null);
 
-  const pollStatuses = useCallback(async () => {
+  const loadEnclaveStatus = useCallback(async () => {
     try {
-      const s = await invoke<Record<string, ServiceStatus>>("get_service_statuses");
-      setStatuses(s);
-    } catch {
-      // silent — status bar is best-effort
-    }
-  }, []);
-
-  const loadTlsStatus = useCallback(async () => {
-    try {
-      const status = await invoke<TlsStatus>("get_tls_status");
-      setTlsStatus(status);
+      const s = await invoke<EnclaveStatusPayload>("get_enclave_status");
+      setEnclaveStatus(s);
     } catch {
       // silent
     }
@@ -101,14 +88,14 @@ export default function GlobalStatusBar({
     }
   }, [propActiveProfile]);
 
-  const loadSyncStatus = useCallback(async () => {
+  const handleLockEnclave = async () => {
     try {
-      const s = await invoke<{ last_synced_at: number }>("get_sync_status");
-      setLastSyncedAt(s.last_synced_at);
-    } catch {
-      // silent
+      await invoke("enclave_lock");
+      await loadEnclaveStatus();
+    } catch (err) {
+      console.error("Failed to lock enclave:", err);
     }
-  }, []);
+  };
 
   const checkUpdates = useCallback(async (force = false) => {
     try {
@@ -123,27 +110,32 @@ export default function GlobalStatusBar({
   }, []);
 
   useEffect(() => {
-    pollStatuses();
     loadProfile();
-    loadSyncStatus();
-    loadTlsStatus();
+    loadEnclaveStatus();
     checkUpdates(false);
 
     const interval = setInterval(() => {
-      pollStatuses();
-      loadSyncStatus();
-      loadTlsStatus();
+      loadEnclaveStatus();
     }, 10_000);
 
-    const unlistenPromise = listen("app://check-updates", () => {
+    const unlistenUpdates = listen("app://check-updates", () => {
       checkUpdates(true);
+    });
+    const unlistenLocked = listen("enclave-locked", () => {
+      loadEnclaveStatus();
+    });
+    const unlistenUnlocked = listen("enclave-unlocked", () => {
+      loadEnclaveStatus();
+      loadProfile();
     });
 
     return () => {
       clearInterval(interval);
-      unlistenPromise.then((unlisten) => unlisten());
+      unlistenUpdates.then((unlisten) => unlisten());
+      unlistenLocked.then((unlisten) => unlisten());
+      unlistenUnlocked.then((unlisten) => unlisten());
     };
-  }, [pollStatuses, loadProfile, loadSyncStatus, loadTlsStatus, checkUpdates]);
+  }, [loadProfile, loadEnclaveStatus, checkUpdates]);
 
   const handleCopyDid = async () => {
     if (!activeProfile?.did) return;
@@ -160,30 +152,6 @@ export default function GlobalStatusBar({
     setTimeout(() => setCopiedDid(false), 2000);
   };
 
-  const dotColor = (name: string): string => {
-    const s = statuses?.[name];
-    if (name === "SigBridge") {
-      if (tlsStatus && !tlsStatus.is_production_cert) {
-        return "var(--color-warning, #f59e0b)";
-      }
-      return "var(--color-success)";
-    }
-    if (s === "running") return "var(--color-success)";
-    if (s === "starting") return "var(--color-warning)";
-    return "#9ca3af";
-  };
-
-  const dotLabel = (name: string): string => {
-    const s = statuses?.[name];
-    if (name === "SigBridge") {
-      if (tlsStatus && !tlsStatus.is_production_cert) {
-        return "SigBridge — Warning: Ephemeral self-signed TLS fallback active (Public HTTPS browser origins may reject wss://home.iyou.me:9001)";
-      }
-      return "SigBridge — Authentic Let's Encrypt TLS active (home.iyou.me)";
-    }
-    return `${name} — ${s || "unknown"}`;
-  };
-
   const personaLabel = activeProfile
     ? activeProfile.level === 0
       ? "Anchor (L0)"
@@ -197,15 +165,6 @@ export default function GlobalStatusBar({
         ? "👤"
         : "🎭"
     : "⏳";
-
-  const formatSyncLabel = (ts: number): string => {
-    if (ts === 0) return "Not synced";
-    const diff = Math.floor(Date.now() / 1000) - ts;
-    if (diff < 60) return "Synced just now";
-    if (diff < 3600) return `Synced ${Math.floor(diff / 60)}m ago`;
-    if (diff < 86400) return `Synced ${Math.floor(diff / 3600)}h ago`;
-    return `Synced ${Math.floor(diff / 86400)}d ago`;
-  };
 
   const handleSkipVersion = async (version: string) => {
     try {
@@ -231,39 +190,64 @@ export default function GlobalStatusBar({
           <span className="wordmark-badge">v{pkg.version} · Enclave Active</span>
         </button>
 
-        {/* Center cluster: Daemon indicators + sync */}
-        <div className="status-bar-daemons">
-          {["SigBridge", "Nostr", "Blossom"].map((name) => (
-            <span
-              key={name}
-              className="daemon-indicator"
-              title={dotLabel(name)}
-            >
-              <span
-                className="daemon-dot"
-                style={{ backgroundColor: dotColor(name) }}
-              />
-              <span className="daemon-label">{name}</span>
-            </span>
-          ))}
-          <span
-            className="daemon-indicator sync-indicator"
-            title={formatSyncLabel(lastSyncedAt)}
-            style={{ marginLeft: "0.5rem", opacity: 0.85 }}
+        {/* Center cluster: Lock Posture Pulse + Instant Lock Button */}
+        <div className="status-bar-lock-posture" style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+          <div
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "0.4rem",
+              padding: "0.25rem 0.65rem",
+              borderRadius: "999px",
+              background: enclaveStatus?.locked ? "rgba(245, 158, 11, 0.12)" : "rgba(16, 185, 129, 0.12)",
+              border: enclaveStatus?.locked ? "1px solid rgba(245, 158, 11, 0.3)" : "1px solid rgba(16, 185, 129, 0.3)",
+              fontSize: "0.76rem",
+              fontWeight: 600,
+              color: enclaveStatus?.locked ? "#d97706" : "#059669",
+            }}
+            title={enclaveStatus?.locked ? "Enclave Locked: signing keys sealed" : "Enclave Active: keys unsealed in memory"}
           >
             <span
-              className="daemon-dot"
               style={{
-                backgroundColor:
-                  lastSyncedAt === 0
-                    ? "#9ca3af"
-                    : (Date.now() / 1000 - lastSyncedAt) < 300
-                      ? "var(--color-success)"
-                      : "var(--color-warning)",
+                width: "8px",
+                height: "8px",
+                borderRadius: "50%",
+                background: enclaveStatus?.locked ? "#f59e0b" : "#10b981",
+                boxShadow: enclaveStatus?.locked ? "0 0 6px #f59e0b" : "0 0 6px #10b981",
               }}
             />
-            <span className="daemon-label">Sync</span>
-          </span>
+            <span>
+              {enclaveStatus?.locked
+                ? "Enclave Locked"
+                : enclaveStatus?.grace_remaining_secs && enclaveStatus.grace_remaining_secs > 0
+                  ? `Enclave Active (${Math.ceil(enclaveStatus.grace_remaining_secs / 60)}m grace)`
+                  : "Enclave Active"}
+            </span>
+          </div>
+
+          {!enclaveStatus?.locked && (
+            <button
+              type="button"
+              onClick={handleLockEnclave}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "0.3rem",
+                padding: "0.25rem 0.6rem",
+                background: "transparent",
+                border: "1px solid var(--color-border, #cbd5e1)",
+                borderRadius: "6px",
+                fontSize: "0.75rem",
+                fontWeight: 600,
+                color: "var(--color-text-secondary, #475569)",
+                cursor: "pointer",
+              }}
+              title="Instantly seal keys and lock enclave"
+            >
+              <span>🔒</span>
+              <span>Lock</span>
+            </button>
+          )}
         </div>
 
         {/* Right cluster: Update badge + Quick Dispatch trigger + Active persona pill */}
@@ -328,7 +312,7 @@ export default function GlobalStatusBar({
             <span className="persona-label">{personaLabel}</span>
             {activeProfile?.did && (
               <>
-                <span className="persona-did">{truncateDid(activeProfile.did)}</span>
+                <span className="persona-did font-mono">{truncateDid(activeProfile.did)}</span>
                 <span
                   className="persona-copy"
                   onClick={(e) => {

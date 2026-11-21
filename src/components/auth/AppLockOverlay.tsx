@@ -27,6 +27,8 @@ interface AppLockOverlayProps {
   prfHash: string | null;
   /** Configured inactivity auto-lock in minutes (0 = never). */
   autoLockMinutes: number;
+  /** Anti-coercion lock mode: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase". */
+  lockMode?: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase";
   /** Invoked once the user authenticates successfully. */
   onUnlock: () => void;
 }
@@ -35,44 +37,58 @@ export default function AppLockOverlay({
   pinHash,
   prfHash,
   autoLockMinutes,
+  lockMode = "biometric_only",
   onUnlock,
 }: AppLockOverlayProps) {
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [biometricBusy, setBiometricBusy] = useState(false);
+  const [biometricPassed2FA, setBiometricPassed2FA] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
+  const isPassphraseOnly = lockMode === "passphrase_only";
   const biometricAvailable =
-    typeof prfHash === "string" && prfHash.length > 0;
+    !isPassphraseOnly && (typeof prfHash === "string" && prfHash.length > 0);
 
   const handleUnlock = async () => {
     if (busy) return;
     setBusy(true);
     setError(null);
     try {
-      if (!pinHash) {
-        setError("No PIN is configured. Enable app lock from the Vault settings.");
+      if (lockMode === "biometric_plus_passphrase" && !biometricPassed2FA) {
+        setError("Biometric authentication required before PIN entry (2FA).");
         return;
       }
-      const digest = await sha256Hex(pin);
-      if (digest === pinHash) {
+      if (pinHash) {
+        const digest = await sha256Hex(pin);
+        if (digest !== pinHash) {
+          setPin("");
+          setError("Incorrect PIN. Try again.");
+          return;
+        }
+      }
+      try {
+        await invoke("enclave_unlock", {
+          credential: pin,
+          biometricVerified: lockMode === "biometric_plus_passphrase" ? biometricPassed2FA : false,
+        });
         onUnlock();
         return;
+      } catch (backendErr: any) {
+        setError(backendErr?.message ?? "Unlock failed");
       }
-      setPin("");
-      setError("Incorrect PIN. Try again.");
     } finally {
       setBusy(false);
     }
   };
 
   const handleBiometric = async () => {
-    if (biometricBusy) return;
+    if (biometricBusy || isPassphraseOnly) return;
     setBiometricBusy(true);
     setError(null);
     try {
@@ -85,6 +101,16 @@ export default function AppLockOverlay({
           reason: "Unlock iyou_home App Lock",
         });
         if (success) {
+          if (lockMode === "biometric_plus_passphrase") {
+            setBiometricPassed2FA(true);
+            setError(null);
+            inputRef.current?.focus();
+            return;
+          }
+          await invoke("enclave_unlock", {
+            credential: null,
+            biometricVerified: true,
+          });
           onUnlock();
           return;
         }
@@ -94,6 +120,16 @@ export default function AppLockOverlay({
           const result = await getOrRegisterPrfSeed(DEFAULT_PRF_SALT);
           const digest = await sha256Hex(result.prfSeedHex);
           if (digest === prfHash) {
+            if (lockMode === "biometric_plus_passphrase") {
+              setBiometricPassed2FA(true);
+              setError(null);
+              inputRef.current?.focus();
+              return;
+            }
+            await invoke("enclave_unlock", {
+              credential: null,
+              biometricVerified: true,
+            });
             onUnlock();
             return;
           }

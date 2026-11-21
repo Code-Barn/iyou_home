@@ -57,13 +57,14 @@ export default function PersonaMatrix({
   const [rotationConfirmText, setRotationConfirmText] = useState<string>("");
   const [rotationInProgress, setRotationInProgress] = useState<boolean>(false);
 
-  // Accordion state: Level 0 collapsed by default for zero shoulder-surfing exposure
+  // Accordion state: Level 0 collapsed by default for zero shoulder-surfing exposure;
+  // Level 3 (Roles) and Level 4 (Businesses) collapsed in institutional drawer beneath L2.
   const [expandedTiers, setExpandedTiers] = useState<Record<string, boolean>>({
     level0: false,
     level1: true,
     level2: true,
-    level3: true,
-    level4: true,
+    level3: false,
+    level4: false,
   });
 
   const toggleTier = (tier: string) => {

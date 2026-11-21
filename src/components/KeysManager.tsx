@@ -33,12 +33,7 @@ import DevicePairing from "./DevicePairing";
 import UpdateVettingModal from "./updater/UpdateVettingModal";
 import FamilyEnclave from "./family/FamilyEnclave";
 import DependentsManager from "./DependentsManager";
-
-function levelLabel(level: number): string {
-  if (level === 0) return "L0 Anchor";
-  if (level === 1) return "L1 Public";
-  return `L${level} Burner`;
-}
+import EnclaveSegmentedPill from "./ui/EnclaveSegmentedPill";
 
 export interface KeysManagerProps {
   prefs?: UserPreferences | null;
@@ -50,14 +45,9 @@ export interface KeysManagerProps {
 export default function KeysManager({
   prefs: propPrefs,
   onLockSettingsChange,
-  activeProfile: propActiveProfile,
+  activeProfile: _propActiveProfile,
   setActiveProfile: propSetActiveProfile,
 }: KeysManagerProps = {}) {
-  const [localActiveDid, setLocalActiveDid] = useState<string | null>(null);
-  const [localActiveProfile, setLocalActiveProfile] = useState<Profile | null>(null);
-  const activeProfile = propActiveProfile !== undefined ? propActiveProfile : localActiveProfile;
-  const activeDid = activeProfile?.did || localActiveDid;
-  const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
@@ -144,14 +134,12 @@ export default function KeysManager({
         invoke<string | null>("get_active_did"),
         invoke<Profile[]>("list_profiles"),
       ]);
-      setLocalActiveDid(did);
       if (profiles && profiles.length > 0) {
         const match =
           (did ? profiles.find((p) => p.did === did) : null) ||
           profiles.find((p) => p.active === true) ||
           profiles.find((p) => p.level === 1) ||
           profiles[0];
-        setLocalActiveProfile(match || null);
         if (match && propSetActiveProfile) {
           propSetActiveProfile(match);
         }
@@ -172,43 +160,6 @@ export default function KeysManager({
       if (seedAutoDismiss) clearTimeout(seedAutoDismiss);
     };
   }, [seedAutoDismiss]);
-
-  const handleCopyDid = async () => {
-    if (!activeDid) return;
-    try {
-      await writeText(activeDid);
-    } catch {
-      try {
-        await navigator.clipboard.writeText(activeDid);
-      } catch (e: any) {
-        setError(`Clipboard copy failed: ${e.toString()}`);
-        return;
-      }
-    }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
-
-  const handleExportDocument = async () => {
-    if (!activeDid) return;
-    setError(null);
-    try {
-      const docJson = await invoke<string>("get_public_did_document", {
-        did: activeDid,
-      });
-      const blob = new Blob([docJson], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "did.json";
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    } catch (err: any) {
-      setError(`Export failed: ${err.toString()}`);
-    }
-  };
 
   // --- Seed Reveal (Hardened) ---
   const openSeedModal = () => {
@@ -535,6 +486,52 @@ export default function KeysManager({
     }
   };
 
+  const handleToggleSimpleMode = async () => {
+    const current = appPrefs || DEFAULT_USER_PREFERENCES;
+    const updated: UserPreferences = {
+      ...current,
+      simple_mode: !current.simple_mode,
+    };
+    try {
+      await saveUserPreferences(updated);
+      setAppPrefs(updated);
+      onLockSettingsChange?.(updated);
+    } catch (err: any) {
+      setLockErrorMessage(`Failed to update simple mode: ${err.toString()}`);
+    }
+  };
+
+  const handleChangeAppearance = async (val: "daylight" | "obsidian") => {
+    const current = appPrefs || DEFAULT_USER_PREFERENCES;
+    const updated: UserPreferences = {
+      ...current,
+      appearance: val,
+    };
+    try {
+      await saveUserPreferences(updated);
+      setAppPrefs(updated);
+      onLockSettingsChange?.(updated);
+      document.documentElement.setAttribute("data-theme", val);
+    } catch (err: any) {
+      setLockErrorMessage(`Failed to update appearance: ${err.toString()}`);
+    }
+  };
+
+  const handleChangeLockMode = async (mode: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase") => {
+    const current = appPrefs || DEFAULT_USER_PREFERENCES;
+    const updated: UserPreferences = {
+      ...current,
+      enclave_lock_mode: mode,
+    };
+    try {
+      await saveUserPreferences(updated);
+      setAppPrefs(updated);
+      onLockSettingsChange?.(updated);
+    } catch (err: any) {
+      setLockErrorMessage(`Failed to update lock mode: ${err.toString()}`);
+    }
+  };
+
   const handleEnrollBiometrics = async () => {
     setBiometricEnrolling(true);
     setLockErrorMessage(null);
@@ -677,74 +674,6 @@ export default function KeysManager({
         </div>
       )}
 
-      {/* Active Identity Root Header Card */}
-      <div className="section" data-testid="active-identity-card" style={{ marginBottom: "1.5rem" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" }}>
-          <h3 style={{ margin: 0 }}>Active Primary Persona</h3>
-          {activeProfile && (
-            <span
-              style={{
-                fontSize: "0.75rem",
-                fontWeight: 600,
-                padding: "2px 8px",
-                borderRadius: "4px",
-                background: "var(--color-bg-tertiary, #e2e8f0)",
-                color: "var(--color-text-secondary, #475569)",
-              }}
-            >
-              {levelLabel(activeProfile.level)} · Index #{activeProfile.derivation_index}
-            </span>
-          )}
-        </div>
-
-        {activeDid ? (
-          <div style={{ marginTop: "0.75rem" }}>
-            {activeProfile && (
-              <div
-                style={{
-                  fontSize: "0.92rem",
-                  color: "var(--color-text-primary, #0f172a)",
-                  marginBottom: "0.4rem",
-                  fontWeight: 600,
-                }}
-              >
-                {activeProfile.profile_name}
-              </div>
-            )}
-            <code className="did-display" style={{ marginBottom: "0.85rem", display: "block" }}>
-              {activeDid}
-            </code>
-            <div
-              style={{
-                display: "flex",
-                gap: "0.6rem",
-                flexWrap: "wrap",
-                marginTop: "0.5rem",
-              }}
-            >
-              <button
-                type="button"
-                onClick={handleCopyDid}
-                className="btn-secondary bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-medium rounded-lg transition-colors"
-                style={{ fontSize: "0.82rem", padding: "0.4rem 0.85rem" }}
-              >
-                {copied ? "\u2713 Copied" : "\uD83D\uDCCB Copy DID"}
-              </button>
-              <button
-                type="button"
-                onClick={handleExportDocument}
-                className="btn-secondary bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-medium rounded-lg transition-colors"
-                style={{ fontSize: "0.82rem", padding: "0.4rem 0.85rem" }}
-              >
-                Export Public DID Document
-              </button>
-            </div>
-          </div>
-        ) : (
-          <p className="muted" style={{ marginTop: "0.5rem" }}>No active identity found.</p>
-        )}
-      </div>
-
       {/* ============================================================ */}
       {/* PILLAR 1: FAMILY & COMPANION DEVICES                         */}
       {/* ============================================================ */}
@@ -867,6 +796,72 @@ export default function KeysManager({
                     </option>
                   ))}
                 </select>
+              </div>
+
+              {/* Anti-Coercion Mode Segmented Pill */}
+              <div style={{ marginTop: "0.5rem" }}>
+                <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "block", marginBottom: "0.4rem" }}>
+                  Anti-Coercion Unlock Mode:
+                </label>
+                <EnclaveSegmentedPill
+                  ariaLabel="Anti-coercion lock mode"
+                  options={[
+                    { value: "biometric_only", label: "Biometric Only" },
+                    { value: "passphrase_only", label: "PIN / Passphrase" },
+                    { value: "biometric_plus_passphrase", label: "2FA (Bio + PIN)" },
+                  ]}
+                  value={(appPrefs.enclave_lock_mode as any) || "biometric_only"}
+                  onChange={(v) => handleChangeLockMode(v as any)}
+                  size="sm"
+                />
+              </div>
+
+              {/* Grace Period Segmented Pill */}
+              <div style={{ marginTop: "0.5rem" }}>
+                <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "block", marginBottom: "0.4rem" }}>
+                  Signing Grace Window:
+                </label>
+                <EnclaveSegmentedPill
+                  ariaLabel="Signing session grace window pill"
+                  options={[
+                    { value: 0, label: "Always Prompt" },
+                    { value: 15, label: "15 min" },
+                    { value: 60, label: "1 hour" },
+                    { value: 240, label: "4 hours" },
+                  ]}
+                  value={appPrefs.signing_grace_period_minutes ?? 0}
+                  onChange={(v) => handleChangeGracePeriod(Number(v))}
+                  size="sm"
+                />
+              </div>
+
+              {/* Simple Mode Toggle */}
+              <div style={{ marginTop: "0.75rem", paddingTop: "0.75rem", borderTop: "1px solid #e2e8f0" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", cursor: "pointer", fontWeight: 600, fontSize: "0.85rem" }}>
+                  <input
+                    type="checkbox"
+                    checked={appPrefs.simple_mode ?? false}
+                    onChange={handleToggleSimpleMode}
+                  />
+                  Accessible Simple Mode (hide raw hex &amp; complex derivation paths)
+                </label>
+              </div>
+
+              {/* Workstation Appearance */}
+              <div style={{ marginTop: "0.5rem" }}>
+                <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "block", marginBottom: "0.4rem" }}>
+                  Workstation Appearance:
+                </label>
+                <EnclaveSegmentedPill
+                  ariaLabel="Workstation Appearance"
+                  options={[
+                    { value: "daylight", label: "☀️ Daylight (Default)" },
+                    { value: "obsidian", label: "🌙 Obsidian Dark" },
+                  ]}
+                  value={(appPrefs.appearance as any) || "daylight"}
+                  onChange={(v) => handleChangeAppearance(v as any)}
+                  size="sm"
+                />
               </div>
 
               <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginTop: "0.25rem", flexWrap: "wrap" }}>

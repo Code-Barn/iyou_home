@@ -233,10 +233,8 @@ describe("App", () => {
     const tabs = document.querySelector(".tabs");
     expect(tabs?.textContent).not.toContain("Messages");
     expect(tabs?.textContent).toContain("Enclave");
-    expect(tabs?.textContent).toContain("Credentials");
-    expect(tabs?.textContent).toContain("Vault");
-    expect(tabs?.textContent).toContain("Services");
-    expect(tabs?.textContent).toContain("Governance");
+    expect(tabs?.textContent).toContain("Vault & Security");
+    expect(tabs?.textContent).toContain("Node Services");
   });
 
   it("shelves Messages from primary navigation and keeps enclave focused", async () => {
@@ -254,25 +252,23 @@ describe("App", () => {
     expect(enclaveTab?.textContent).toContain("Enclave");
   });
 
-  it("renders status bar with daemon indicators", async () => {
+  it("renders status bar with lock posture and brand", async () => {
     await renderReadyApp();
     expect(screen.getByText("iyou_home")).toBeInTheDocument();
-    expect(screen.getByText("SigBridge")).toBeInTheDocument();
-    expect(screen.getByText("Nostr")).toBeInTheDocument();
-    expect(screen.getByText("Blossom")).toBeInTheDocument();
+    expect(screen.getAllByText(/Enclave Active/i).length).toBeGreaterThanOrEqual(1);
   });
 
   it("navigates to Services tab and renders service list", async () => {
     await renderReadyApp();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Services/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Node Services/i }));
     });
 
     expect(screen.getByRole("heading", { name: "Services" })).toBeInTheDocument();
-    expect(screen.getAllByText("SigBridge").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getAllByText("Blossom").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getAllByText("Nostr").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("SigBridge").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Blossom").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Nostr").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Chat")).toBeInTheDocument();
     expect(screen.getByText("Routes external signing requests to your local vault")).toBeInTheDocument();
   });
@@ -281,7 +277,7 @@ describe("App", () => {
     await renderReadyApp();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Services/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Node Services/i }));
     });
 
     const startButtons = screen.getAllByRole("button", {
@@ -310,7 +306,7 @@ describe("App", () => {
     await renderReadyApp();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Services/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Node Services/i }));
     });
 
     const startButtons = screen.getAllByRole("button", {
@@ -385,7 +381,7 @@ describe("App", () => {
 
   it("renders Open iyou_chat launcher button in Services tab", async () => {
     await renderReadyApp();
-    const servicesTab = screen.getByRole("button", { name: /Services/i });
+    const servicesTab = screen.getByRole("button", { name: /Node Services/i });
     await act(async () => {
       fireEvent.click(servicesTab);
     });
@@ -408,7 +404,7 @@ describe("App", () => {
     await renderReadyApp();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Services/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Node Services/i }));
     });
 
     await waitFor(() => {
@@ -426,11 +422,6 @@ describe("App", () => {
       expect(mockInvoke).toHaveBeenCalledWith("trigger_manual_sync");
       expect(mockInvoke).toHaveBeenCalledWith("get_sync_status");
     });
-  });
-
-  it("renders Sync indicator in global status bar", async () => {
-    await renderReadyApp();
-    expect(screen.getByText("Sync")).toBeInTheDocument();
   });
 
   it("navigates to Vault tab, renders redundancy banner and handles session revocation", async () => {
