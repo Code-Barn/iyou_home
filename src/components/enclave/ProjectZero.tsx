@@ -22,6 +22,8 @@ import PersonaMatrix from "./PersonaMatrix";
 import ContactList from "./ContactList";
 import DisclosureModal from "./DisclosureModal";
 import GraduationWizard from "./GraduationWizard";
+import TrustAssets from "../TrustAssets";
+import PairQrModal from "../pairing/PairQrModal";
 
 interface ProjectZeroProps {
   onRequestChat?: (target: ChatPeerTarget) => void;
@@ -36,9 +38,10 @@ export default function ProjectZero({
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [contacts, setContacts] = useState<PeerContact[]>([]);
   const [activeDid, setActiveDid] = useState<string | null>(null);
-  const [subTab, setSubTab] = useState<"matrix" | "contacts">("matrix");
+  const [subTab, setSubTab] = useState<"matrix" | "contacts" | "credentials">("matrix");
   const [showDisclosureModal, setShowDisclosureModal] = useState(false);
   const [showGraduationWizard, setShowGraduationWizard] = useState(false);
+  const [showPairModal, setShowPairModal] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -147,24 +150,85 @@ export default function ProjectZero({
                 gap: "0.75rem",
               }}
             >
-              <button
-                type="button"
-                onClick={() => setShowGraduationWizard(true)}
-                style={{
-                  padding: "0.55rem 1.1rem",
-                  background:
-                    "linear-gradient(135deg, #065f46 0%, #059669 100%)",
-                  color: "white",
-                  border: "1px solid rgba(255, 255, 255, 0.3)",
-                  borderRadius: "8px",
-                  fontWeight: 600,
-                  fontSize: "0.85rem",
-                  cursor: "pointer",
-                  boxShadow: "0 2px 6px rgba(0, 0, 0, 0.3)",
-                }}
-              >
-                👑 Claim Sovereign Custody
-              </button>
+              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  onClick={() => setShowDisclosureModal(true)}
+                  style={{
+                    padding: "0.45rem 0.85rem",
+                    background: "rgba(255, 255, 255, 0.15)",
+                    color: "white",
+                    border: "1px solid rgba(255, 255, 255, 0.25)",
+                    borderRadius: "8px",
+                    fontWeight: 600,
+                    fontSize: "0.8rem",
+                    cursor: "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "0.3rem",
+                  }}
+                >
+                  <span>📷</span>
+                  <span>Scan QR</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowDisclosureModal(true)}
+                  style={{
+                    padding: "0.45rem 0.85rem",
+                    background: "rgba(255, 255, 255, 0.15)",
+                    color: "white",
+                    border: "1px solid rgba(255, 255, 255, 0.25)",
+                    borderRadius: "8px",
+                    fontWeight: 600,
+                    fontSize: "0.8rem",
+                    cursor: "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "0.3rem",
+                  }}
+                >
+                  <span>🪪</span>
+                  <span>My Contact QR</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPairModal(true)}
+                  style={{
+                    padding: "0.45rem 0.85rem",
+                    background: "rgba(255, 255, 255, 0.15)",
+                    color: "white",
+                    border: "1px solid rgba(255, 255, 255, 0.25)",
+                    borderRadius: "8px",
+                    fontWeight: 600,
+                    fontSize: "0.8rem",
+                    cursor: "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "0.3rem",
+                  }}
+                >
+                  <span>📱</span>
+                  <span>Pair Phone</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowGraduationWizard(true)}
+                  style={{
+                    padding: "0.45rem 0.85rem",
+                    background: "linear-gradient(135deg, #065f46 0%, #059669 100%)",
+                    color: "white",
+                    border: "1px solid rgba(255, 255, 255, 0.3)",
+                    borderRadius: "8px",
+                    fontWeight: 600,
+                    fontSize: "0.8rem",
+                    cursor: "pointer",
+                    boxShadow: "0 2px 6px rgba(0, 0, 0, 0.3)",
+                  }}
+                >
+                  👑 Claim Custody
+                </button>
+              </div>
 
               <div
                 style={{
@@ -279,6 +343,23 @@ export default function ProjectZero({
         >
           👥 Contact Enclave ({contacts.length})
         </button>
+        <button
+          type="button"
+          onClick={() => setSubTab("credentials")}
+          style={{
+            padding: "0.6rem 1.2rem",
+            background: subTab === "credentials" ? "#312e81" : "transparent",
+            color: subTab === "credentials" ? "white" : "#4b5563",
+            border: "none",
+            borderRadius: "6px",
+            fontWeight: 600,
+            fontSize: "0.9rem",
+            boxShadow:
+              subTab === "credentials" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
+          }}
+        >
+          📜 Credentials
+        </button>
       </div>
 
       {/* Content Rendering */}
@@ -305,6 +386,8 @@ export default function ProjectZero({
               onOpenChat={(target) => onRequestChat?.(target)}
             />
           )}
+
+          {subTab === "credentials" && <TrustAssets />}
         </>
       )}
 
@@ -322,6 +405,13 @@ export default function ProjectZero({
         isOpen={showGraduationWizard}
         onClose={() => setShowGraduationWizard(false)}
         onRefresh={fetchData}
+      />
+
+      {/* Companion Device Pairing Modal */}
+      <PairQrModal
+        open={showPairModal}
+        onClose={() => setShowPairModal(false)}
+        onPaired={fetchData}
       />
     </div>
   );

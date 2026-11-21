@@ -223,6 +223,23 @@ impl From<&Profile> for PublicProfileProjection {
     }
 }
 
+/// Cold-boot public persona descriptor stored unencrypted in `persona_cache.json`
+/// (OMNI-ENCLAVE-SPEC-V1 §4.3). Contains only non-sensitive public metadata so
+/// navigation pills, identity indicators, and lock cards can render instantly
+/// on app boot while the local gate is locked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicPersonaDescriptor {
+    pub profile_id: String,
+    pub name: String,
+    pub level: u8,
+    pub derivation_index: u32,
+    pub did_key: String,
+    pub nostr_pubkey_hex: String,
+    #[serde(default)]
+    pub is_dependent_leaf: bool,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultCredential {
     pub vc_id: String,
@@ -1450,6 +1467,55 @@ pub(crate) fn atomic_write_bytes(path: &Path, payload: &[u8]) -> Result<(), Stri
     Ok(())
 }
 
+pub fn get_persona_cache_path(app: &AppHandle) -> PathBuf {
+    let mut path = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    path.push("persona_cache.json");
+    path
+}
+
+pub fn save_persona_cache(
+    app: &AppHandle,
+    descriptors: &[PublicPersonaDescriptor],
+) -> Result<(), String> {
+    let path = get_persona_cache_path(app);
+    let json = serde_json::to_string(descriptors)
+        .map_err(|e| format!("Serialization error for persona cache: {}", e))?;
+    atomic_write_bytes(&path, json.as_bytes())
+}
+
+pub fn load_persona_cache(app: &AppHandle) -> Result<Vec<PublicPersonaDescriptor>, String> {
+    let path = get_persona_cache_path(app);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(&path).map_err(|e| format!("Failed to read persona cache: {}", e))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse persona cache: {}", e))
+}
+
+pub fn refresh_persona_cache_from_vault(
+    app: &AppHandle,
+    vault: &VaultStore,
+) -> Result<(), String> {
+    let descriptors: Vec<PublicPersonaDescriptor> = vault
+        .profiles
+        .iter()
+        .map(|p| PublicPersonaDescriptor {
+            profile_id: p.profile_id.clone(),
+            name: p.profile_name.clone(),
+            level: p.level,
+            derivation_index: p.derivation_index,
+            did_key: p.did.clone(),
+            nostr_pubkey_hex: p.nostr_pubkey_hex.clone(),
+            is_dependent_leaf: false,
+            active: p.active,
+        })
+        .collect();
+    save_persona_cache(app, &descriptors)
+}
+
 fn save_vault_inner(path: &Path, vault: &VaultStore) -> Result<(), String> {
     let json = serde_json::to_string(vault).map_err(|e| format!("Serialization error: {}", e))?;
     let encrypted = base64.encode(json);
@@ -1457,7 +1523,9 @@ fn save_vault_inner(path: &Path, vault: &VaultStore) -> Result<(), String> {
 }
 
 pub fn save_vault(app: &AppHandle, vault: &VaultStore) -> Result<(), String> {
-    save_vault_inner(&get_storage_path(app), vault)
+    save_vault_inner(&get_storage_path(app), vault)?;
+    let _ = refresh_persona_cache_from_vault(app, vault);
+    Ok(())
 }
 
 pub fn get_profile_keypair(vault: &VaultStore, profile_id: &str) -> Result<DerivedKeypair, String> {

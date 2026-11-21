@@ -198,6 +198,20 @@ All execution phases are complete and verified across both backend and frontend.
 
 ---
 
+### Phase 15: v0.3.0 Architecture Reorganization & Enclave Lock Hardening
+> Consolidated 3-Tab Sovereign Cockpit, Rust fail-closed lock enforcement, anti-coercion gates, and zero-secret persona cache.
+
+- [x] **15.1** Default-Locked Startup: Ready vaults initialize in a locked posture (`enclave_locked = true`), keeping keys sealed on disk until explicit authentication.
+- [x] **15.2** Anti-Coercion Modes: Three selectable security postures (`biometric_only`, `passphrase_only` with OS biometrics suppressed, `biometric_plus_passphrase` 2FA).
+- [x] **15.3** Local Gate Cryptographic Envelope (`v2`): Argon2id KDF (`64 MiB`, `t=3`, `p=1`) -> HKDF-SHA256 (`b"iyou-mobile/local-gate/v1"`) -> AES-256-GCM authenticated wrapping.
+- [x] **15.4** Zero-Secret Cold-Boot Persona Cache: `persona_cache.json` populated on vault mutations, enabling persona rendering and contact lookups while locked.
+- [x] **15.5** Fail-Closed Bridge & IPC Protection: Mutating requests on `:9001` reject with `ERR_ENCLAVE_LOCKED` while locked. Read-only Blossom (`:9002`) and Nostr (`:9003`) remain active.
+- [x] **15.6** Project Zero Air-Gap & Revocation: Level 0 air-gap protection (`ERR_ANCHOR_AIRGAPPED`), Nostr Kind 9113 attestation revocation ingestion on relay mesh, and `is_dependent_leaf` boundary enforcement.
+- [x] **15.7** 3-Tab Consolidation: Primary navigation organized into `🛡️ Enclave`, `🔑 Vault & Security`, and `🖥️ Node Services`.
+- [x] **15.8** UI & Posture Polish: Lock Posture Pulse in global header with instant `🔒 Lock`, high-contrast `EnclaveSegmentedPill`, and Daylight/Obsidian theme support.
+
+---
+
 ## Standing Security Backlog
 
 - [x] **SEC-002** — Runtime domain certificate loading (`production.crt` / `production.key`) from `{app_data}/certs/` with ephemeral self-signed in-memory fallback.
@@ -208,6 +222,7 @@ All execution phases are complete and verified across both backend and frontend.
 
 ## Test & Build Verification
 
-- **Rust Backend Suite (`cargo test`)**: **102 passed, 0 failed**
-- **Frontend Test Suite (`vitest`)**: **87 passed across 11 test files**
+- **Rust Backend Suite (`cargo test`)**: **236 passed, 0 failed**
+- **Frontend Test Suite (`vitest`)**: **254 passed across 25 test files, 0 failed**
 - **TypeScript Typecheck (`tsc`)**: **Clean compilation, 0 errors**
+- **Production Bundle (`npm run build`)**: **Vite build complete, 0 errors**

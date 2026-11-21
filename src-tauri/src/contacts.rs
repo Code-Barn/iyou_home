@@ -104,6 +104,8 @@ pub struct PeerContact {
     #[serde(default)]
     pub is_mutual: bool,
     #[serde(default)]
+    pub revoked_at: Option<i64>,
+    #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
@@ -251,6 +253,72 @@ pub fn remove_contact(store: &mut ContactStore, peer_id: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Revoke a contact attestation locally, marking `revoked_at` timestamp and
+/// immediately severing reciprocal trust (OMNI-ENCLAVE-SPEC-V1 §2.3).
+pub fn revoke_contact_attestation(
+    store: &mut ContactStore,
+    peer_id: &str,
+) -> Result<PeerContact, String> {
+    let pid = normalize_key(peer_id);
+    let now = unix_now();
+    let contact = store
+        .contacts
+        .iter_mut()
+        .find(|c| c.peer_id == pid || c.disclosed_aliases.contains(&pid))
+        .ok_or_else(|| format!("Contact '{}' not found", pid))?;
+
+    contact.revoked_at = Some(now);
+    contact.is_mutual = false;
+    contact.updated_at = now;
+    Ok(contact.clone())
+}
+
+/// Ingest a Nostr Kind 9113 revocation event and apply it to matching contacts.
+/// Matches against receipt ID (`e` tag or content) or peer DID/pubkey (`p` tag).
+pub fn ingest_kind_9113_revocation(
+    store: &mut ContactStore,
+    event: &serde_json::Value,
+) -> Result<Option<PeerContact>, String> {
+    let author_pubkey = event.get("pubkey").and_then(|v| v.as_str()).unwrap_or("");
+    let mut target_receipt = None;
+    let mut target_peer = None;
+
+    if let Some(tags) = event.get("tags").and_then(|v| v.as_array()) {
+        for tag in tags {
+            if let Some(arr) = tag.as_array() {
+                if arr.len() >= 2 {
+                    let tag_name = arr[0].as_str().unwrap_or("");
+                    let val = arr[1].as_str().unwrap_or("");
+                    if tag_name == "e" || tag_name == "receipt" {
+                        target_receipt = Some(val.to_string());
+                    } else if tag_name == "p" || tag_name == "did" {
+                        target_peer = Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let now = unix_now();
+    for contact in store.contacts.iter_mut() {
+        let matches_receipt = target_receipt.as_deref().is_some()
+            && contact.attestation_receipt.as_deref() == target_receipt.as_deref();
+        let matches_peer = target_peer.as_deref().is_some()
+            && (contact.peer_id == target_peer.as_deref().unwrap()
+                || contact.disclosed_aliases.iter().any(|a| a == target_peer.as_deref().unwrap()));
+        let matches_author = !author_pubkey.is_empty() && contact.peer_id.contains(author_pubkey);
+
+        if matches_receipt || matches_peer || (target_receipt.is_none() && target_peer.is_none() && matches_author) {
+            contact.revoked_at = Some(now);
+            contact.is_mutual = false;
+            contact.updated_at = now;
+            return Ok(Some(contact.clone()));
+        }
+    }
+
+    Ok(None)
+}
+
 // ---------- Sponsor Auto-Peering (RFC-002 invite redemption) ----------
 
 /// Reject anything that is not a `did:key:z…` Ed25519 DID.
@@ -338,6 +406,7 @@ pub fn bootstrap_sponsor_contact_in_store(
         attestation_receipt: None,
         badge: Some(SPONSOR_BADGE.to_string()),
         is_mutual: true,
+        revoked_at: None,
         created_at: now,
         updated_at: now,
     };
@@ -444,6 +513,7 @@ mod tests {
             attestation_receipt: None,
             badge: None,
             is_mutual: false,
+            revoked_at: None,
             created_at: 1000,
             updated_at: 1000,
         }
@@ -459,6 +529,7 @@ mod tests {
             attestation_receipt: None,
             badge: None,
             is_mutual: false,
+            revoked_at: None,
             created_at: 2000,
             updated_at: 2000,
         }

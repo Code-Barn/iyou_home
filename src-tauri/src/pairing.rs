@@ -117,6 +117,8 @@ pub struct PairingManifestPersona {
     pub level: u8,
     pub derivation_index: u32,
     pub active: bool,
+    #[serde(default)]
+    pub is_dependent_leaf: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +145,7 @@ pub fn build_pairing_manifest_v2(
             level: p.level,
             derivation_index: p.derivation_index,
             active: p.active,
+            is_dependent_leaf: false,
         })
         .collect();
     let contacts = contact_store
@@ -894,6 +897,7 @@ mod tests {
                     attestation_receipt: None,
                     badge: None,
                     is_mutual: true,
+                    revoked_at: None,
                     created_at: 1000,
                     updated_at: 1000,
                 },

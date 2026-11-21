@@ -559,7 +559,7 @@ pub async fn start_pairing_relay_listener(
 
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
 
-    // Subscribe to events: ["REQ", "pair_<frame_id>", {"kinds": [24133], "#d": [frame_id]}]
+    // Subscribe to events: ["REQ", "pair_<frame_id>", {"kinds": [24133], "#d": [frame_id]}, {"kinds": [9113]}]
     let sub_id = format!("pair_{}", frame_id);
     let req_msg = serde_json::json!([
         "REQ",
@@ -567,6 +567,9 @@ pub async fn start_pairing_relay_listener(
         {
             "kinds": [NOSTR_KIND_PAIRING],
             "#d": [frame_id]
+        },
+        {
+            "kinds": [9113]
         }
     ]);
 
@@ -608,6 +611,16 @@ pub async fn start_pairing_relay_listener(
                             && val.get(1).and_then(|v| v.as_str()) == Some(&sub_id)
                         {
                             if let Some(event) = val.get(2) {
+                                if event.get("kind").and_then(|k| k.as_u64()) == Some(9113) {
+                                    if let Ok(mut store) = crate::contacts::load_contact_store(&app) {
+                                        if let Ok(Some(revoked_contact)) = crate::contacts::ingest_kind_9113_revocation(&mut store, event) {
+                                            let _ = crate::contacts::save_contact_store(&app, &store);
+                                            let _ = app.emit("contact://revoked", &revoked_contact);
+                                        }
+                                    }
+                                    continue;
+                                }
+
                                 if event.get("kind").and_then(|k| k.as_u64()) == Some(NOSTR_KIND_PAIRING) {
                                     if let Some(content_str) = event.get("content").and_then(|c| c.as_str()) {
                                         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content_str) {

@@ -198,6 +198,21 @@ export interface UserPreferences {
   mutual_contacts_only_dm?: boolean;
   restricted_feed_indexing?: boolean;
   public_persona_broadcast?: boolean;
+  /** Anti-coercion enclave lock mode (OMNI-ENCLAVE-SPEC-V1 §4.1). */
+  enclave_lock_mode?: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase";
+  /** Accessible Simple Mode toggle. */
+  simple_mode?: boolean;
+  /** Visual appearance theme: "daylight" (default) or "obsidian" dark. */
+  appearance?: "daylight" | "obsidian";
+}
+
+/** Enclave security posture status returned by get_enclave_status IPC command. */
+export interface EnclaveStatusPayload {
+  locked: boolean;
+  has_vault: boolean;
+  lock_mode: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase";
+  grace_window_minutes: number;
+  grace_remaining_secs: number;
 }
 
 /** RFC-004 three-tier minor framework (mirror of Rust `compliance::AgeTier`). */
@@ -283,6 +298,9 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   mutual_contacts_only_dm: false,
   restricted_feed_indexing: false,
   public_persona_broadcast: true,
+  enclave_lock_mode: "biometric_only",
+  simple_mode: false,
+  appearance: "daylight",
 };
 
 export interface KeyCustodyDiagnostic {

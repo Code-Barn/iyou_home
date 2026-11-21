@@ -53,10 +53,8 @@ interface TabDef {
 
 const TABS: TabDef[] = [
   { id: "enclave", label: "Enclave", icon: "🛡️" },
-  { id: "assets", label: "Credentials", icon: "📜" },
-  { id: "vault", label: "Vault & Recovery", icon: "🔑" },
-  { id: "services", label: "Services", icon: "⚙️" },
-  { id: "governance", label: "Governance Auditor", icon: "📊" },
+  { id: "vault", label: "Vault & Security", icon: "🔑" },
+  { id: "services", label: "Node Services", icon: "🖥️" },
   { id: "devtools", label: "Developer Tools", icon: "🛠️", devOnly: true },
 ];
 
@@ -83,6 +81,19 @@ function App() {
 
   // App-lock / first-run seed-gate state.
   const [prefs, setPrefs] = useState<UserPreferences | null>(null);
+
+  // Apply appearance theme
+  useEffect(() => {
+    const theme = prefs?.appearance || "daylight";
+    document.documentElement.setAttribute("data-theme", theme);
+    if (theme === "obsidian") {
+      document.body.classList.add("dark", "obsidian-theme");
+      document.body.classList.remove("light", "daylight-theme");
+    } else {
+      document.body.classList.add("light", "daylight-theme");
+      document.body.classList.remove("dark", "obsidian-theme");
+    }
+  }, [prefs?.appearance]);
   // Vault lifecycle: null until the boot query resolves.
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
   // True while the onboarding gateway is on screen. Stays true across the
@@ -495,6 +506,7 @@ function App() {
           pinHash={prefs?.app_lock_pin_hash ?? null}
           prfHash={prefs?.app_lock_prf_hash ?? null}
           autoLockMinutes={prefs?.inactivity_timeout_minutes ?? 15}
+          lockMode={prefs?.enclave_lock_mode ?? "biometric_only"}
           onUnlock={unlockApp}
         />
       )}

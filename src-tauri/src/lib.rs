@@ -41,6 +41,7 @@ pub mod certs;
 mod compliance;
 mod contacts;
 mod invites;
+pub mod local_gate_crypto;
 mod moderation;
 mod nostr_relay;
 mod omemo;
@@ -69,6 +70,11 @@ pub struct ServiceState {
     /// screen. When `true`, the external signature bridge fails closed on
     /// every gated signing frame so key material is never touched.
     pub enclave_locked: Arc<AtomicBool>,
+    /// Secure in-memory buffer holding the root master seed while unlocked.
+    /// Zeroized immediately upon enclave_lock().
+    pub secure_seed_buffer: Arc<Mutex<Option<Zeroizing<[u8; 32]>>>>,
+    /// Timestamp of the last unlock event for signing grace window evaluation.
+    pub last_unlocked_at: Arc<Mutex<Option<u64>>>,
     /// RFC-003 live-connection registry: DID → count of active sockets to a
     /// (future) satellite node. The client relay only serves the local vault
     /// identity, so this is typically empty; severance counts derive from
@@ -139,6 +145,23 @@ pub struct UserPreferences {
     /// Genesis / Admin issuers bypass this threshold entirely.
     #[serde(default = "default_invite_min_contacts")]
     pub invite_min_contacts: u32,
+    /// Anti-coercion enclave lock mode: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase"
+    #[serde(default = "default_enclave_lock_mode")]
+    pub enclave_lock_mode: String,
+    /// Accessible Simple Mode toggle
+    #[serde(default)]
+    pub simple_mode: bool,
+    /// Appearance theme: "daylight" | "obsidian"
+    #[serde(default = "default_appearance")]
+    pub appearance: String,
+}
+
+pub fn default_enclave_lock_mode() -> String {
+    "biometric_only".to_string()
+}
+
+pub fn default_appearance() -> String {
+    "daylight".to_string()
 }
 
 /// RFC-002 default mutual-contact threshold (5).
@@ -176,6 +199,9 @@ impl Default for UserPreferences {
             restricted_feed_indexing: false,
             public_persona_broadcast: true,
             invite_min_contacts: default_invite_min_contacts(),
+            enclave_lock_mode: default_enclave_lock_mode(),
+            simple_mode: false,
+            appearance: default_appearance(),
         }
     }
 }
@@ -383,14 +409,156 @@ pub fn enclave_locked_error() -> serde_json::Value {
 }
 
 #[tauri::command]
-fn set_enclave_locked(state: State<'_, ServiceState>, locked: bool) -> Result<(), String> {
-    state.enclave_locked.store(locked, Ordering::SeqCst);
+fn enclave_lock(app: AppHandle, state: State<'_, ServiceState>) -> Result<(), String> {
+    state.enclave_locked.store(true, Ordering::SeqCst);
+    if let Ok(mut buf) = state.secure_seed_buffer.lock() {
+        *buf = None;
+    }
+    if let Ok(mut ts) = state.last_unlocked_at.lock() {
+        *ts = None;
+    }
+    let _ = app.emit("enclave-locked", ());
     Ok(())
+}
+
+#[tauri::command]
+fn enclave_unlock(
+    app: AppHandle,
+    state: State<'_, ServiceState>,
+    credential: Option<String>,
+    biometric_verified: bool,
+) -> Result<bool, String> {
+    let prefs = load_preferences(&app);
+    let lock_mode = prefs.enclave_lock_mode.as_str();
+
+    match lock_mode {
+        "passphrase_only" => {
+            if biometric_verified && credential.is_none() {
+                return Err("Passphrase required: biometrics disabled in anti-coercion mode".to_string());
+            }
+            let cred = credential.ok_or_else(|| "PIN / Passphrase required".to_string())?;
+            let mut hasher = Sha256::new();
+            hasher.update(cred.as_bytes());
+            let cred_hash = hex::encode(hasher.finalize());
+            if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
+                if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
+                    return Err("Incorrect PIN / Passphrase".to_string());
+                }
+            }
+        }
+        "biometric_plus_passphrase" => {
+            if !biometric_verified {
+                return Err("Biometric verification required".to_string());
+            }
+            let cred = credential.ok_or_else(|| "PIN / Passphrase required".to_string())?;
+            let mut hasher = Sha256::new();
+            hasher.update(cred.as_bytes());
+            let cred_hash = hex::encode(hasher.finalize());
+            if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
+                if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
+                    return Err("Incorrect PIN / Passphrase".to_string());
+                }
+            }
+        }
+        _ => {
+            // "biometric_only" (default)
+            if !biometric_verified {
+                if let Some(ref cred) = credential {
+                    let mut hasher = Sha256::new();
+                    hasher.update(cred.as_bytes());
+                    let cred_hash = hex::encode(hasher.finalize());
+                    if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
+                        if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
+                            return Err("Biometric or valid PIN required".to_string());
+                        }
+                    }
+                } else {
+                    return Err("Biometric verification required".to_string());
+                }
+            }
+        }
+    }
+
+    state.enclave_locked.store(false, Ordering::SeqCst);
+    if let Ok(v) = vault::load_vault(&app) {
+        if let Ok(seed) = vault::decode_root_seed(&v) {
+            if seed.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&seed);
+                if let Ok(mut buf) = state.secure_seed_buffer.lock() {
+                    *buf = Some(Zeroizing::new(arr));
+                }
+            }
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut ts) = state.last_unlocked_at.lock() {
+        *ts = Some(now);
+    }
+    let _ = app.emit("enclave-unlocked", ());
+    Ok(true)
+}
+
+#[tauri::command]
+fn get_enclave_status(
+    app: AppHandle,
+    state: State<'_, ServiceState>,
+) -> Result<serde_json::Value, String> {
+    let locked = state.enclave_locked.load(Ordering::SeqCst);
+    let has_vault = vault::vault_status(&app) == vault::VaultStatus::Ready;
+    let prefs = load_preferences(&app);
+    let lock_mode = prefs.enclave_lock_mode;
+    let grace_window_minutes = prefs.signing_grace_period_minutes;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last_unlocked = state.last_unlocked_at.lock().map(|g| *g).unwrap_or(None).unwrap_or(0);
+    let grace_secs = (grace_window_minutes as u64) * 60;
+    let grace_remaining_secs = if last_unlocked > 0 && grace_secs > 0 && (now < last_unlocked + grace_secs) {
+        (last_unlocked + grace_secs) - now
+    } else {
+        0
+    };
+    Ok(serde_json::json!({
+        "locked": locked,
+        "has_vault": has_vault,
+        "lock_mode": lock_mode,
+        "grace_window_minutes": grace_window_minutes,
+        "grace_remaining_secs": grace_remaining_secs,
+    }))
+}
+
+#[tauri::command]
+fn set_enclave_locked(app: AppHandle, state: State<'_, ServiceState>, locked: bool) -> Result<(), String> {
+    if locked {
+        enclave_lock(app, state)
+    } else {
+        Err("Refusing unauthenticated unlock: use enclave_unlock".to_string())
+    }
 }
 
 #[tauri::command]
 fn get_enclave_lock_status(state: State<'_, ServiceState>) -> Result<bool, String> {
     Ok(state.enclave_locked.load(Ordering::SeqCst))
+}
+
+#[tauri::command]
+fn revoke_contact_attestation(
+    app: AppHandle,
+    peer_id: String,
+) -> Result<contacts::PeerContact, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
+    let mut store = contacts::load_contact_store(&app)?;
+    let revoked = contacts::revoke_contact_attestation(&mut store, &peer_id)?;
+    contacts::save_contact_store(&app, &store)?;
+    let _ = app.emit("contact://revoked", &revoked);
+    Ok(revoked)
 }
 
 // ---------- existing commands ----------
@@ -712,6 +880,35 @@ fn get_active_profile(
     app: AppHandle,
     state: State<'_, ServiceState>,
 ) -> Result<vault::Profile, String> {
+    if enclave_is_locked(&app) {
+        if let Ok(cached) = vault::load_persona_cache(&app) {
+            if let Some(active_c) = cached.iter().find(|c| c.active && c.level >= 1).or_else(|| cached.iter().find(|c| c.level == 1)) {
+                let prof = vault::Profile {
+                    profile_id: active_c.profile_id.clone(),
+                    profile_name: active_c.name.clone(),
+                    derivation_index: active_c.derivation_index,
+                    did: active_c.did_key.clone(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: active_c.nostr_pubkey_hex.clone(),
+                    level: active_c.level,
+                    is_system_reserved: active_c.level == 0 || active_c.derivation_index == 0,
+                    active: active_c.active,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: None,
+                    display_name: None,
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: None,
+                    linked_credential_ids: vec![],
+                };
+                let mut active = state.active_did.lock().unwrap();
+                *active = Some(prof.did.clone());
+                return Ok(prof);
+            }
+        }
+    }
     let vault = vault::load_vault(&app)?;
     let profile = vault::get_active_profile(&vault)?;
     let mut active = state.active_did.lock().unwrap();
@@ -721,6 +918,33 @@ fn get_active_profile(
 
 #[tauri::command]
 fn list_profiles(app: AppHandle) -> Result<Vec<vault::Profile>, String> {
+    if enclave_is_locked(&app) {
+        if let Ok(cached) = vault::load_persona_cache(&app) {
+            if !cached.is_empty() {
+                let profiles = cached.into_iter().map(|c| vault::Profile {
+                    profile_id: c.profile_id,
+                    profile_name: c.name,
+                    derivation_index: c.derivation_index,
+                    did: c.did_key,
+                    credentials: vec![],
+                    nostr_pubkey_hex: c.nostr_pubkey_hex,
+                    level: c.level,
+                    is_system_reserved: c.level == 0 || c.derivation_index == 0,
+                    active: c.active,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: None,
+                    display_name: None,
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: None,
+                    linked_credential_ids: vec![],
+                }).collect();
+                return Ok(profiles);
+            }
+        }
+    }
     let vault = vault::load_vault(&app)?;
     Ok(vault::list_profiles(&vault))
 }
@@ -2578,7 +2802,22 @@ fn generate_disclosure_card(
     tier: Option<String>,
     disclosed_email_credentials: Option<Vec<serde_json::Value>>,
 ) -> Result<String, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
     let (signing_key, did) = resolve_profile_keypair(&app, profile_id)?;
+    if let Ok(v) = vault::load_vault(&app) {
+        if let Some(anchor) = v.profiles.iter().find(|p| p.is_anchor()) {
+            if tier.as_deref() == Some("Level0_5") || tier.as_deref() == Some("Level0.5") {
+                if did == anchor.did {
+                    return Err("ERR_ANCHOR_AIRGAPPED: Level 0 Anchor identity cannot issue Level 0.5 disclosure cards".to_string());
+                }
+                if disclosed_aliases.iter().any(|a| a == &anchor.did) {
+                    return Err("ERR_ANCHOR_AIRGAPPED: Level 0.5 disclosure card cannot disclose Level 0 Anchor DID".to_string());
+                }
+            }
+        }
+    }
     let card_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let now = chrono::Utc::now().to_rfc3339();
 
@@ -2700,6 +2939,7 @@ fn import_disclosure_card(
         // invite redemption, so it carries no sponsor provenance.
         badge: None,
         is_mutual: false,
+        revoked_at: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -3037,6 +3277,9 @@ fn rotate_primary_persona(
 
 #[tauri::command]
 fn reveal_master_seed(app: AppHandle) -> Result<String, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
     let vault = vault::load_vault(&app)?;
     vault::reveal_root_seed_hex(&vault)
 }
@@ -3092,6 +3335,9 @@ fn pair_begin(
     app: AppHandle,
     state: State<'_, pairing::PairFrameState>,
 ) -> Result<pairing::PairFrameResponse, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
     let resp = pairing::begin_pairing(&state)?;
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     if let Ok(mut senders) = state.cancel_senders.lock() {
@@ -3162,6 +3408,9 @@ fn pair_seal_seed_for_device(
     device_did: String,
     verification_code: String,
 ) -> Result<Vec<u8>, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
     pairing::seal_seed_for_device(
         &app,
         &state,
@@ -3273,6 +3522,9 @@ fn omemo_list_devices(
 
 #[tauri::command]
 fn create_vault_backup(app: AppHandle, password: String) -> Result<Vec<u8>, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
     let app_data = app
         .path()
         .app_local_data_dir()
@@ -4097,7 +4349,9 @@ pub fn run() {
         active_did: Mutex::new(None),
         shutdown_signals: Mutex::new(HashMap::new()),
         auto_start_settings: Mutex::new(HashMap::new()),
-        enclave_locked: Arc::new(AtomicBool::new(false)),
+        enclave_locked: Arc::new(AtomicBool::new(true)),
+        secure_seed_buffer: Arc::new(Mutex::new(None)),
+        last_unlocked_at: Arc::new(Mutex::new(None)),
         moderation_connections: Arc::new(Mutex::new(HashMap::new())),
     };
     let ws_state = WsState::default();
@@ -4138,6 +4392,12 @@ pub fn run() {
         })
         .setup(|app| {
             let app_handle = app.handle().clone();
+
+            let is_ready = vault::vault_status(&app_handle) == vault::VaultStatus::Ready;
+            {
+                let state = app_handle.state::<ServiceState>();
+                state.enclave_locked.store(is_ready, Ordering::SeqCst);
+            }
 
             let auto_start = load_auto_start_settings(&app_handle);
             {
@@ -4322,6 +4582,10 @@ pub fn run() {
             certs::get_tls_status,
             set_enclave_locked,
             get_enclave_lock_status,
+            enclave_lock,
+            enclave_unlock,
+            get_enclave_status,
+            revoke_contact_attestation,
         ]);
 
     builder
@@ -4381,6 +4645,8 @@ mod tests {
             shutdown_signals: Mutex::new(HashMap::new()),
             auto_start_settings: Mutex::new(HashMap::new()),
             enclave_locked: Arc::new(AtomicBool::new(false)),
+            secure_seed_buffer: Arc::new(Mutex::new(None)),
+            last_unlocked_at: Arc::new(Mutex::new(None)),
             moderation_connections: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -4461,6 +4727,9 @@ mod tests {
             restricted_feed_indexing: false,
             public_persona_broadcast: true,
             invite_min_contacts: 3,
+            enclave_lock_mode: "passphrase_only".to_string(),
+            simple_mode: false,
+            appearance: "obsidian".to_string(),
         };
 
         let json = serde_json::to_string(&prefs).expect("Should serialize");

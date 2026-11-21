@@ -23,6 +23,7 @@ import SovereignFootprint from "./SovereignFootprint";
 import SovereigntyStatusPanel from "./SovereigntyStatusPanel";
 import InviteManager from "./invites/InviteManager";
 import AdminPanel from "./admin/AdminPanel";
+import GovernanceAuditor from "./GovernanceAuditor";
 import { checkAndBootstrapSponsor } from "../lib/authBridge";
 import { openExternalUrl, getChatAppUrl } from "../lib/externalLauncher";
 
@@ -72,7 +73,7 @@ const AUTO_START_DEFAULTS: Record<string, boolean> = {
 };
 
 export default function ServiceSwitchPanel() {
-  const [subView, setSubView] = useState<"daemons" | "media" | "invites" | "admin">("daemons");
+  const [subView, setSubView] = useState<"daemons" | "media" | "community" | "invites" | "admin">("daemons");
   const [serviceStatus, setServiceStatus] = useState<
     Record<string, ServiceStatus>
   >({
@@ -251,6 +252,24 @@ export default function ServiceSwitchPanel() {
           }}
         >
           🗄️ Offline Media Vault
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubView("community")}
+          style={{
+            padding: "0.6rem 1.2rem",
+            background: subView === "community" ? "#312e81" : "transparent",
+            color: subView === "community" ? "#ffffff" : "#4b5563",
+            border: "none",
+            borderRadius: "6px",
+            fontWeight: 600,
+            fontSize: "0.9rem",
+            boxShadow: subView === "community" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
+            cursor: "pointer",
+            transition: "all 0.15s",
+          }}
+        >
+          🏛️ Community &amp; Audit
         </button>
         <button
           type="button"
@@ -521,6 +540,14 @@ export default function ServiceSwitchPanel() {
       )}
 
       {subView === "media" && <BlossomBrowser />}
+
+      {subView === "community" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }}>
+          <GovernanceAuditor />
+          <InviteManager />
+          <AdminPanel />
+        </div>
+      )}
 
       {subView === "invites" && <InviteManager />}
 
