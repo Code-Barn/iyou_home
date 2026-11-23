@@ -35,6 +35,15 @@ interface RelayStatusPayload {
   message?: string;
 }
 
+interface ReauthRequiredPayload {
+  frame_id: string;
+  device_did: string;
+  device_name: string;
+  revoked_at: number;
+  verification_code: string;
+  mobile_x25519_pub_hex: string;
+}
+
 interface OfflineSealedResponse {
   envelope: {
     frame_id: string;
@@ -77,6 +86,11 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
   const [offlineSealed, setOfflineSealed] = useState<OfflineSealedResponse | null>(null);
   const [copied, setCopied] = useState(false);
 
+  // Physical Re-Authorization state (OMNI-ENCLAVE-SPEC-V1 §5.5.3)
+  const [reauthPayload, setReauthPayload] = useState<ReauthRequiredPayload | null>(null);
+  const [soleCustodyConfirmed, setSoleCustodyConfirmed] = useState(false);
+  const [reauthBusy, setReauthBusy] = useState(false);
+
   const frameRef = useRef<PairFrame | null>(null);
   const statusRef = useRef<PairStatus>("idle");
   const closeTimer = useRef<number | null>(null);
@@ -97,6 +111,7 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
       setVerifiedDevice(record);
       setError(null);
       setOfflineError(null);
+      setReauthPayload(null);
       onPaired();
       if (closeTimer.current) window.clearTimeout(closeTimer.current);
       closeTimer.current = window.setTimeout(() => onClose(), 1600);
@@ -114,6 +129,8 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
     setOfflineError(null);
     setOfflineInput("");
     setOfflineSealed(null);
+    setReauthPayload(null);
+    setSoleCustodyConfirmed(false);
     setRelayStatus("connecting");
     setRelayMessage(null);
     try {
@@ -196,6 +213,28 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
     };
   }, [open]);
 
+  // Listen for physical re-authorization prompt (relay flow).
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    let unlisten: UnlistenFn | undefined;
+    listen<ReauthRequiredPayload>("pair://reauth-prompt", (event) => {
+      if (cancelled) return;
+      if (frameRef.current && event.payload.frame_id !== frameRef.current.frame_id) return;
+      setReauthPayload(event.payload);
+      setSoleCustodyConfirmed(false);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [open]);
+
   useEffect(
     () => () => {
       if (closeTimer.current) window.clearTimeout(closeTimer.current);
@@ -219,10 +258,47 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
       });
       setOfflineSealed(res);
       onPaired();
-    } catch (e) {
-      setOfflineError(typeof e === "string" ? e : String(e));
+    } catch (e: any) {
+      const msg = typeof e === "string" ? e : e?.message ?? String(e);
+      if (msg.includes("ERR_REVOKED_REAUTH_REQUIRED:")) {
+        try {
+          const jsonStr = msg.split("ERR_REVOKED_REAUTH_REQUIRED:")[1];
+          const payload = JSON.parse(jsonStr) as ReauthRequiredPayload;
+          setReauthPayload(payload);
+          setSoleCustodyConfirmed(false);
+          setOfflineError(null);
+          return;
+        } catch {
+          // If JSON parse fails, fall through to default error
+        }
+      }
+      setOfflineError(msg);
     } finally {
       setOfflineBusy(false);
+    }
+  };
+
+  const handleConfirmReauthorize = async () => {
+    if (!reauthPayload || !soleCustodyConfirmed) return;
+    setReauthBusy(true);
+    setError(null);
+    try {
+      const res = await invoke<OfflineSealedResponse>("pair_reauthorize_device", {
+        frameId: reauthPayload.frame_id,
+        mobileX25519PubHex: reauthPayload.mobile_x25519_pub_hex,
+        deviceDid: reauthPayload.device_did,
+        deviceName: reauthPayload.device_name,
+        verificationCode: reauthPayload.verification_code,
+      });
+      if (offlineInput.trim()) {
+        setOfflineSealed(res);
+      }
+      setReauthPayload(null);
+      onPaired();
+    } catch (e) {
+      setError(typeof e === "string" ? e : String(e));
+    } finally {
+      setReauthBusy(false);
     }
   };
 
@@ -338,6 +414,115 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
             <p className="muted" style={{ fontSize: "0.82rem" }}>
               The device is now registered in pairing.json and bound to this vault.
             </p>
+          </div>
+        )}
+
+        {/* Physical Re-Authorization Banner (OMNI-ENCLAVE-SPEC-V1 §5.5.3) */}
+        {reauthPayload && (
+          <div
+            data-testid="reauth-required-banner"
+            style={{
+              border: "1.5px solid #f59e0b",
+              background: "#fffbeb",
+              borderRadius: "10px",
+              padding: "1rem",
+              marginBottom: "1rem",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.4rem" }}>
+              <span style={{ fontSize: "1.2rem" }}>⚠️</span>
+              <strong style={{ color: "#92400e", fontSize: "0.9rem" }}>
+                Physical Re-Authorization Required
+              </strong>
+            </div>
+            <p style={{ margin: "0 0 0.6rem 0", fontSize: "0.8rem", color: "#78350f", lineHeight: 1.45 }}>
+              <strong>"{reauthPayload.device_name}"</strong> was previously revoked on{" "}
+              {new Date(reauthPayload.revoked_at * 1000).toLocaleString()}. Restoring pairing trust confers
+              full custody of your root seed and requires explicit physical possession confirmation.
+            </p>
+
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                background: "#fef3c7",
+                padding: "0.5rem 0.75rem",
+                borderRadius: "6px",
+                marginBottom: "0.75rem",
+              }}
+            >
+              <span style={{ fontSize: "0.78rem", color: "#92400e" }}>Physical Match Code:</span>
+              <span
+                style={{
+                  fontFamily: "var(--font-mono, monospace)",
+                  fontWeight: 700,
+                  fontSize: "1rem",
+                  letterSpacing: "0.15em",
+                  color: "#92400e",
+                }}
+              >
+                {reauthPayload.verification_code}
+              </span>
+            </div>
+
+            <label
+              style={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: "0.5rem",
+                cursor: "pointer",
+                marginBottom: "0.75rem",
+              }}
+            >
+              <input
+                type="checkbox"
+                data-testid="sole-custody-checkbox"
+                checked={soleCustodyConfirmed}
+                onChange={(e) => setSoleCustodyConfirmed(e.target.checked)}
+                style={{ marginTop: "0.15rem", cursor: "pointer" }}
+              />
+              <span style={{ fontSize: "0.8rem", color: "#92400e", fontWeight: 600, lineHeight: 1.4 }}>
+                I confirm this device is physically in my sole possession and secured.
+              </span>
+            </label>
+
+            <div style={{ display: "flex", gap: "0.5rem", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                onClick={() => setReauthPayload(null)}
+                style={{
+                  background: "#ffffff",
+                  border: "1px solid #d97706",
+                  color: "#92400e",
+                  padding: "0.4rem 0.8rem",
+                  borderRadius: "6px",
+                  fontSize: "0.78rem",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                Decline
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-reauthorize-btn"
+                onClick={handleConfirmReauthorize}
+                disabled={reauthBusy || !soleCustodyConfirmed}
+                style={{
+                  background: soleCustodyConfirmed ? "#d97706" : "#cbd5e1",
+                  border: "none",
+                  color: "#ffffff",
+                  padding: "0.4rem 0.95rem",
+                  borderRadius: "6px",
+                  fontSize: "0.78rem",
+                  fontWeight: 700,
+                  cursor: soleCustodyConfirmed && !reauthBusy ? "pointer" : "not-allowed",
+                }}
+              >
+                {reauthBusy ? "Re-Authorizing…" : "Re-Authorize & Seal Seed"}
+              </button>
+            </div>
           </div>
         )}
 

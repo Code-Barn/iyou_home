@@ -15,8 +15,10 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
+import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { CSSProperties } from "react";
+import RevokeEscalationModal from "./RevokeEscalationModal";
 
 export interface PairedDeviceRecord {
   device_id: string;
@@ -25,6 +27,8 @@ export interface PairedDeviceRecord {
   paired_at: number;
   last_seen_at: number;
   revoked_at: number | null;
+  reauthorized_at?: number | null;
+  device_nostr_pubkey_hex?: string | null;
 }
 
 export function formatPairedDate(ts: number): string {
@@ -43,6 +47,7 @@ interface Props {
 }
 
 export default function PairedDeviceList({ devices, onChanged }: Props) {
+  const [selectedDeviceForRevoke, setSelectedDeviceForRevoke] = useState<PairedDeviceRecord | null>(null);
   const activeCount = devices.filter((d) => !d.revoked_at).length;
 
   if (devices.length === 0) {
@@ -61,16 +66,17 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
     );
   }
 
-  const handleRevoke = (device: PairedDeviceRecord) => {
-    const confirmed = window.confirm(
-      `Revoke "${device.device_name}"? It will immediately lose the ability to receive future sealed seed frames from this vault.`
+  const handleRemove = async (device: PairedDeviceRecord) => {
+    const ok = window.confirm(
+      `Permanently remove "${device.device_name}" from the device list? This will erase the record.`
     );
-    if (!confirmed) return;
-    invoke("pair_revoke_device", { deviceId: device.device_id })
-      .then(() => onChanged())
-      .catch((err: unknown) => {
-        window.alert(`Revocation failed: ${err}`);
-      });
+    if (!ok) return;
+    try {
+      await invoke("pair_remove_device", { deviceId: device.device_id });
+      onChanged();
+    } catch (err: unknown) {
+      window.alert(`Remove device failed: ${err}`);
+    }
   };
 
   return (
@@ -112,35 +118,72 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
                 </td>
                 <td style={tdStyle}>{formatPairedDate(d.paired_at)}</td>
                 <td style={tdStyle}>
-                  <span
-                    style={{
-                      display: "inline-block",
-                      padding: "2px 8px",
-                      borderRadius: "999px",
-                      fontSize: "0.75rem",
-                      fontWeight: 600,
-                      color: revoked ? "#6b7280" : "#137333",
-                      background: revoked ? "#f3f4f6" : "#e7f6ec",
-                    }}
-                  >
-                    {revoked ? "Revoked" : "Active"}
-                  </span>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "0.2rem" }}>
+                    <span
+                      style={{
+                        display: "inline-block",
+                        padding: "2px 8px",
+                        borderRadius: "999px",
+                        fontSize: "0.75rem",
+                        fontWeight: 600,
+                        color: revoked ? "#6b7280" : "#137333",
+                        background: revoked ? "#f3f4f6" : "#e7f6ec",
+                        width: "fit-content",
+                      }}
+                    >
+                      {revoked ? "Revoked" : "Active"}
+                    </span>
+                    {d.reauthorized_at && !revoked && (
+                      <span
+                        style={{
+                          fontSize: "0.7rem",
+                          color: "#1d4ed8",
+                          fontWeight: 500,
+                        }}
+                      >
+                        Re-authorized {formatPairedDate(d.reauthorized_at)}
+                      </span>
+                    )}
+                  </div>
                 </td>
                 <td style={{ ...tdStyle, textAlign: "right" }}>
                   {revoked ? (
-                    <span style={{ color: "var(--color-text-muted)", fontSize: "0.75rem" }}>
-                      {formatPairedDate(d.revoked_at || 0)} · prevented from re-sealing
-                    </span>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+                      <span style={{ color: "var(--color-text-muted)", fontSize: "0.75rem" }}>
+                        {formatPairedDate(d.revoked_at || 0)}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="remove-device-btn"
+                        onClick={() => handleRemove(d)}
+                        style={{
+                          background: "#fef2f2",
+                          border: "1px solid #fca5a5",
+                          color: "#b91c1c",
+                          fontSize: "0.75rem",
+                          padding: "3px 8px",
+                          borderRadius: "4px",
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Remove
+                      </button>
+                    </div>
                   ) : (
                     <button
-                      onClick={() => handleRevoke(d)}
+                      type="button"
+                      data-testid="revoke-device-btn"
+                      onClick={() => setSelectedDeviceForRevoke(d)}
                       style={{
                         background: "transparent",
                         border: "1px solid #dc2626",
                         color: "#dc2626",
                         fontSize: "0.78rem",
                         padding: "4px 10px",
+                        borderRadius: "4px",
                         fontWeight: 600,
+                        cursor: "pointer",
                       }}
                     >
                       Revoke
@@ -161,6 +204,18 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
       >
         {activeCount} active · {devices.length - activeCount} revoked
       </p>
+
+      {selectedDeviceForRevoke && (
+        <RevokeEscalationModal
+          open={Boolean(selectedDeviceForRevoke)}
+          device={selectedDeviceForRevoke}
+          onClose={() => setSelectedDeviceForRevoke(null)}
+          onSuccess={() => {
+            setSelectedDeviceForRevoke(null);
+            onChanged();
+          }}
+        />
+      )}
     </div>
   );
 }

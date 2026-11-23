@@ -59,6 +59,10 @@ pub struct PairedDeviceRecord {
     pub paired_at: u64,
     pub last_seen_at: u64,
     pub revoked_at: Option<u64>,
+    #[serde(default)]
+    pub reauthorized_at: Option<u64>,
+    #[serde(default)]
+    pub device_nostr_pubkey_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -76,6 +80,26 @@ pub struct ActivePairFrame {
     pub nonce: [u8; 12],
     pub verification_code: String,
     pub expires_at: u64,
+    pub pending_mobile_pubkey: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReauthRequiredPayload {
+    pub frame_id: String,
+    pub device_did: String,
+    pub device_name: String,
+    pub revoked_at: u64,
+    pub verification_code: String,
+    pub mobile_x25519_pub_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SealOutcome {
+    Sealed {
+        envelope: SealedSeedEnvelope,
+        pending_mobile_pubkey: Option<String>,
+    },
+    ReauthRequired(ReauthRequiredPayload),
 }
 
 pub struct PairFrameState {
@@ -164,7 +188,7 @@ pub fn build_pairing_manifest_v2(
 
 // ---------- Helpers ----------
 
-fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -313,10 +337,14 @@ pub fn load_pairing_store_from_path(path: &Path) -> Result<PairingStore, String>
         .map_err(|e| parse_err(format!("Failed to parse pairing store: {}", e)))
 }
 
-pub fn save_pairing_store(app: &AppHandle, store: &PairingStore) -> Result<(), String> {
+pub fn save_pairing_store_to_path(path: &Path, store: &PairingStore) -> Result<(), String> {
     let json = serde_json::to_string(store)
         .map_err(|e| format!("Pairing store serialization error: {}", e))?;
-    vault::atomic_write_bytes(&get_pairing_path(app), json.as_bytes())
+    vault::atomic_write_bytes(path, json.as_bytes())
+}
+
+pub fn save_pairing_store(app: &AppHandle, store: &PairingStore) -> Result<(), String> {
+    save_pairing_store_to_path(&get_pairing_path(app), store)
 }
 
 // ---------- Pairing lifecycle ----------
@@ -420,6 +448,7 @@ pub fn begin_pairing(state: &PairFrameState) -> Result<PairFrameResponse, String
                 nonce,
                 verification_code: verification_code.clone(),
                 expires_at,
+                pending_mobile_pubkey: None,
             },
         );
     }
@@ -493,18 +522,68 @@ pub fn seal_seed_frame(
 
 /// Consume a live frame, verify freshness + verification code, load the vault
 /// root seed, personas, and contacts, and seal the v2 manifest for the mobile
-/// device's X25519 key. Manifest memory is zeroized on drop; only the ciphertext
-/// envelope is returned.
+/// device's X25519 key.
+///
+/// If `device_did` was previously revoked and `reauthorize_confirmed` is false,
+/// the frame is preserved in memory and `SealOutcome::ReauthRequired` is returned.
 pub fn seal_seed_for_device(
     app: &AppHandle,
     state: &PairFrameState,
     frame_id: &str,
     mobile_x25519_pub_hex: &str,
     device_did: &str,
+    device_name: &str,
     verification_code: &str,
-) -> Result<Vec<u8>, String> {
+    mobile_pubkey: Option<&str>,
+    reauthorize_confirmed: bool,
+) -> Result<SealOutcome, String> {
     let now = unix_now();
-    let frame = {
+    let did = device_did.trim();
+    if did.is_empty() {
+        return Err("device_did must not be empty".to_string());
+    }
+
+    // Step A: Inspect the live frame under lock without removing it yet.
+    {
+        let mut guard = state
+            .frames
+            .lock()
+            .map_err(|_| "Pairing state poisoned".to_string())?;
+        let frame = guard
+            .get_mut(frame_id)
+            .ok_or_else(|| "Pairing frame not found — expired or already used".to_string())?;
+
+        if now >= frame.expires_at {
+            return Err("Pairing frame expired — refresh the QR code".to_string());
+        }
+        if frame.verification_code != verification_code.trim().to_uppercase() {
+            return Err("Verification code mismatch".to_string());
+        }
+
+        if let Some(mpk) = mobile_pubkey {
+            frame.pending_mobile_pubkey = Some(mpk.to_string());
+        }
+    }
+
+    // Step B: Check pairing store for revoked status. The fail-closed gate is
+    // factored out so its frame-preserving behavior is unit-testable (§5.5.3).
+    let store = load_pairing_store(app)?;
+    if let Some(payload) = reauth_required_for_device(
+        state,
+        &store,
+        frame_id,
+        did,
+        device_name,
+        mobile_x25519_pub_hex,
+        verification_code,
+        reauthorize_confirmed,
+    )? {
+        // Return ReauthRequired WITHOUT burning frame_id.
+        return Ok(SealOutcome::ReauthRequired(payload));
+    }
+
+    // Step C: Re-authorization is confirmed (or greenfield/unrevoked device). Consume frame and seal!
+    let (frame, pending_pubkey) = {
         let mut guard = state
             .frames
             .lock()
@@ -512,23 +591,9 @@ pub fn seal_seed_for_device(
         let frame = guard
             .remove(frame_id)
             .ok_or_else(|| "Pairing frame not found — expired or already used".to_string())?;
-        if now >= frame.expires_at {
-            return Err("Pairing frame expired — refresh the QR code".to_string());
-        }
-        if frame.verification_code != verification_code {
-            return Err("Verification code mismatch".to_string());
-        }
-        frame
+        let pending = frame.pending_mobile_pubkey.clone();
+        (frame, pending)
     };
-
-    let store = load_pairing_store(app)?;
-    if store
-        .devices
-        .iter()
-        .any(|d| d.device_did == device_did.trim() && d.revoked_at.is_some())
-    {
-        return Err("Device is revoked and cannot receive a sealed seed frame".to_string());
-    }
 
     let vault_store = vault::load_vault(app).map_err(|e| e.to_string())?;
     let contact_store = crate::contacts::load_contact_store(app).unwrap_or_default();
@@ -536,17 +601,41 @@ pub fn seal_seed_for_device(
     let manifest_bytes = serde_json::to_vec(&manifest)
         .map_err(|e| format!("Manifest serialization failed: {}", e))?;
     let payload = Zeroizing::new(manifest_bytes);
-    seal_seed_frame(&frame, mobile_x25519_pub_hex, device_did, &payload)
+    let envelope_bytes = seal_seed_frame(&frame, mobile_x25519_pub_hex, did, &payload)?;
+    let envelope: SealedSeedEnvelope = serde_json::from_slice(&envelope_bytes)
+        .map_err(|e| format!("Failed to parse sealed seed envelope: {}", e))?;
+
+    // Step D: Confirm pairing in store (with allow_reauthorize = true)
+    let nostr_pk = mobile_pubkey
+        .map(|s| s.to_string())
+        .or_else(|| pending_pubkey.clone());
+    let _ = confirm_pairing(
+        app,
+        state,
+        frame_id,
+        did,
+        device_name,
+        nostr_pk,
+        true,
+    )?;
+
+    Ok(SealOutcome::Sealed {
+        envelope,
+        pending_mobile_pubkey: pending_pubkey,
+    })
 }
 
-/// Bind a mobile device DID to this vault and persist it. Re-pairing an
-/// existing (possibly revoked) DID resurrects the record with a fresh stamp.
+/// Bind a mobile device DID to this vault and persist it.
+/// If `allow_reauthorize` is false, attempting to re-pair a revoked device fails with
+/// `ERR_REVOKED_REAUTH_REQUIRED`. When true, resurrects the device and stamps `reauthorized_at`.
 pub fn confirm_pairing(
     app: &AppHandle,
     state: &PairFrameState,
     frame_id: &str,
     device_did: &str,
     device_name: &str,
+    device_nostr_pubkey_hex: Option<String>,
+    allow_reauthorize: bool,
 ) -> Result<PairedDeviceRecord, String> {
     if let Ok(mut guard) = state.frames.lock() {
         guard.remove(frame_id);
@@ -570,8 +659,16 @@ pub fn confirm_pairing(
     let mut store = load_pairing_store(app)?;
 
     let record = if let Some(existing) = store.devices.iter_mut().find(|d| d.device_did == did) {
+        if existing.revoked_at.is_some() && !allow_reauthorize {
+            return Err("ERR_REVOKED_REAUTH_REQUIRED".to_string());
+        }
         existing.device_name = name;
-        existing.revoked_at = None;
+        if existing.revoked_at.is_some() && allow_reauthorize {
+            reauthorize_device_record(existing, now);
+        }
+        if device_nostr_pubkey_hex.is_some() {
+            existing.device_nostr_pubkey_hex = device_nostr_pubkey_hex;
+        }
         existing.last_seen_at = now;
         existing.clone()
     } else {
@@ -582,6 +679,8 @@ pub fn confirm_pairing(
             paired_at: now,
             last_seen_at: now,
             revoked_at: None,
+            reauthorized_at: None,
+            device_nostr_pubkey_hex,
         };
         store.devices.push(record.clone());
         record
@@ -603,7 +702,7 @@ pub fn revoke_device(app: &AppHandle, device_id: &str) -> Result<bool, String> {
     let mut store = load_pairing_store(app)?;
     let mut found = false;
     for d in store.devices.iter_mut() {
-        if d.device_id == device_id {
+        if d.device_id == device_id || d.device_did == device_id {
             if d.revoked_at.is_none() {
                 d.revoked_at = Some(now);
             }
@@ -614,7 +713,101 @@ pub fn revoke_device(app: &AppHandle, device_id: &str) -> Result<bool, String> {
         return Err("No such paired device".to_string());
     }
     save_pairing_store(app, &store)?;
+    let _ = app.emit("pair://status", serde_json::json!({ "revoked": device_id }));
     Ok(true)
+}
+
+pub fn remove_device(app: &AppHandle, device_id_or_did: &str) -> Result<bool, String> {
+    let target = device_id_or_did.trim();
+    if target.is_empty() {
+        return Err("device identifier must not be empty".to_string());
+    }
+    let mut store = load_pairing_store(app)?;
+    if !prune_device_record(&mut store, target) {
+        return Err(format!("No paired device matching '{}'", target));
+    }
+    save_pairing_store(app, &store)?;
+    let _ = app.emit("pair://status", serde_json::json!({ "removed": target }));
+    Ok(true)
+}
+
+// ---------- §5.5 trust-boundary primitives (unit-testable, no AppHandle) ----------
+
+/// §5.5.3 fail-closed physical re-authorization gate.
+///
+/// Returns `Some(payload)` when a previously revoked device tries to seal a
+/// manifest without an explicit re-authorization confirmation. The live frame
+/// is deliberately only *read* here — it is never removed — so the same
+/// `frame_id` survives the re-authorization round trip. A post-re-auth seal
+/// consumes the frame later in `seal_seed_for_device`.
+pub fn reauth_required_for_device(
+    state: &PairFrameState,
+    store: &PairingStore,
+    frame_id: &str,
+    device_did: &str,
+    device_name: &str,
+    mobile_x25519_pub_hex: &str,
+    verification_code: &str,
+    reauthorize_confirmed: bool,
+) -> Result<Option<ReauthRequiredPayload>, String> {
+    let did = device_did.trim();
+    let device = match store.devices.iter().find(|d| d.device_did == did) {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let revoked_at = match device.revoked_at {
+        Some(ts) => ts,
+        None => return Ok(None),
+    };
+    if reauthorize_confirmed {
+        return Ok(None);
+    }
+
+    // Peek at the frame; do NOT remove it. The 300s TTL and 6-char code were
+    // already validated by the caller and remain intact for the resumed flow.
+    let code = {
+        let guard = state
+            .frames
+            .lock()
+            .map_err(|_| "Pairing state poisoned".to_string())?;
+        guard
+            .get(frame_id)
+            .map(|f| f.verification_code.clone())
+            .unwrap_or_else(|| verification_code.trim().to_uppercase())
+    };
+
+    Ok(Some(ReauthRequiredPayload {
+        frame_id: frame_id.to_string(),
+        device_did: did.to_string(),
+        device_name: if device_name.trim().is_empty() {
+            device.device_name.clone()
+        } else {
+            device_name.trim().to_string()
+        },
+        revoked_at,
+        verification_code: code,
+        mobile_x25519_pub_hex: mobile_x25519_pub_hex.to_string(),
+    }))
+}
+
+/// §5.5.3 physical re-authorization: clear `revoked_at` and stamp a fresh
+/// `reauthorized_at`. A revoked device can never be quietly un-revoked by a
+/// plain UI toggle — the caller only reaches this after a fresh handshake.
+pub fn reauthorize_device_record(record: &mut PairedDeviceRecord, now: u64) {
+    record.revoked_at = None;
+    record.reauthorized_at = Some(now);
+    record.last_seen_at = now;
+}
+
+/// Prune a paired record by `device_id` or `device_did`. Used by the §5.5.5
+/// break-glass workflow to permanently remove a revoked/compromised record
+/// from `pairing.json` rather than leaving a lingering tombstone.
+pub fn prune_device_record(store: &mut PairingStore, target: &str) -> bool {
+    let initial_len = store.devices.len();
+    store
+        .devices
+        .retain(|d| d.device_id != target && d.device_did != target);
+    store.devices.len() != initial_len
 }
 
 // ---------- tests ----------
@@ -642,6 +835,7 @@ mod tests {
                 nonce: self.nonce,
                 verification_code: self.verification_code.clone(),
                 expires_at: self.expires_at,
+                pending_mobile_pubkey: self.pending_mobile_pubkey.clone(),
             }
         }
     }
@@ -948,5 +1142,169 @@ mod tests {
         assert_eq!(decrypted_manifest.personas.len(), 2);
         assert_eq!(decrypted_manifest.personas[1].derivation_index, 5);
         assert_eq!(decrypted_manifest.contacts.len(), 1);
+    }
+
+    // ---------- OMNI-ENCLAVE-SPEC-V1 §5.5 invariants ----------
+
+    fn sample_device(device_id: &str, did: &str, revoked_at: Option<u64>) -> PairedDeviceRecord {
+        PairedDeviceRecord {
+            device_id: device_id.to_string(),
+            device_did: did.to_string(),
+            device_name: format!("iyou companion {}", device_id),
+            paired_at: 1_763_712_000,
+            last_seen_at: 1_763_715_600,
+            revoked_at,
+            reauthorized_at: None,
+            device_nostr_pubkey_hex: None,
+        }
+    }
+
+    /// §5.5.3 invariant 1: round-trip with and without the optional v0.3 fields.
+    #[test]
+    fn test_paired_device_record_serde_roundtrip_with_optional_fields() {
+        let mut record = sample_device("dev-full", "did:key:z6MkFullCompanion", None);
+        record.reauthorized_at = Some(1_763_720_000);
+        record.device_nostr_pubkey_hex = Some("ab".repeat(32));
+
+        let json = serde_json::to_string(&record).expect("serialization must succeed");
+        let decoded: PairedDeviceRecord =
+            serde_json::from_str(&json).expect("deserialization must succeed");
+
+        assert_eq!(decoded.device_id, record.device_id);
+        assert_eq!(decoded.device_did, record.device_did);
+        assert_eq!(decoded.revoked_at, None);
+        assert_eq!(decoded.reauthorized_at, Some(1_763_720_000));
+        assert_eq!(decoded.device_nostr_pubkey_hex, Some("ab".repeat(32)));
+
+        // Same record without either optional field also round-trips cleanly.
+        let plain = sample_device("dev-plain", "did:key:z6MkPlainCompanion", None);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        let plain_decoded: PairedDeviceRecord = serde_json::from_str(&plain_json).unwrap();
+        assert_eq!(plain_decoded.device_did, plain.device_did);
+        assert_eq!(plain_decoded.reauthorized_at, None);
+        assert_eq!(plain_decoded.device_nostr_pubkey_hex, None);
+    }
+
+    /// §5.5.3 invariant 1: legacy records pre-dating reauthorized_at /
+    /// device_nostr_pubkey_hex must deserialize with both fields as None.
+    #[test]
+    fn test_paired_device_record_legacy_json_defaults_optional_fields() {
+        let legacy = r#"{
+            "device_id": "dev-legacy",
+            "device_did": "did:key:z6MkLegacyCompanion",
+            "device_name": "Legacy iyou companion",
+            "paired_at": 1763712000,
+            "last_seen_at": 1763715600,
+            "revoked_at": null
+        }"#;
+        let decoded: PairedDeviceRecord =
+            serde_json::from_str(legacy).expect("legacy record must deserialize");
+        assert_eq!(decoded.revoked_at, None);
+        assert_eq!(decoded.reauthorized_at, None);
+        assert_eq!(decoded.device_nostr_pubkey_hex, None);
+
+        let reserialized = serde_json::to_value(&decoded).unwrap();
+        assert!(reserialized["reauthorized_at"].is_null());
+        assert!(reserialized["device_nostr_pubkey_hex"].is_null());
+    }
+
+    /// §5.5.3 invariant 2: a revoked device gets ReauthRequired and the
+    /// frame_id is NOT consumed, so the physical re-auth flow can resume.
+    #[test]
+    fn test_revoked_device_requires_reauth_without_burning_frame() {
+        let state = PairFrameState::default();
+        let resp = begin_pairing(&state).expect("frame must start");
+        let did = "did:key:z6MkRevokedCompanion";
+        let store = PairingStore {
+            devices: vec![sample_device("dev-revoked", did, Some(1_763_719_900))],
+        };
+
+        let payload = reauth_required_for_device(
+            &state,
+            &store,
+            &resp.frame_id,
+            did,
+            "",
+            "deadbeef",
+            &resp.verification_code,
+            false,
+        )
+        .expect("gate must not error")
+        .expect("revoked device must be forced through physical re-auth");
+
+        assert_eq!(payload.frame_id, resp.frame_id);
+        assert_eq!(payload.device_did, did);
+        assert_eq!(payload.revoked_at, 1_763_719_900);
+        assert_eq!(payload.verification_code, resp.verification_code);
+        assert!(state
+            .frames
+            .lock()
+            .unwrap()
+            .contains_key(&resp.frame_id), "frame_id must survive the reauth gate");
+
+        // Once the user physically confirms, the gate opens but the frame is
+        // still intact until the caller seals and consumes it.
+        let opened = reauth_required_for_device(
+            &state,
+            &store,
+            &resp.frame_id,
+            did,
+            "",
+            "deadbeef",
+            &resp.verification_code,
+            true,
+        )
+        .expect("gate must not error");
+        assert!(opened.is_none());
+        assert!(state
+            .frames
+            .lock()
+            .unwrap()
+            .contains_key(&resp.frame_id));
+    }
+
+    /// §5.5.3 invariant 3: re-authorization clears revoked_at and stamps
+    /// reauthorized_at with the fresh handshake timestamp.
+    #[test]
+    fn test_reauthorization_clears_revocation_and_stamps_timestamp() {
+        let mut record = sample_device("dev-reauth", "did:key:z6MkReauthCompanion", Some(500));
+        let now = 1_763_720_000u64;
+
+        reauthorize_device_record(&mut record, now);
+
+        assert_eq!(record.revoked_at, None);
+        assert_eq!(record.reauthorized_at, Some(now));
+        assert_eq!(record.last_seen_at, now);
+    }
+
+    /// §5.5.5 invariant 4: pruning a revoked record from pairing.json is
+    /// persisted atomically and never touches the still-paired device.
+    #[test]
+    fn test_remove_device_prunes_revoked_record_from_pairing_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "iyou_pairing_prune_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir must be creatable");
+        let path = dir.join("pairing.json");
+
+        let revoked = sample_device("dev-revoked", "did:key:z6MkPruned", Some(1_763_719_900));
+        let active = sample_device("dev-active", "did:key:z6MkStillPaired", None);
+        let store = PairingStore {
+            devices: vec![revoked.clone(), active.clone()],
+        };
+        save_pairing_store_to_path(&path, &store).expect("initial store must persist");
+
+        let mut loaded = load_pairing_store_from_path(&path).expect("store must load");
+        assert!(prune_device_record(&mut loaded, "dev-revoked"));
+        assert!(!prune_device_record(&mut loaded, "no-such-device"));
+        save_pairing_store_to_path(&path, &loaded).expect("pruned store must persist");
+
+        let final_store = load_pairing_store_from_path(&path).expect("pruned store must reload");
+        assert_eq!(final_store.devices.len(), 1);
+        assert_eq!(final_store.devices[0].device_id, "dev-active");
+        assert_eq!(final_store.devices[0].device_did, active.device_did);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

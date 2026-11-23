@@ -24,6 +24,7 @@ import DisclosureModal from "./DisclosureModal";
 import GraduationWizard from "./GraduationWizard";
 import TrustAssets from "../TrustAssets";
 import PairQrModal from "../pairing/PairQrModal";
+import RootCustodyWarningGate from "../pairing/RootCustodyWarningGate";
 
 interface ProjectZeroProps {
   onRequestChat?: (target: ChatPeerTarget) => void;
@@ -42,6 +43,7 @@ export default function ProjectZero({
   const [showDisclosureModal, setShowDisclosureModal] = useState(false);
   const [showGraduationWizard, setShowGraduationWizard] = useState(false);
   const [showPairModal, setShowPairModal] = useState(false);
+  const [showCustodyGate, setShowCustodyGate] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -193,7 +195,8 @@ export default function ProjectZero({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setShowPairModal(true)}
+                  data-testid="pair-phone-btn"
+                  onClick={() => setShowCustodyGate(true)}
                   style={{
                     padding: "0.45rem 0.85rem",
                     background: "rgba(255, 255, 255, 0.15)",
@@ -408,6 +411,17 @@ export default function ProjectZero({
       />
 
       {/* Companion Device Pairing Modal */}
+      {showCustodyGate && (
+        <RootCustodyWarningGate
+          open={showCustodyGate}
+          onProceed={() => {
+            setShowCustodyGate(false);
+            setShowPairModal(true);
+          }}
+          onCancel={() => setShowCustodyGate(false)}
+        />
+      )}
+
       <PairQrModal
         open={showPairModal}
         onClose={() => setShowPairModal(false)}
