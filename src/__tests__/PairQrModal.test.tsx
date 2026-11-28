@@ -127,4 +127,75 @@ describe("PairQrModal (Dual-Mode Mobile Device Pairing)", () => {
     expect(screen.getByAltText("Sealed seed QR code")).toHaveAttribute("src", "data:image/png;base64,mocksealedstep3");
     expect(onPaired).toHaveBeenCalled();
   });
+
+  it("handles revoked reauth required prompt, displays sole custody checkbox, and invokes pair_reauthorize_device", async () => {
+    const onPaired = vi.fn();
+    const reauthPayload = {
+      frame_id: "test-frame-uuid-999",
+      device_did: "did:key:z6MkuSmashiPhone",
+      device_name: "Smash iPhone",
+      revoked_at: 1763712000,
+      verification_code: "4K7X2M",
+      mobile_x25519_pub_hex: "deadbeef01020304",
+    };
+
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "pair_begin") return Promise.resolve(sampleFrame);
+      if (cmd === "pair_cancel") return Promise.resolve();
+      if (cmd === "pair_process_offline_response") {
+        return Promise.reject(`ERR_REVOKED_REAUTH_REQUIRED:${JSON.stringify(reauthPayload)}`);
+      }
+      if (cmd === "pair_reauthorize_device") {
+        return Promise.resolve(sampleOfflineResponse);
+      }
+      return Promise.resolve(null);
+    });
+
+    render(<PairQrModal open={true} onClose={() => {}} onPaired={onPaired} />);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("pair_begin");
+    });
+
+    // Expand details and submit offline response of previously revoked device
+    const summary = screen.getByText(/Complete Offline \/ Air-Gapped Pairing/i);
+    fireEvent.click(summary);
+
+    const textarea = screen.getByPlaceholderText(/iyouhome:\/\/pair-ack/i);
+    fireEvent.change(textarea, {
+      target: {
+        value: "iyouhome://pair-ack?frame_id=test-frame-uuid-999&x25519=deadbeef01020304&did=did:key:z6MkuSmashiPhone&name=Smash%20iPhone&code=4K7X2M",
+      },
+    });
+
+    const processBtn = screen.getByRole("button", { name: /Process Response & Seal Seed/i });
+    fireEvent.click(processBtn);
+
+    // Banner should appear
+    expect(await screen.findByTestId("reauth-required-banner")).toBeInTheDocument();
+    expect(screen.getByText(/Physical Re-Authorization Required/i)).toBeInTheDocument();
+    expect(screen.getByText(/Smash iPhone/i)).toBeInTheDocument();
+
+    const reauthBtn = screen.getByTestId("confirm-reauthorize-btn");
+    expect(reauthBtn).toBeDisabled();
+
+    // Check sole custody checkbox
+    const checkbox = screen.getByTestId("sole-custody-checkbox");
+    fireEvent.click(checkbox);
+    expect(reauthBtn).toBeEnabled();
+
+    // Click Re-Authorize
+    fireEvent.click(reauthBtn);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("pair_reauthorize_device", {
+        frameId: "test-frame-uuid-999",
+        mobileX25519PubHex: "deadbeef01020304",
+        deviceDid: "did:key:z6MkuSmashiPhone",
+        deviceName: "Smash iPhone",
+        verificationCode: "4K7X2M",
+      });
+      expect(onPaired).toHaveBeenCalled();
+    });
+  });
 });

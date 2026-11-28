@@ -21,12 +21,14 @@ import { listen } from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import PairedDeviceList, { PairedDeviceRecord } from "./pairing/PairedDeviceList";
 import PairQrModal from "./pairing/PairQrModal";
+import RootCustodyWarningGate from "./pairing/RootCustodyWarningGate";
 
 export default function DevicePairing() {
   const [devices, setDevices] = useState<PairedDeviceRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showPairModal, setShowPairModal] = useState(false);
+  const [showCustodyGate, setShowCustodyGate] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -100,7 +102,7 @@ export default function DevicePairing() {
         </h3>
         <button
           data-testid="pair-mobile-device-btn"
-          onClick={() => setShowPairModal(true)}
+          onClick={() => setShowCustodyGate(true)}
           className="btn-primary bg-violet-600 hover:bg-violet-700 text-white font-medium rounded-lg shadow-sm transition-colors"
           style={{ padding: "0.45rem 0.95rem", fontSize: "0.85rem", cursor: "pointer" }}
         >
@@ -133,6 +135,17 @@ export default function DevicePairing() {
         </p>
       ) : (
         <PairedDeviceList devices={devices} onChanged={refresh} />
+      )}
+
+      {showCustodyGate && (
+        <RootCustodyWarningGate
+          open={showCustodyGate}
+          onProceed={() => {
+            setShowCustodyGate(false);
+            setShowPairModal(true);
+          }}
+          onCancel={() => setShowCustodyGate(false)}
+        />
       )}
 
       {showPairModal && (

@@ -24,6 +24,7 @@ import DisclosureModal from "./DisclosureModal";
 import GraduationWizard from "./GraduationWizard";
 import TrustAssets from "../TrustAssets";
 import PairQrModal from "../pairing/PairQrModal";
+import RootCustodyWarningGate from "../pairing/RootCustodyWarningGate";
 import { useSimpleMode } from "../../context/SimpleModeContext";
 
 interface ProjectZeroProps {
@@ -44,6 +45,7 @@ export default function ProjectZero({
   const [showDisclosureModal, setShowDisclosureModal] = useState(false);
   const [showGraduationWizard, setShowGraduationWizard] = useState(false);
   const [showPairModal, setShowPairModal] = useState(false);
+  const [showCustodyGate, setShowCustodyGate] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -200,7 +202,8 @@ export default function ProjectZero({
           </button>
           <button
             type="button"
-            onClick={() => setShowPairModal(true)}
+            data-testid="pair-phone-btn"
+            onClick={() => setShowCustodyGate(true)}
             style={{
               padding: "0.6rem 0.9rem",
               background: "rgba(255, 255, 255, 0.15)",
@@ -332,7 +335,7 @@ export default function ProjectZero({
             transition: "all 0.15s ease",
           }}
         >
-          👥 Contacts ({contacts.length})
+          👥 {simpleMode ? "Contacts" : "Contact Enclave"} ({contacts.length})
         </button>
         <button
           type="button"
@@ -396,6 +399,16 @@ export default function ProjectZero({
         isOpen={showGraduationWizard}
         onClose={() => setShowGraduationWizard(false)}
         onRefresh={fetchData}
+      />
+
+      {/* Full Companion Pairing (PairingManifestV2) Root Custody Gate */}
+      <RootCustodyWarningGate
+        open={showCustodyGate}
+        onClose={() => setShowCustodyGate(false)}
+        onAcknowledge={() => {
+          setShowCustodyGate(false);
+          setShowPairModal(true);
+        }}
       />
 
       {/* Companion Device Pairing Modal */}
