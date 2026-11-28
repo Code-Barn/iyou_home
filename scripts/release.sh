@@ -41,6 +41,7 @@
 #   SKIP_LINUX=1    skip the remote dc13 Linux build
 #   SKIP_WINDOWS=1  skip the Windows NSIS GitHub Actions build dispatch / sync
 #   SKIP_UPLOAD=1   skip tagging + GitHub release publish (staging only)
+#   ALLOW_NON_MAIN=1 permit release build from branches other than main
 #   RELEASE_NOTES   custom release notes text
 #   RELEASE_REMOTE  target git remote (default: auto-detected)
 #   WINDOWS_EXE     explicit path to a Windows NSIS .exe to stage into the payload
@@ -248,6 +249,8 @@ for a in data.get("assets", []):
         h["mac"] = digest
     elif name.endswith(".deb"):
         h["deb"] = digest
+    elif name.endswith(".AppImage"):
+        h["app"] = digest
 w = h.get("win", "")
 m = h.get("mac", "")
 d = h.get("deb", "")
@@ -1795,6 +1798,7 @@ if [[ "${BUMP_ARG}" == "--help" || "${BUMP_ARG}" == "-h" ]]; then
   echo ""
   echo "Environment variables:"
   echo "  BUMP          Alternative to positional argument"
+  echo "  ALLOW_NON_MAIN=1 Permit release builds from non-main branches"
   echo "  SKIP_MAC=1    Skip local macOS build"
   echo "  SKIP_LINUX=1  Skip remote dc13 Linux build"
   echo "  SKIP_WINDOWS=1 Skip Windows NSIS GitHub Actions build dispatch / sync"
@@ -1813,8 +1817,24 @@ fi
 
 # Remote resolution
 pick_release_remote() {
+  # Prefer single-URL GitHub remotes (origin, gh) so multi-remote setups like pushall don't fail releases
+  for r in origin gh; do
+    if git config --get "remote.$r.url" >/dev/null 2>&1; then
+      local push_urls
+      push_urls="$(git remote get-url --all --push "$r" 2>/dev/null || git remote get-url "$r" 2>/dev/null || true)"
+      local url_count
+      url_count="$(echo "$push_urls" | grep -v '^[[:space:]]*$' | wc -l | tr -d ' ')"
+      if [[ "$url_count" -eq 1 ]]; then
+        case "$push_urls" in
+          *github.com*Code-Barn/iyou_home*) echo "$r"; return 0 ;;
+        esac
+      fi
+    fi
+  done
+
+  # Fallback to any remote pointing to GitHub (including pushall)
   for r in pushall origin gh; do
-    if url="$(git config --get "remote.$r.url")"; then
+    if url="$(git config --get "remote.$r.url" 2>/dev/null)"; then
       case "$url" in
         *github.com*Code-Barn/iyou_home*) echo "$r"; return 0 ;;
       esac
@@ -1879,10 +1899,8 @@ case "$BUMP_ARG" in
       ' "$NEW_VERSION"
 
       # 4. Update src-tauri/Cargo.lock
-      # Not --quiet: a cold Tauri dependency build takes minutes, and --quiet
-      # prints nothing at all, which is indistinguishable from a hung script.
-      # --message-format short keeps output to one line per crate.
-      cargo check --manifest-path src-tauri/Cargo.toml --message-format short
+      # Use metadata generation to cleanly sync Cargo.lock without redundant dev profile compilation
+      cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 >/dev/null 2>&1 || cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
 
       # 5. Commit the 5 manifests
       git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
@@ -1908,6 +1926,10 @@ log "Release payload dir: ${RELEASE_DIR}"
 
 if [[ "${DRY_RUN:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
   [[ -z "$(git status --porcelain)" ]] || fail "git working tree is dirty; commit or stash before releasing"
+  CURRENT_BRANCH="$(git branch --show-current 2>/dev/null || true)"
+  if [[ "$CURRENT_BRANCH" != "main" && "${ALLOW_NON_MAIN:-0}" != "1" ]]; then
+    fail "Releases must be built and published from 'main' (current branch: '${CURRENT_BRANCH:-detached}'). Merge '$CURRENT_BRANCH' into 'main' before releasing, or pass ALLOW_NON_MAIN=1 to override."
+  fi
 fi
 git rev-parse --git-dir >/dev/null
 
@@ -2011,14 +2033,14 @@ if [[ "${SKIP_LINUX:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" ]]; then
       tar_flags+=(--no-xattrs)
     fi
 
-    remote_cmd='set -euo pipefail; export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games"; rm -rf ~/build-runner; mkdir -p ~/build-runner; tar -xzf - -C ~/build-runner; cd ~/build-runner; npm ci; npm run tauri build; ls -1 src-tauri/target/release/bundle/deb/*.deb src-tauri/target/release/bundle/appimage/*.AppImage'
+    remote_cmd='set -euo pipefail; export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games"; mkdir -p "$HOME/build-cache/target"; export CARGO_TARGET_DIR="$HOME/build-cache/target"; rm -rf ~/build-runner; mkdir -p ~/build-runner; tar -xzf - -C ~/build-runner; cd ~/build-runner; ln -sfn "$HOME/build-cache/target" src-tauri/target; npm ci; npm run tauri build; ls -1 "$CARGO_TARGET_DIR/release/bundle/deb/"*.deb "$CARGO_TARGET_DIR/release/bundle/appimage/"*.AppImage'
 
     tar "${tar_flags[@]}" -czf - -C "$ROOT" . | ssh -o BatchMode=yes dc13 "$remote_cmd"
 
     mkdir -p "$RELEASE_DIR"
-    scp "dc13:~/build-runner/src-tauri/target/release/bundle/deb/"*.deb "$RELEASE_DIR/"
-    scp "dc13:~/build-runner/src-tauri/target/release/bundle/appimage/"*.AppImage "$RELEASE_DIR/"
-    scp "dc13:~/build-runner/src-tauri/target/release/bundle/rpm/"*.rpm "$RELEASE_DIR/" 2>/dev/null || true
+    scp "dc13:~/build-cache/target/release/bundle/deb/"*.deb "$RELEASE_DIR/" 2>/dev/null || scp "dc13:~/build-runner/src-tauri/target/release/bundle/deb/"*.deb "$RELEASE_DIR/"
+    scp "dc13:~/build-cache/target/release/bundle/appimage/"*.AppImage "$RELEASE_DIR/" 2>/dev/null || scp "dc13:~/build-runner/src-tauri/target/release/bundle/appimage/"*.AppImage "$RELEASE_DIR/"
+    scp "dc13:~/build-cache/target/release/bundle/rpm/"*.rpm "$RELEASE_DIR/" 2>/dev/null || scp "dc13:~/build-runner/src-tauri/target/release/bundle/rpm/"*.rpm "$RELEASE_DIR/" 2>/dev/null || true
 
     log "Linux bundles staged: .deb, .AppImage (+ .rpm)"
   fi
@@ -2044,6 +2066,16 @@ if [[ "${SKIP_UPLOAD:-0}" != "1" ]]; then
     log "Created tag v${VERSION}"
   fi
   git push "$REMOTE" "refs/tags/v${VERSION}:refs/tags/v${VERSION}" || log "tag already present on remote"
+
+  # Best-effort mirror push to QNAP backup repository (non-fatal, avoids offline mirror blockers)
+  qnap_target="ssh://iyou@qnap:/share/homes/iyou/repos/iyou_home.git"
+  if ssh -o BatchMode=yes -o ConnectTimeout=3 qnap true >/dev/null 2>&1; then
+    log "Mirroring release commit and tag to QNAP backup repository..."
+    git push --quiet "$qnap_target" HEAD "refs/tags/v${VERSION}:refs/tags/v${VERSION}" 2>/dev/null || \
+      warn "Failed to mirror release to QNAP backup repo; continuing release."
+  else
+    log "QNAP host unreachable via SSH; skipping backup mirror push."
+  fi
 
   notes="${RELEASE_NOTES:-Automated Sovereign Desktop Build}"
   # Embed the P2P mirror metadata directly in the body so the CORS-friendly
