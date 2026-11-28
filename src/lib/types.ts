@@ -202,7 +202,7 @@ export interface UserPreferences {
   enclave_lock_mode?: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase";
   /** Accessible Simple Mode toggle. */
   simple_mode?: boolean;
-  /** Visual appearance theme: "daylight" (default) or "obsidian" dark. */
+  /** Visual appearance theme: "obsidian" (default) or "daylight" light. */
   appearance?: "daylight" | "obsidian";
 }
 
@@ -300,7 +300,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   public_persona_broadcast: true,
   enclave_lock_mode: "biometric_only",
   simple_mode: false,
-  appearance: "daylight",
+  appearance: "obsidian",
 };
 
 export interface KeyCustodyDiagnostic {

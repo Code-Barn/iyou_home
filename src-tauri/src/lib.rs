@@ -161,7 +161,7 @@ pub fn default_enclave_lock_mode() -> String {
 }
 
 pub fn default_appearance() -> String {
-    "daylight".to_string()
+    "obsidian".to_string()
 }
 
 /// RFC-002 default mutual-contact threshold (5).

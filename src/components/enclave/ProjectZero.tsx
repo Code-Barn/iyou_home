@@ -24,6 +24,7 @@ import DisclosureModal from "./DisclosureModal";
 import GraduationWizard from "./GraduationWizard";
 import TrustAssets from "../TrustAssets";
 import PairQrModal from "../pairing/PairQrModal";
+import { useSimpleMode } from "../../context/SimpleModeContext";
 
 interface ProjectZeroProps {
   onRequestChat?: (target: ChatPeerTarget) => void;
@@ -35,6 +36,7 @@ export default function ProjectZero({
   onRequestChat,
   setActiveProfile,
 }: ProjectZeroProps) {
+  const { simpleMode } = useSimpleMode();
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [contacts, setContacts] = useState<PeerContact[]>([]);
   const [activeDid, setActiveDid] = useState<string | null>(null);
@@ -88,211 +90,199 @@ export default function ProjectZero({
           background: "linear-gradient(135deg, #1e1b4b 0%, #312e81 50%, #4338ca 100%)",
           color: "white",
           padding: "1.5rem",
-          borderRadius: "12px",
+          borderRadius: "16px",
           marginBottom: "1.5rem",
-          boxShadow: "0 4px 12px rgba(49, 46, 129, 0.25)",
+          boxShadow: "0 4px 16px rgba(49, 46, 129, 0.25)",
+          display: "flex",
+          flexDirection: "column",
+          gap: "1.15rem",
+          width: "100%",
+          boxSizing: "border-box",
         }}
       >
+        {/* Row 1: Header + Posture Badge */}
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem" }}>
+          <div
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "0.4rem",
+              background: "rgba(255, 255, 255, 0.15)",
+              backdropFilter: "blur(4px)",
+              padding: "0.25rem 0.75rem",
+              borderRadius: "20px",
+              fontSize: "0.8rem",
+              fontWeight: 600,
+              width: "fit-content",
+              border: "1px solid rgba(255, 255, 255, 0.2)",
+            }}
+          >
+            {simpleMode ? "🛡️ Secure Identity Vault Active" : "🛡️ Air-Gapped Zero Enclave Active"}
+          </div>
+          <h2
+            style={{
+              margin: "0.25rem 0 0",
+              color: "white",
+              borderBottom: "none",
+              padding: 0,
+              fontSize: "1.6rem",
+            }}
+          >
+            Project Zero
+          </h2>
+          <p
+            style={{
+              margin: 0,
+              color: "rgba(255, 255, 255, 0.8)",
+              fontSize: "0.9rem",
+            }}
+          >
+            {simpleMode
+              ? "Manage Sovereign Profiles & Verified Peer Contacts"
+              : "Multi-Tier Persona Matrix & Cryptographic Peer Trust Enclave"}
+          </p>
+        </div>
+
+        {/* Row 2: Quick Actions Grid */}
         <div
           style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "flex-start",
-            flexWrap: "wrap",
-            gap: "1rem",
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(145px, 1fr))",
+            gap: "0.75rem",
+            width: "100%",
           }}
         >
-            <div>
-              <div
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "0.4rem",
-                  background: "rgba(255, 255, 255, 0.15)",
-                  backdropFilter: "blur(4px)",
-                  padding: "0.25rem 0.75rem",
-                  borderRadius: "20px",
-                  fontSize: "0.8rem",
-                  fontWeight: 600,
-                  marginBottom: "0.5rem",
-                  border: "1px solid rgba(255, 255, 255, 0.2)",
-                }}
-              >
-                🛡️ Air-Gapped Zero Enclave Active
-              </div>
-              <h2
-                style={{
-                  margin: "0 0 0.25rem",
-                  color: "white",
-                  borderBottom: "none",
-                  padding: 0,
-                  fontSize: "1.6rem",
-                }}
-              >
-                Project Zero
-              </h2>
-              <p
-                style={{
-                  margin: 0,
-                  color: "rgba(255, 255, 255, 0.8)",
-                  fontSize: "0.9rem",
-                }}
-              >
-                Multi-Tier Persona Matrix & Cryptographic Peer Trust Enclave
-              </p>
-            </div>
+          <button
+            type="button"
+            onClick={() => setShowDisclosureModal(true)}
+            style={{
+              padding: "0.6rem 0.9rem",
+              background: "rgba(255, 255, 255, 0.15)",
+              color: "white",
+              border: "1px solid rgba(255, 255, 255, 0.25)",
+              borderRadius: "8px",
+              fontWeight: 600,
+              fontSize: "0.85rem",
+              cursor: "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "0.4rem",
+              minHeight: "40px",
+              transition: "all 0.15s ease",
+            }}
+          >
+            <span>📷</span>
+            <span>Scan QR</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowDisclosureModal(true)}
+            style={{
+              padding: "0.6rem 0.9rem",
+              background: "rgba(255, 255, 255, 0.15)",
+              color: "white",
+              border: "1px solid rgba(255, 255, 255, 0.25)",
+              borderRadius: "8px",
+              fontWeight: 600,
+              fontSize: "0.85rem",
+              cursor: "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "0.4rem",
+              minHeight: "40px",
+              transition: "all 0.15s ease",
+            }}
+          >
+            <span>🪪</span>
+            <span>My Contact QR</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowPairModal(true)}
+            style={{
+              padding: "0.6rem 0.9rem",
+              background: "rgba(255, 255, 255, 0.15)",
+              color: "white",
+              border: "1px solid rgba(255, 255, 255, 0.25)",
+              borderRadius: "8px",
+              fontWeight: 600,
+              fontSize: "0.85rem",
+              cursor: "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "0.4rem",
+              minHeight: "40px",
+              transition: "all 0.15s ease",
+            }}
+          >
+            <span>📱</span>
+            <span>Pair Phone</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowGraduationWizard(true)}
+            style={{
+              padding: "0.6rem 0.9rem",
+              background: "linear-gradient(135deg, #065f46 0%, #059669 100%)",
+              color: "white",
+              border: "1px solid rgba(255, 255, 255, 0.3)",
+              borderRadius: "8px",
+              fontWeight: 600,
+              fontSize: "0.85rem",
+              cursor: "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "0.4rem",
+              boxShadow: "0 2px 6px rgba(0, 0, 0, 0.3)",
+              minHeight: "40px",
+              transition: "all 0.15s ease",
+            }}
+          >
+            <span>👑</span>
+            <span>Claim Custody</span>
+          </button>
+        </div>
 
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                alignItems: "flex-end",
-                gap: "0.75rem",
-              }}
-            >
-              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", justifyContent: "flex-end" }}>
-                <button
-                  type="button"
-                  onClick={() => setShowDisclosureModal(true)}
-                  style={{
-                    padding: "0.45rem 0.85rem",
-                    background: "rgba(255, 255, 255, 0.15)",
-                    color: "white",
-                    border: "1px solid rgba(255, 255, 255, 0.25)",
-                    borderRadius: "8px",
-                    fontWeight: 600,
-                    fontSize: "0.8rem",
-                    cursor: "pointer",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "0.3rem",
-                  }}
-                >
-                  <span>📷</span>
-                  <span>Scan QR</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowDisclosureModal(true)}
-                  style={{
-                    padding: "0.45rem 0.85rem",
-                    background: "rgba(255, 255, 255, 0.15)",
-                    color: "white",
-                    border: "1px solid rgba(255, 255, 255, 0.25)",
-                    borderRadius: "8px",
-                    fontWeight: 600,
-                    fontSize: "0.8rem",
-                    cursor: "pointer",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "0.3rem",
-                  }}
-                >
-                  <span>🪪</span>
-                  <span>My Contact QR</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowPairModal(true)}
-                  style={{
-                    padding: "0.45rem 0.85rem",
-                    background: "rgba(255, 255, 255, 0.15)",
-                    color: "white",
-                    border: "1px solid rgba(255, 255, 255, 0.25)",
-                    borderRadius: "8px",
-                    fontWeight: 600,
-                    fontSize: "0.8rem",
-                    cursor: "pointer",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "0.3rem",
-                  }}
-                >
-                  <span>📱</span>
-                  <span>Pair Phone</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowGraduationWizard(true)}
-                  style={{
-                    padding: "0.45rem 0.85rem",
-                    background: "linear-gradient(135deg, #065f46 0%, #059669 100%)",
-                    color: "white",
-                    border: "1px solid rgba(255, 255, 255, 0.3)",
-                    borderRadius: "8px",
-                    fontWeight: 600,
-                    fontSize: "0.8rem",
-                    cursor: "pointer",
-                    boxShadow: "0 2px 6px rgba(0, 0, 0, 0.3)",
-                  }}
-                >
-                  👑 Claim Custody
-                </button>
-              </div>
-
-              <div
-                style={{
-                  display: "flex",
-                  gap: "1rem",
-                  background: "rgba(0, 0, 0, 0.2)",
-                  padding: "0.75rem 1rem",
-                  borderRadius: "8px",
-                  fontSize: "0.85rem",
-                }}
-              >
-            <div style={{ textAlign: "center" }}>
-              <div style={{ fontSize: "1.1rem", fontWeight: 700 }}>
-                {anchorCount}
-              </div>
-              <div style={{ fontSize: "0.7rem", color: "#c7d2fe" }}>
-                Anchor (L0)
-              </div>
+        {/* Row 3: Full-width 4-stat Metrics Bar */}
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(4, 1fr)",
+            background: "rgba(0, 0, 0, 0.25)",
+            padding: "0.75rem 1rem",
+            borderRadius: "10px",
+            border: "1px solid rgba(255, 255, 255, 0.15)",
+            width: "100%",
+            boxSizing: "border-box",
+            textAlign: "center",
+          }}
+        >
+          <div>
+            <div style={{ fontSize: "1.2rem", fontWeight: 700 }}>{anchorCount}</div>
+            <div style={{ fontSize: "0.75rem", color: "#c7d2fe", marginTop: "0.1rem" }}>
+              {simpleMode ? "Master Key (L0)" : "Anchor (L0)"}
             </div>
-            <div
-              style={{
-                width: "1px",
-                background: "rgba(255,255,255,0.2)",
-                margin: "0 0.2rem",
-              }}
-            />
-            <div style={{ textAlign: "center" }}>
-              <div style={{ fontSize: "1.1rem", fontWeight: 700 }}>
-                {personaCount}
-              </div>
-              <div style={{ fontSize: "0.7rem", color: "#c7d2fe" }}>
-                Primary (L1)
-              </div>
+          </div>
+          <div style={{ borderLeft: "1px solid rgba(255,255,255,0.15)" }}>
+            <div style={{ fontSize: "1.2rem", fontWeight: 700 }}>{personaCount}</div>
+            <div style={{ fontSize: "0.75rem", color: "#c7d2fe", marginTop: "0.1rem" }}>
+              {simpleMode ? "Main Profile (L1)" : "Primary (L1)"}
             </div>
-            <div
-              style={{
-                width: "1px",
-                background: "rgba(255,255,255,0.2)",
-                margin: "0 0.2rem",
-              }}
-            />
-            <div style={{ textAlign: "center" }}>
-              <div style={{ fontSize: "1.1rem", fontWeight: 700 }}>
-                {burnerCount}
-              </div>
-              <div style={{ fontSize: "0.7rem", color: "#c7d2fe" }}>
-                Burners (L2+)
-              </div>
+          </div>
+          <div style={{ borderLeft: "1px solid rgba(255,255,255,0.15)" }}>
+            <div style={{ fontSize: "1.2rem", fontWeight: 700 }}>{burnerCount}</div>
+            <div style={{ fontSize: "0.75rem", color: "#c7d2fe", marginTop: "0.1rem" }}>
+              {simpleMode ? "Disposable Profiles (L2+)" : "Burners (L2+)"}
             </div>
-            <div
-              style={{
-                width: "1px",
-                background: "rgba(255,255,255,0.2)",
-                margin: "0 0.2rem",
-              }}
-            />
-            <div style={{ textAlign: "center" }}>
-              <div style={{ fontSize: "1.1rem", fontWeight: 700 }}>
-                {contacts.length}
-              </div>
-              <div style={{ fontSize: "0.7rem", color: "#c7d2fe" }}>
-                Contacts
-              </div>
-            </div>
+          </div>
+          <div style={{ borderLeft: "1px solid rgba(255,255,255,0.15)" }}>
+            <div style={{ fontSize: "1.2rem", fontWeight: 700 }}>{contacts.length}</div>
+            <div style={{ fontSize: "0.75rem", color: "#c7d2fe", marginTop: "0.1rem" }}>
+              {simpleMode ? "Saved Contacts" : "Contacts"}
             </div>
           </div>
         </div>
@@ -304,61 +294,62 @@ export default function ProjectZero({
       <div
         style={{
           display: "flex",
-          gap: "0.75rem",
+          gap: "0.5rem",
           marginBottom: "1.5rem",
-          borderBottom: "2px solid #e5e7eb",
-          paddingBottom: "0.5rem",
+          borderBottom: "1px solid var(--border-card)",
+          paddingBottom: "0.75rem",
         }}
       >
         <button
           type="button"
           onClick={() => setSubTab("matrix")}
           style={{
-            padding: "0.6rem 1.2rem",
-            background: subTab === "matrix" ? "#312e81" : "transparent",
-            color: subTab === "matrix" ? "white" : "#4b5563",
-            border: "none",
-            borderRadius: "6px",
+            padding: "0.55rem 1.15rem",
+            background: subTab === "matrix" ? "var(--accent-violet)" : "var(--surface-subtle)",
+            color: subTab === "matrix" ? "#ffffff" : "var(--text-secondary)",
+            border: subTab === "matrix" ? "1px solid var(--accent-violet-light)" : "1px solid var(--border-card)",
+            borderRadius: "8px",
             fontWeight: 600,
-            fontSize: "0.9rem",
-            boxShadow: subTab === "matrix" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
+            fontSize: "0.88rem",
+            cursor: "pointer",
+            transition: "all 0.15s ease",
           }}
         >
-          🎭 Persona Matrix ({profiles.length})
+          🎭 {simpleMode ? "Profiles" : "Persona Matrix"} ({profiles.length})
         </button>
         <button
           type="button"
           onClick={() => setSubTab("contacts")}
           style={{
-            padding: "0.6rem 1.2rem",
-            background: subTab === "contacts" ? "#312e81" : "transparent",
-            color: subTab === "contacts" ? "white" : "#4b5563",
-            border: "none",
-            borderRadius: "6px",
+            padding: "0.55rem 1.15rem",
+            background: subTab === "contacts" ? "var(--accent-violet)" : "var(--surface-subtle)",
+            color: subTab === "contacts" ? "#ffffff" : "var(--text-secondary)",
+            border: subTab === "contacts" ? "1px solid var(--accent-violet-light)" : "1px solid var(--border-card)",
+            borderRadius: "8px",
             fontWeight: 600,
-            fontSize: "0.9rem",
-            boxShadow:
-              subTab === "contacts" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
+            fontSize: "0.88rem",
+            cursor: "pointer",
+            transition: "all 0.15s ease",
           }}
         >
-          👥 Contact Enclave ({contacts.length})
+          👥 Contacts ({contacts.length})
         </button>
         <button
           type="button"
           onClick={() => setSubTab("credentials")}
           style={{
-            padding: "0.6rem 1.2rem",
-            background: subTab === "credentials" ? "#312e81" : "transparent",
-            color: subTab === "credentials" ? "white" : "#4b5563",
-            border: "none",
-            borderRadius: "6px",
+            padding: "0.55rem 1.15rem",
+            background: subTab === "credentials" ? "var(--accent-violet)" : "var(--surface-subtle)",
+            color: subTab === "credentials" ? "#ffffff" : "var(--text-secondary)",
+            border: subTab === "credentials" ? "1px solid var(--accent-violet-light)" : "1px solid var(--border-card)",
+            borderRadius: "8px",
             fontWeight: 600,
-            fontSize: "0.9rem",
-            boxShadow:
-              subTab === "credentials" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
+            fontSize: "0.88rem",
+            cursor: "pointer",
+            transition: "all 0.15s ease",
           }}
         >
-          📜 Credentials
+          📜 {simpleMode ? "Verified Cards" : "Credentials"}
         </button>
       </div>
 
