@@ -39,13 +39,13 @@ import BanModal from "./BanModal";
 type AdminTab = "members" | "bans" | "graph";
 
 const TAB_STYLE = (active: boolean): CSSProperties => ({
-  padding: "0.6rem 1.2rem",
-  background: active ? "#312e81" : "transparent",
-  color: active ? "#ffffff" : "#4b5563",
-  border: "none",
+  padding: "0.5rem 1rem",
+  background: active ? "var(--pill-active-bg)" : "transparent",
+  color: active ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
+  border: "1px solid " + (active ? "var(--accent-violet)" : "transparent"),
   borderRadius: "6px",
   fontWeight: 600,
-  fontSize: "0.9rem",
+  fontSize: "0.85rem",
   cursor: "pointer",
   transition: "all 0.15s",
 });
@@ -164,16 +164,16 @@ export default function AdminPanel() {
             gap: "0.75rem",
             padding: "1rem 1.25rem",
             borderRadius: "8px",
-            background: "#fffbeb",
-            border: "1px solid #fde68a",
+            background: "rgba(245, 158, 11, 0.12)",
+            border: "1px solid rgba(245, 158, 11, 0.3)",
           }}
         >
           <span style={{ fontSize: "1.4rem" }}>{"\uD83D\uDD12"}</span>
           <div>
-            <div style={{ fontWeight: 700, fontSize: "0.95rem", color: "#92400e" }}>
+            <div style={{ fontWeight: 700, fontSize: "0.95rem", color: "var(--text-primary)" }}>
               Admin access locked
             </div>
-            <div style={{ fontSize: "0.82rem", color: "#92400e", marginTop: "0.2rem" }}>
+            <div style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginTop: "0.2rem" }}>
               The active Level 1 DID is not an authorized <code>admin_dids</code> entry.
               Role {"admin"} is granted via <code>set_issuer_role</code> (mirrors the
               node-side admin list). Every <code>admin_*</code> command returns{" "}
@@ -198,7 +198,7 @@ export default function AdminPanel() {
         }}
       >
         <div>
-          <h3 style={{ fontSize: "1.05rem", fontWeight: 700, color: "#0f172a", margin: 0 }}>
+          <h3 style={{ fontSize: "1.05rem", fontWeight: 700, color: "var(--text-primary)", margin: 0 }}>
             {"\uD83D\uDEE1\uFE0F"} Satellite Admin
           </h3>
           <div style={{ fontSize: "0.8rem", color: "#6b7280", marginTop: "0.25rem", display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>

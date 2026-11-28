@@ -134,25 +134,27 @@ export default function BanModal({ target, onClose, onBanned }: BanModalProps) {
         aria-label="Ban identity"
         onClick={(e) => e.stopPropagation()}
         style={{
-          background: "#ffffff",
+          background: "var(--surface-card)",
+          color: "var(--text-primary)",
+          border: "1px solid var(--border-card)",
           borderRadius: "12px",
           padding: "1.4rem",
           maxWidth: 500,
           width: "92%",
           maxHeight: "90vh",
           overflowY: "auto",
-          boxShadow: "0 20px 50px rgba(0,0,0,0.3)",
+          boxShadow: "0 20px 50px rgba(0,0,0,0.4)",
         }}
       >
         {report ? (
           <>
             <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.7rem" }}>
               <span style={{ fontSize: "1.2rem" }}>{"\uD83D\uDEAB"}</span>
-              <h3 style={{ margin: 0, fontSize: "1.05rem", color: "#0f172a" }}>
+              <h3 style={{ margin: 0, fontSize: "1.05rem", color: "var(--text-primary)" }}>
                 Ban enforced
               </h3>
             </div>
-            <p data-testid="ban-report-summary" style={{ fontSize: "0.85rem", color: "#374151", margin: "0 0 1rem" }}>
+            <p data-testid="ban-report-summary" style={{ fontSize: "0.85rem", color: "var(--text-secondary)", margin: "0 0 1rem" }}>
               Ban #{report.ban_id} for <b>{shortDid(report.did)}</b> —{" "}
               {report.severed_conns} conn(s) severed, {report.pruned_tokens} invite(s)
               pruned, {report.tombstones} event(s) tombstoned,{" "}
@@ -167,11 +169,11 @@ export default function BanModal({ target, onClose, onBanned }: BanModalProps) {
           </>
         ) : (
           <>
-            <h3 style={{ margin: "0 0 0.5rem", fontSize: "1.05rem", color: "#0f172a" }}>
+            <h3 style={{ margin: "0 0 0.5rem", fontSize: "1.05rem", color: "var(--text-primary)" }}>
               {"\uD83D\uDEAB"} Ban identity
             </h3>
-            <p style={{ fontSize: "0.8rem", color: "#6b7280", margin: "0 0 1rem", wordBreak: "break-all" }}>
-              Target DID: <code data-testid="ban-target-did" style={{ background: "#f3f4f6", padding: "0.1rem 0.4rem", borderRadius: 4 }}>{target.did}</code>
+            <p style={{ fontSize: "0.8rem", color: "var(--text-secondary)", margin: "0 0 1rem", wordBreak: "break-all" }}>
+              Target DID: <code data-testid="ban-target-did" style={{ background: "var(--surface-sunken)", color: "var(--text-mono)", border: "1px solid var(--border-card)", padding: "0.1rem 0.4rem", borderRadius: 4 }}>{target.did}</code>
             </p>
 
             <label style={{ display: "block", marginBottom: "0.85rem", fontSize: "0.85rem", fontWeight: 600 }}>

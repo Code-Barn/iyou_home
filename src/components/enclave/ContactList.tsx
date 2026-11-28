@@ -19,6 +19,7 @@ import React, { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ChatPeerTarget, PeerContact, TrustLevel } from "../../lib/types";
+import { useSimpleMode } from "../../context/SimpleModeContext";
 
 interface ContactListProps {
   contacts: PeerContact[];
@@ -52,9 +53,9 @@ function getTrustBadgeInfo(trustLevel: TrustLevel | string): {
     return {
       label: "Trusted Alliance",
       badgeStyle: {
-        background: "#d1fae5",
-        color: "#065f46",
-        border: "1px solid #6ee7b7",
+        background: "rgba(16, 185, 129, 0.15)",
+        color: "var(--status-unlocked)",
+        border: "1px solid rgba(16, 185, 129, 0.3)",
       },
     };
   }
@@ -62,18 +63,18 @@ function getTrustBadgeInfo(trustLevel: TrustLevel | string): {
     return {
       label: "Inner Circle",
       badgeStyle: {
-        background: "#f3e8ff",
-        color: "#6b21a8",
-        border: "1px solid #d8b4fe",
+        background: "rgba(124, 58, 237, 0.15)",
+        color: "var(--accent-violet-light)",
+        border: "1px solid rgba(124, 58, 237, 0.3)",
       },
     };
   }
   return {
     label: "Peer",
     badgeStyle: {
-      background: "#f1f5f9",
-      color: "#334155",
-      border: "1px solid #cbd5e1",
+      background: "var(--surface-sunken)",
+      color: "var(--text-secondary)",
+      border: "1px solid var(--border-card)",
     },
   };
 }
@@ -84,6 +85,7 @@ export default function ContactList({
   onOpenDisclosure,
   onOpenChat,
 }: ContactListProps) {
+  const { simpleMode } = useSimpleMode();
   const [searchQuery, setSearchQuery] = useState("");
   const [showUpsertModal, setShowUpsertModal] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
@@ -407,8 +409,8 @@ export default function ContactList({
                 style={{
                   padding: "1rem",
                   borderRadius: "8px",
-                  background: "white",
-                  border: "1px solid #e5e7eb",
+                  background: "var(--surface-card)",
+                  border: "1px solid var(--border-card)",
                   boxShadow: "0 1px 3px rgba(0,0,0,0.05)",
                 }}
               >
@@ -432,7 +434,7 @@ export default function ContactList({
                         flexWrap: "wrap",
                       }}
                     >
-                      <strong style={{ fontSize: "1.05rem" }}>
+                      <strong style={{ fontSize: "1.05rem", color: "var(--text-primary)" }}>
                         {contact.display_name}
                       </strong>
                       <span
@@ -456,9 +458,9 @@ export default function ContactList({
                             padding: "0.1rem 0.5rem",
                             borderRadius: "10px",
                             fontSize: "0.7rem",
-                            background: "#ede9fe",
-                            color: "#6d28d9",
-                            border: "1px solid #ddd6fe",
+                            background: "rgba(124, 58, 237, 0.15)",
+                            color: "var(--accent-violet-light)",
+                            border: "1px solid rgba(124, 58, 237, 0.3)",
                             cursor: "pointer",
                           }}
                           title="View Cryptographic Attestation Receipt"
@@ -474,17 +476,21 @@ export default function ContactList({
                         alignItems: "center",
                         gap: "0.4rem",
                         marginTop: "0.3rem",
-                        fontFamily: "monospace",
+                        fontFamily: simpleMode ? "inherit" : "monospace",
                         fontSize: "0.8rem",
-                        color: "#4b5563",
+                        color: "var(--text-secondary)",
                       }}
                     >
-                      <span title={isInnerCircle(contact.trust_level) && !revealedPeers.has(contact.peer_id) ? "Hidden — click 🙈 to reveal" : contact.peer_id}>
-                        {isInnerCircle(contact.trust_level) && !revealedPeers.has(contact.peer_id)
-                          ? formatMaskedKey(contact.peer_id)
-                          : truncateString(contact.peer_id, 24, 10)}
-                      </span>
-                      {isInnerCircle(contact.trust_level) && (
+                      {simpleMode ? (
+                        <span>Verified Sovereign Contact</span>
+                      ) : (
+                        <span title={isInnerCircle(contact.trust_level) && !revealedPeers.has(contact.peer_id) ? "Hidden — click 🙈 to reveal" : contact.peer_id}>
+                          {isInnerCircle(contact.trust_level) && !revealedPeers.has(contact.peer_id)
+                            ? formatMaskedKey(contact.peer_id)
+                            : truncateString(contact.peer_id, 24, 10)}
+                        </span>
+                      )}
+                      {!simpleMode && isInnerCircle(contact.trust_level) && (
                         <button
                           type="button"
                           onClick={() => togglePeerReveal(contact.peer_id)}
@@ -513,10 +519,11 @@ export default function ContactList({
                           padding: "0.1rem 0.4rem",
                           fontSize: "0.7rem",
                         }}
+                        title={simpleMode ? "Copy Contact ID" : "Copy Key"}
                       >
                         {copiedKey === `peer-id-${contact.peer_id}`
-                          ? "✓"
-                          : "📋"}
+                          ? "✓ Copied"
+                          : simpleMode ? "📋 Copy Contact ID" : "📋"}
                       </button>
                     </div>
                   </div>
@@ -616,13 +623,13 @@ export default function ContactList({
                             display: "inline-flex",
                             alignItems: "center",
                             gap: "0.3rem",
-                            background: "#f3f4f6",
+                            background: "var(--surface-sunken)",
                             padding: "0.2rem 0.5rem",
                             borderRadius: "12px",
                             fontSize: "0.75rem",
                             fontFamily: "monospace",
-                            border: "1px solid #e5e7eb",
-                            color: "#374151",
+                            border: "1px solid var(--border-card)",
+                            color: "var(--text-mono)",
                           }}
                         >
                           <span title={alias}>

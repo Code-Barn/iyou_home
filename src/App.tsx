@@ -115,7 +115,7 @@ function App() {
       signing_grace_period_minutes: 0,
       last_backup_at: 0,
       relay_mesh: [],
-      update_preferences: { check_on_launch: true, auto_download: false, ignored_version: null },
+      update_preferences: { policy: "manual", release_channel: "stable", ignored_version: null },
       mutual_contacts_only_dm: false,
       restricted_feed_indexing: false,
       public_persona_broadcast: true,
@@ -150,7 +150,7 @@ function App() {
       signing_grace_period_minutes: 0,
       last_backup_at: 0,
       relay_mesh: [],
-      update_preferences: { check_on_launch: true, auto_download: false, ignored_version: null },
+      update_preferences: { policy: "manual", release_channel: "stable", ignored_version: null },
       mutual_contacts_only_dm: false,
       restricted_feed_indexing: false,
       public_persona_broadcast: true,
@@ -542,12 +542,10 @@ function App() {
 
         <nav className="tabs-nav-bar" aria-label="Main Navigation">
           <div className="tabs-nav-inner">
-            <div className="tabs tabs-segmented-track" role="tablist">
+            <div className="tabs tabs-segmented-track">
               {visibleTabs.map((tab) => (
                 <button
                   key={tab.id}
-                  role="tab"
-                  aria-selected={activeTab === tab.id}
                   className={`tabs-segmented-button ${activeTab === tab.id ? "active" : ""}`}
                   onClick={() => setActiveTab(tab.id)}
                 >

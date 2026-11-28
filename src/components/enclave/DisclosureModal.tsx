@@ -769,9 +769,9 @@ export default function DisclosureModal({
                 style={{
                   marginTop: "1.5rem",
                   padding: "1rem",
-                  background: "#f9fafb",
+                  background: "var(--surface-sunken)",
                   borderRadius: "8px",
-                  border: "1px solid #e5e7eb",
+                  border: "1px solid var(--border-card)",
                 }}
               >
                 <div

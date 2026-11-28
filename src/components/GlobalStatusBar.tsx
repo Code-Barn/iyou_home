@@ -63,11 +63,16 @@ export default function GlobalStatusBar({
 
   useEffect(() => {
     let mounted = true;
-    getVersion()
-      .then((ver) => {
-        if (mounted && ver) setAppVersion(ver);
-      })
-      .catch(() => {});
+    try {
+      const p = getVersion?.();
+      if (p && typeof p.then === "function") {
+        p.then((ver) => {
+          if (mounted && ver) setAppVersion(ver);
+        }).catch(() => {});
+      }
+    } catch {
+      // Fallback stays as pkg.version
+    }
     return () => {
       mounted = false;
     };
@@ -212,7 +217,7 @@ export default function GlobalStatusBar({
           onClick={onNavigateEnclave}
           style={{ minHeight: "36px" }}
         >
-          <img src={appIcon} alt="iyou" className="status-bar-logo" />
+          <img src={appIcon} alt="iyou Triskelion Logo" className="status-bar-logo" />
           <span className="wordmark-text">iyou_home</span>
           <span className="wordmark-badge">v{appVersion} · Enclave Active</span>
         </button>
@@ -287,6 +292,7 @@ export default function GlobalStatusBar({
           {onSimpleModeToggle && (
             <button
               type="button"
+              data-testid="simple-mode-toggle-btn"
               onClick={onSimpleModeToggle}
               aria-label={simpleMode ? "Switch to Technical Mode" : "Switch to Simple Mode"}
               title={simpleMode ? "Simple Mode active. Click for Technical Mode." : "Technical Mode active. Click for Simple Mode."}
@@ -314,6 +320,7 @@ export default function GlobalStatusBar({
           {onThemeToggle && (
             <button
               type="button"
+              data-testid="theme-toggle-btn"
               onClick={onThemeToggle}
               aria-label={theme === "obsidian" ? "Switch to Daylight Mode" : "Switch to Obsidian Dark Mode"}
               title={theme === "obsidian" ? "Obsidian Dark active. Click for Daylight Mode." : "Daylight Mode active. Click for Obsidian Dark Mode."}

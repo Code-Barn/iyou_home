@@ -26,6 +26,7 @@ import AdminPanel from "./admin/AdminPanel";
 import GovernanceAuditor from "./GovernanceAuditor";
 import { checkAndBootstrapSponsor } from "../lib/authBridge";
 import { openExternalUrl, getChatAppUrl } from "../lib/externalLauncher";
+import { useSimpleMode } from "../context/SimpleModeContext";
 
 type ServiceStatus = "running" | "stopped" | "starting";
 
@@ -73,6 +74,7 @@ const AUTO_START_DEFAULTS: Record<string, boolean> = {
 };
 
 export default function ServiceSwitchPanel() {
+  const { simpleMode } = useSimpleMode();
   const [subView, setSubView] = useState<"daemons" | "media" | "community" | "invites" | "admin">("daemons");
   const [serviceStatus, setServiceStatus] = useState<
     Record<string, ServiceStatus>
@@ -213,21 +215,22 @@ export default function ServiceSwitchPanel() {
           gap: "0.5rem",
           marginTop: "1.5rem",
           marginBottom: "1.25rem",
-          borderBottom: "2px solid #e5e7eb",
+          borderBottom: "1px solid var(--border-card)",
           paddingBottom: "0.5rem",
+          flexWrap: "wrap",
         }}
       >
         <button
           type="button"
           onClick={() => setSubView("daemons")}
           style={{
-            padding: "0.6rem 1.2rem",
-            background: subView === "daemons" ? "#312e81" : "transparent",
-            color: subView === "daemons" ? "#ffffff" : "#4b5563",
-            border: "none",
+            padding: "0.5rem 1rem",
+            background: subView === "daemons" ? "var(--pill-active-bg)" : "transparent",
+            color: subView === "daemons" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
+            border: "1px solid " + (subView === "daemons" ? "var(--accent-violet)" : "transparent"),
             borderRadius: "6px",
             fontWeight: 600,
-            fontSize: "0.9rem",
+            fontSize: "0.85rem",
             boxShadow: subView === "daemons" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
             cursor: "pointer",
             transition: "all 0.15s",
@@ -239,13 +242,13 @@ export default function ServiceSwitchPanel() {
           type="button"
           onClick={() => setSubView("media")}
           style={{
-            padding: "0.6rem 1.2rem",
-            background: subView === "media" ? "#312e81" : "transparent",
-            color: subView === "media" ? "#ffffff" : "#4b5563",
-            border: "none",
+            padding: "0.5rem 1rem",
+            background: subView === "media" ? "var(--pill-active-bg)" : "transparent",
+            color: subView === "media" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
+            border: "1px solid " + (subView === "media" ? "var(--accent-violet)" : "transparent"),
             borderRadius: "6px",
             fontWeight: 600,
-            fontSize: "0.9rem",
+            fontSize: "0.85rem",
             boxShadow: subView === "media" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
             cursor: "pointer",
             transition: "all 0.15s",
@@ -257,13 +260,13 @@ export default function ServiceSwitchPanel() {
           type="button"
           onClick={() => setSubView("community")}
           style={{
-            padding: "0.6rem 1.2rem",
-            background: subView === "community" ? "#312e81" : "transparent",
-            color: subView === "community" ? "#ffffff" : "#4b5563",
-            border: "none",
+            padding: "0.5rem 1rem",
+            background: subView === "community" ? "var(--pill-active-bg)" : "transparent",
+            color: subView === "community" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
+            border: "1px solid " + (subView === "community" ? "var(--accent-violet)" : "transparent"),
             borderRadius: "6px",
             fontWeight: 600,
-            fontSize: "0.9rem",
+            fontSize: "0.85rem",
             boxShadow: subView === "community" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
             cursor: "pointer",
             transition: "all 0.15s",
@@ -275,13 +278,13 @@ export default function ServiceSwitchPanel() {
           type="button"
           onClick={() => setSubView("invites")}
           style={{
-            padding: "0.6rem 1.2rem",
-            background: subView === "invites" ? "#312e81" : "transparent",
-            color: subView === "invites" ? "#ffffff" : "#4b5563",
-            border: "none",
+            padding: "0.5rem 1rem",
+            background: subView === "invites" ? "var(--pill-active-bg)" : "transparent",
+            color: subView === "invites" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
+            border: "1px solid " + (subView === "invites" ? "var(--accent-violet)" : "transparent"),
             borderRadius: "6px",
             fontWeight: 600,
-            fontSize: "0.9rem",
+            fontSize: "0.85rem",
             boxShadow: subView === "invites" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
             cursor: "pointer",
             transition: "all 0.15s",
@@ -293,13 +296,13 @@ export default function ServiceSwitchPanel() {
           type="button"
           onClick={() => setSubView("admin")}
           style={{
-            padding: "0.6rem 1.2rem",
-            background: subView === "admin" ? "#312e81" : "transparent",
-            color: subView === "admin" ? "#ffffff" : "#4b5563",
-            border: "none",
+            padding: "0.5rem 1rem",
+            background: subView === "admin" ? "var(--pill-active-bg)" : "transparent",
+            color: subView === "admin" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
+            border: "1px solid " + (subView === "admin" ? "var(--accent-violet)" : "transparent"),
             borderRadius: "6px",
             fontWeight: 600,
-            fontSize: "0.9rem",
+            fontSize: "0.85rem",
             boxShadow: subView === "admin" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
             cursor: "pointer",
             transition: "all 0.15s",
@@ -315,6 +318,14 @@ export default function ServiceSwitchPanel() {
           <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
             {SERVICES.map((svc) => {
               const status = serviceStatus[svc.name] || "stopped";
+              const friendlyName =
+                svc.name === "SigBridge"
+                  ? (simpleMode ? "Vault Link (SigBridge)" : "SigBridge")
+                  : svc.name === "Blossom"
+                  ? (simpleMode ? "Media Storage (Blossom)" : "Blossom")
+                  : svc.name === "Nostr"
+                  ? (simpleMode ? "Timeline Relay (Nostr)" : "Nostr")
+                  : (simpleMode ? "Encrypted Chat" : "Chat");
               return (
                 <div
                   key={svc.name}
@@ -324,8 +335,8 @@ export default function ServiceSwitchPanel() {
                     justifyContent: "space-between",
                     padding: "1rem 1.25rem",
                     borderRadius: "8px",
-                    background: "#f9fafb",
-                    border: "1px solid #e5e7eb",
+                    background: "var(--surface-card)",
+                    border: "1px solid var(--border-card)",
                     flexWrap: "wrap",
                     gap: "0.75rem",
                   }}
@@ -336,10 +347,10 @@ export default function ServiceSwitchPanel() {
                       title={status}
                     />
                     <div>
-                      <div style={{ fontWeight: 600, fontSize: "0.95rem" }}>
-                        {svc.name}
+                      <div style={{ fontWeight: 600, fontSize: "0.95rem", color: "var(--text-primary)" }}>
+                        {friendlyName}
                       </div>
-                      <div style={{ fontSize: "0.8rem", color: "#6b7280", marginTop: "0.15rem" }}>
+                      <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)", marginTop: "0.15rem" }}>
                         {svc.description}
                       </div>
                     </div>
@@ -520,17 +531,17 @@ export default function ServiceSwitchPanel() {
                 style={{
                   marginTop: "0.5rem",
                   padding: "0.75rem 1rem",
-                  background: "#f9fafb",
-                  border: "1px solid #e5e7eb",
+                  background: "var(--surface-sunken)",
+                  border: "1px solid var(--border-card)",
                   borderRadius: "6px",
                   fontSize: "0.8rem",
                   fontFamily: "monospace",
-                  color: "#4b5563",
+                  color: "var(--text-mono)",
                 }}
               >
                 {SERVICES.map((svc) => (
                   <div key={svc.name} style={{ marginBottom: "0.3rem" }}>
-                    {svc.name} <span style={{ color: "#9ca3af" }}>:{svc.port}</span>
+                    {svc.name} <span style={{ color: "var(--text-muted)" }}>:{svc.port}</span>
                   </div>
                 ))}
               </div>

@@ -404,8 +404,8 @@ export default function ProjectZero({
       {/* Full Companion Pairing (PairingManifestV2) Root Custody Gate */}
       <RootCustodyWarningGate
         open={showCustodyGate}
-        onClose={() => setShowCustodyGate(false)}
-        onAcknowledge={() => {
+        onCancel={() => setShowCustodyGate(false)}
+        onProceed={() => {
           setShowCustodyGate(false);
           setShowPairModal(true);
         }}

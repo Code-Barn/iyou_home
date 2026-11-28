@@ -98,16 +98,17 @@ export default function RootCustodyWarningGate({
     >
       <div
         style={{
-          background: "#ffffff",
+          background: "var(--surface-card)",
           borderRadius: "16px",
           maxWidth: "600px",
           width: "100%",
-          boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.25)",
+          boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.4)",
           overflow: "hidden",
-          border: "1px solid #fee2e2",
+          border: "1px solid var(--border-card)",
           display: "flex",
           flexDirection: "column",
           maxHeight: "90vh",
+          color: "var(--text-primary)",
         }}
       >
         {/* Header */}
@@ -143,7 +144,7 @@ export default function RootCustodyWarningGate({
             style={{
               fontSize: "0.85rem",
               lineHeight: 1.5,
-              color: "#334155",
+              color: "var(--text-secondary)",
               margin: "0 0 1rem 0",
             }}
           >
@@ -164,7 +165,7 @@ export default function RootCustodyWarningGate({
             <div
               style={{
                 border: "1.5px solid #dc2626",
-                background: "#fef2f2",
+                background: "rgba(220, 38, 38, 0.1)",
                 borderRadius: "10px",
                 padding: "0.75rem 1rem",
               }}
@@ -177,13 +178,13 @@ export default function RootCustodyWarningGate({
                   marginBottom: "0.3rem",
                 }}
               >
-                <span style={{ fontWeight: 700, fontSize: "0.85rem", color: "#991b1b" }}>
+                <span style={{ fontWeight: 700, fontSize: "0.85rem", color: "#fca5a5" }}>
                   Full Companion Pairing (PairingManifestV2)
                 </span>
                 <span
                   style={{
-                    background: "#fee2e2",
-                    color: "#991b1b",
+                    background: "rgba(220, 38, 38, 0.2)",
+                    color: "#fca5a5",
                     fontSize: "0.7rem",
                     fontWeight: 700,
                     padding: "2px 8px",
@@ -193,7 +194,7 @@ export default function RootCustodyWarningGate({
                   Root Seed Custody
                 </span>
               </div>
-              <p style={{ margin: 0, fontSize: "0.78rem", color: "#450a0a", lineHeight: 1.4 }}>
+              <p style={{ margin: 0, fontSize: "0.78rem", color: "var(--text-secondary)", lineHeight: 1.4 }}>
                 Transfers the master root seed. Full multi-device mirror status with permanent
                 cryptographic equivalence—including Level 0 Anchor derivation, seed export, and all
                 current and future personas.
@@ -203,8 +204,8 @@ export default function RootCustodyWarningGate({
             {/* Scope 2: Dependent Leaf */}
             <div
               style={{
-                border: "1px solid #cbd5e1",
-                background: "#f8fafc",
+                border: "1px solid var(--border-card)",
+                background: "var(--surface-sunken)",
                 borderRadius: "10px",
                 padding: "0.75rem 1rem",
               }}
@@ -217,13 +218,13 @@ export default function RootCustodyWarningGate({
                   marginBottom: "0.3rem",
                 }}
               >
-                <span style={{ fontWeight: 600, fontSize: "0.82rem", color: "#334155" }}>
+                <span style={{ fontWeight: 600, fontSize: "0.82rem", color: "var(--text-primary)" }}>
                   Dependent Leaf Provisioning (RFC-005)
                 </span>
                 <span
                   style={{
-                    background: "#e2e8f0",
-                    color: "#475569",
+                    background: "var(--surface-card)",
+                    color: "var(--text-secondary)",
                     fontSize: "0.7rem",
                     fontWeight: 600,
                     padding: "2px 8px",
@@ -233,7 +234,7 @@ export default function RootCustodyWarningGate({
                   Non-Custodial Child
                 </span>
               </div>
-              <p style={{ margin: 0, fontSize: "0.76rem", color: "#64748b", lineHeight: 1.4 }}>
+              <p style={{ margin: 0, fontSize: "0.76rem", color: "var(--text-muted)", lineHeight: 1.4 }}>
                 Grants an isolated, non-custodial child keypair. The device never possesses or
                 derives root seed material.
               </p>
@@ -242,8 +243,8 @@ export default function RootCustodyWarningGate({
             {/* Scope 3: Out-of-Band Auth */}
             <div
               style={{
-                border: "1px solid #cbd5e1",
-                background: "#f8fafc",
+                border: "1px solid var(--border-card)",
+                background: "var(--surface-sunken)",
                 borderRadius: "10px",
                 padding: "0.75rem 1rem",
               }}
@@ -256,13 +257,13 @@ export default function RootCustodyWarningGate({
                   marginBottom: "0.3rem",
                 }}
               >
-                <span style={{ fontWeight: 600, fontSize: "0.82rem", color: "#334155" }}>
+                <span style={{ fontWeight: 600, fontSize: "0.82rem", color: "var(--text-primary)" }}>
                   Out-of-Band Auth Verification (iyouauth://sign)
                 </span>
                 <span
                   style={{
-                    background: "#e2e8f0",
-                    color: "#475569",
+                    background: "var(--surface-card)",
+                    color: "var(--text-secondary)",
                     fontSize: "0.7rem",
                     fontWeight: 600,
                     padding: "2px 8px",
@@ -272,7 +273,7 @@ export default function RootCustodyWarningGate({
                   Zero Keys Transmitted
                 </span>
               </div>
-              <p style={{ margin: 0, fontSize: "0.76rem", color: "#64748b", lineHeight: 1.4 }}>
+              <p style={{ margin: 0, fontSize: "0.76rem", color: "var(--text-muted)", lineHeight: 1.4 }}>
                 Merely signs an ephemeral, single-use authentication challenge and transmits zero
                 private key material.
               </p>
@@ -285,8 +286,8 @@ export default function RootCustodyWarningGate({
               display: "flex",
               alignItems: "flex-start",
               gap: "0.6rem",
-              background: "#fffbeb",
-              border: "1px solid #fde68a",
+              background: "rgba(245, 158, 11, 0.12)",
+              border: "1px solid rgba(245, 158, 11, 0.3)",
               padding: "0.75rem 1rem",
               borderRadius: "8px",
               cursor: "pointer",
@@ -388,8 +389,8 @@ export default function RootCustodyWarningGate({
         <div
           style={{
             padding: "0.85rem 1.5rem",
-            background: "#f8fafc",
-            borderTop: "1px solid #e2e8f0",
+            background: "var(--surface-subtle)",
+            borderTop: "1px solid var(--border-card)",
             display: "flex",
             justifyContent: "flex-end",
             gap: "0.75rem",
@@ -405,9 +406,9 @@ export default function RootCustodyWarningGate({
               fontSize: "0.82rem",
               fontWeight: 600,
               borderRadius: "8px",
-              border: "1px solid #cbd5e1",
-              background: "#ffffff",
-              color: "#475569",
+              border: "1px solid var(--border-card)",
+              background: "var(--surface-card)",
+              color: "var(--text-primary)",
               cursor: "pointer",
             }}
           >

@@ -19,6 +19,7 @@ import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Profile, RoleProfile, BusinessProfile } from "../../lib/types";
+import { useSimpleMode } from "../../context/SimpleModeContext";
 
 interface PersonaMatrixProps {
   profiles: Profile[];
@@ -43,6 +44,8 @@ export default function PersonaMatrix({
   roles: initialRoles,
   businesses: initialBusinesses,
 }: PersonaMatrixProps) {
+  const { simpleMode } = useSimpleMode();
+  const [showAdvancedKeys, setShowAdvancedKeys] = useState<boolean>(false);
   const [newPersonaName, setNewPersonaName] = useState("");
   const [isCreating, setIsCreating] = useState(false);
   const [deletingProfileId, setDeletingProfileId] = useState<string | null>(null);
@@ -656,8 +659,8 @@ export default function PersonaMatrix({
             style={{
               padding: "0.85rem",
               borderRadius: "8px",
-              background: "white",
-              border: "1px solid #e5e7eb",
+              background: "var(--surface-card)",
+              border: "1px solid var(--border-card)",
               marginTop: "0.5rem",
             }}
           >
@@ -670,127 +673,168 @@ export default function PersonaMatrix({
               }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-                <strong>{p.profile_name}</strong>
+                <strong style={{ color: "var(--text-primary)" }}>{p.profile_name}</strong>
                 <span
                   style={{
                     fontSize: "0.75rem",
-                    color: "#6b7280",
-                    background: "#f3f4f6",
+                    color: "var(--text-muted)",
+                    background: "var(--surface-sunken)",
                     padding: "0.1rem 0.4rem",
                     borderRadius: "4px",
+                    border: "1px solid var(--border-card)",
                   }}
                 >
-                  Derivation Index: #{p.derivation_index}
+                  {simpleMode && !showAdvancedKeys ? "Root Identity" : `Derivation Index: #${p.derivation_index}`}
                 </span>
                 {renderLinkedEmailBadges(p)}
               </div>
-              <span style={{ fontSize: "0.8rem", color: "#6d28d9", fontWeight: 600 }}>
+              <span style={{ fontSize: "0.8rem", color: "var(--accent-violet-light)", fontWeight: 600 }}>
                 🔒 Locked Anchor
               </span>
             </div>
 
-            <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
-              <div style={{ color: "#4b5563", marginBottom: "0.2rem" }}>
-                Anchor DID:
-              </div>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  background: "#f9fafb",
-                  padding: "0.4rem 0.6rem",
-                  borderRadius: "4px",
-                  border: "1px solid #e5e7eb",
-                  fontFamily: "monospace",
-                  wordBreak: "break-all",
-                }}
-              >
-                <span>{showAnchorDid ? p.did : formatMaskedDid(p.did)}</span>
-                <div style={{ display: "flex", alignItems: "center", gap: "0.25rem", marginLeft: "0.5rem", flexShrink: 0 }}>
+            {simpleMode && !showAdvancedKeys ? (
+              <div style={{ fontSize: "0.85rem", margin: "0.5rem 0", display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken)", padding: "0.5rem 0.75rem", borderRadius: "6px", border: "1px solid var(--border-card)" }}>
+                <div>
+                  <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>Air-Gapped Sovereign Anchor</span>
+                  <span style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginLeft: "0.5rem" }}>(High Assurance)</span>
+                </div>
+                <div style={{ display: "flex", gap: "0.4rem" }}>
                   <button
                     type="button"
-                    onClick={() => setShowAnchorDid(!showAnchorDid)}
-                    style={{
-                      padding: "0.2rem 0.35rem",
-                      fontSize: "0.85rem",
-                      background: "transparent",
-                      border: "none",
-                      cursor: "pointer",
-                      lineHeight: 1,
-                    }}
-                    title={showAnchorDid ? "Hide Anchor DID" : "Reveal Anchor DID"}
+                    onClick={() => setShowAdvancedKeys(true)}
+                    style={{ padding: "0.2rem 0.5rem", fontSize: "0.72rem", background: "var(--surface-subtle)", color: "var(--text-secondary)" }}
                   >
-                    {showAnchorDid ? "🙈" : "👁️"}
+                    Show Advanced Keys
                   </button>
                   <button
                     type="button"
                     onClick={() => setAnchorWarningOpen("did")}
-                    style={{
-                      padding: "0.2rem 0.5rem",
-                      fontSize: "0.75rem",
-                      whiteSpace: "nowrap",
-                    }}
+                    style={{ padding: "0.2rem 0.5rem", fontSize: "0.72rem" }}
                   >
                     {anchorCopiedLabel === "level0-did" || anchorCopiedLabel === "level1-did"
                       ? "✓ Copied"
-                      : "📋 Copy"}
+                      : "📋 Copy Anchor ID"}
                   </button>
                 </div>
               </div>
-            </div>
-
-            {p.nostr_pubkey_hex && (
-              <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
-                <div style={{ color: "#4b5563", marginBottom: "0.2rem" }}>
-                  Anchor Nostr Hex:
-                </div>
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    background: "#f9fafb",
-                    padding: "0.4rem 0.6rem",
-                    borderRadius: "4px",
-                    border: "1px solid #e5e7eb",
-                    fontFamily: "monospace",
-                    wordBreak: "break-all",
-                  }}
-                >
-                  <span>{showAnchorHex ? p.nostr_pubkey_hex : formatMaskedHex(p.nostr_pubkey_hex)}</span>
-                  <div style={{ display: "flex", alignItems: "center", gap: "0.25rem", marginLeft: "0.5rem", flexShrink: 0 }}>
-                    <button
-                      type="button"
-                      onClick={() => setShowAnchorHex(!showAnchorHex)}
-                      style={{
-                        padding: "0.2rem 0.35rem",
-                        fontSize: "0.85rem",
-                        background: "transparent",
-                        border: "none",
-                        cursor: "pointer",
-                        lineHeight: 1,
-                      }}
-                      title={showAnchorHex ? "Hide Anchor Hex" : "Reveal Anchor Hex"}
-                    >
-                      {showAnchorHex ? "🙈" : "👁️"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setAnchorWarningOpen("hex")}
-                      style={{
-                        padding: "0.2rem 0.5rem",
-                        fontSize: "0.75rem",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {anchorCopiedLabel === "level0-hex" || anchorCopiedLabel === "level1-hex"
-                        ? "✓ Copied"
-                        : "📋 Copy"}
-                    </button>
+            ) : (
+              <>
+                <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.2rem" }}>
+                    <span style={{ color: "var(--text-muted)" }}>Anchor DID:</span>
+                    {simpleMode && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAdvancedKeys(false)}
+                        style={{ padding: "0.1rem 0.4rem", fontSize: "0.7rem", background: "transparent", border: "none", color: "var(--accent-violet-light)", cursor: "pointer" }}
+                      >
+                        Hide Keys
+                      </button>
+                    )}
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      background: "var(--surface-sunken)",
+                      padding: "0.4rem 0.6rem",
+                      borderRadius: "4px",
+                      border: "1px solid var(--border-card)",
+                      fontFamily: "monospace",
+                      wordBreak: "break-all",
+                      color: "var(--text-mono)",
+                    }}
+                  >
+                    <span>{showAnchorDid ? p.did : formatMaskedDid(p.did)}</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.25rem", marginLeft: "0.5rem", flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        onClick={() => setShowAnchorDid(!showAnchorDid)}
+                        style={{
+                          padding: "0.2rem 0.35rem",
+                          fontSize: "0.85rem",
+                          background: "transparent",
+                          border: "none",
+                          cursor: "pointer",
+                          lineHeight: 1,
+                        }}
+                        title={showAnchorDid ? "Hide Anchor DID" : "Reveal Anchor DID"}
+                      >
+                        {showAnchorDid ? "🙈" : "👁️"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAnchorWarningOpen("did")}
+                        style={{
+                          padding: "0.2rem 0.5rem",
+                          fontSize: "0.75rem",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {anchorCopiedLabel === "level0-did" || anchorCopiedLabel === "level1-did"
+                          ? "✓ Copied"
+                          : "📋 Copy"}
+                      </button>
+                    </div>
                   </div>
                 </div>
-              </div>
+
+                {p.nostr_pubkey_hex && (
+                  <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
+                    <div style={{ color: "var(--text-muted)", marginBottom: "0.2rem" }}>
+                      Anchor Nostr Hex:
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        background: "var(--surface-sunken)",
+                        padding: "0.4rem 0.6rem",
+                        borderRadius: "4px",
+                        border: "1px solid var(--border-card)",
+                        fontFamily: "monospace",
+                        wordBreak: "break-all",
+                        color: "var(--text-mono)",
+                      }}
+                    >
+                      <span>{showAnchorHex ? p.nostr_pubkey_hex : formatMaskedHex(p.nostr_pubkey_hex)}</span>
+                      <div style={{ display: "flex", alignItems: "center", gap: "0.25rem", marginLeft: "0.5rem", flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          onClick={() => setShowAnchorHex(!showAnchorHex)}
+                          style={{
+                            padding: "0.2rem 0.35rem",
+                            fontSize: "0.85rem",
+                            background: "transparent",
+                            border: "none",
+                            cursor: "pointer",
+                            lineHeight: 1,
+                          }}
+                          title={showAnchorHex ? "Hide Anchor Hex" : "Reveal Anchor Hex"}
+                        >
+                          {showAnchorHex ? "🙈" : "👁️"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAnchorWarningOpen("hex")}
+                          style={{
+                            padding: "0.2rem 0.5rem",
+                            fontSize: "0.75rem",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {anchorCopiedLabel === "level0-hex" || anchorCopiedLabel === "level1-hex"
+                            ? "✓ Copied"
+                            : "📋 Copy"}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
         ))}
@@ -884,13 +928,14 @@ export default function PersonaMatrix({
                   <span
                     style={{
                       fontSize: "0.75rem",
-                      color: "#6b7280",
-                      background: "#f3f4f6",
+                      color: "var(--text-muted)",
+                      background: "var(--surface-sunken)",
                       padding: "0.1rem 0.4rem",
                       borderRadius: "4px",
+                      border: "1px solid var(--border-card)",
                     }}
                   >
-                    Index #{p.derivation_index}
+                    {simpleMode && !showAdvancedKeys ? "Main Profile" : `Index #${p.derivation_index}`}
                   </span>
                   {renderLinkedEmailBadges(p)}
                   {isActive && (
@@ -956,79 +1001,119 @@ export default function PersonaMatrix({
                 )}
               </div>
 
-              <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
-                <div style={{ color: "#4b5563", marginBottom: "0.2rem" }}>DID:</div>
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    background: "#f9fafb",
-                    padding: "0.4rem 0.6rem",
-                    borderRadius: "4px",
-                    border: "1px solid #e5e7eb",
-                    fontFamily: "monospace",
-                    wordBreak: "break-all",
-                  }}
-                >
-                  <span>{p.did}</span>
-                  <button
-                    type="button"
-                    onClick={() => copyToClipboard(p.did, `primary-did-${p.profile_id}`)}
-                    style={{
-                      padding: "0.2rem 0.5rem",
-                      fontSize: "0.75rem",
-                      marginLeft: "0.5rem",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {copiedKey === `primary-did-${p.profile_id}`
-                      ? "✓ Copied"
-                      : "📋 Copy"}
-                  </button>
-                </div>
-              </div>
-
-              {p.nostr_pubkey_hex && (
-                <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
-                  <div style={{ color: "#4b5563", marginBottom: "0.2rem" }}>
-                    Nostr Pubkey Hex:
+              {simpleMode && !showAdvancedKeys ? (
+                <div style={{ fontSize: "0.85rem", margin: "0.5rem 0", display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken)", padding: "0.5rem 0.75rem", borderRadius: "6px", border: "1px solid var(--border-card)" }}>
+                  <div>
+                    <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>Sovereign Identity Card</span>
+                    <span style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginLeft: "0.5rem" }}>(Cryptographic Keys Active)</span>
                   </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      background: "#f9fafb",
-                      padding: "0.4rem 0.6rem",
-                      borderRadius: "4px",
-                      border: "1px solid #e5e7eb",
-                      fontFamily: "monospace",
-                      wordBreak: "break-all",
-                    }}
-                  >
-                    <span>{truncateString(p.nostr_pubkey_hex, 24, 12)}</span>
+                  <div style={{ display: "flex", gap: "0.4rem" }}>
                     <button
                       type="button"
-                      onClick={() =>
-                        copyToClipboard(
-                          p.nostr_pubkey_hex!,
-                          `primary-hex-${p.profile_id}`,
-                        )
-                      }
-                      style={{
-                        padding: "0.2rem 0.5rem",
-                        fontSize: "0.75rem",
-                        marginLeft: "0.5rem",
-                        whiteSpace: "nowrap",
-                      }}
+                      onClick={() => setShowAdvancedKeys(true)}
+                      style={{ padding: "0.2rem 0.5rem", fontSize: "0.72rem", background: "var(--surface-subtle)", color: "var(--text-secondary)" }}
                     >
-                      {copiedKey === `primary-hex-${p.profile_id}`
-                        ? "✓ Copied"
-                        : "📋 Copy"}
+                      Show Advanced Keys
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(p.did, `primary-did-${p.profile_id}`)}
+                      style={{ padding: "0.2rem 0.5rem", fontSize: "0.72rem" }}
+                    >
+                      {copiedKey === `primary-did-${p.profile_id}` ? "✓ Copied" : "📋 Copy Card ID"}
                     </button>
                   </div>
                 </div>
+              ) : (
+                <>
+                  <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.2rem" }}>
+                      <span style={{ color: "var(--text-muted)" }}>DID:</span>
+                      {simpleMode && (
+                        <button
+                          type="button"
+                          onClick={() => setShowAdvancedKeys(false)}
+                          style={{ padding: "0.1rem 0.4rem", fontSize: "0.7rem", background: "transparent", border: "none", color: "var(--accent-violet-light)", cursor: "pointer" }}
+                        >
+                          Hide Keys
+                        </button>
+                      )}
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        background: "var(--surface-sunken)",
+                        padding: "0.4rem 0.6rem",
+                        borderRadius: "4px",
+                        border: "1px solid var(--border-card)",
+                        fontFamily: "monospace",
+                        wordBreak: "break-all",
+                        color: "var(--text-mono)",
+                      }}
+                    >
+                      <span>{p.did}</span>
+                      <button
+                        type="button"
+                        onClick={() => copyToClipboard(p.did, `primary-did-${p.profile_id}`)}
+                        style={{
+                          padding: "0.2rem 0.5rem",
+                          fontSize: "0.75rem",
+                          marginLeft: "0.5rem",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {copiedKey === `primary-did-${p.profile_id}`
+                          ? "✓ Copied"
+                          : "📋 Copy"}
+                      </button>
+                    </div>
+                  </div>
+
+                  {p.nostr_pubkey_hex && (
+                    <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
+                      <div style={{ color: "var(--text-muted)", marginBottom: "0.2rem" }}>
+                        Nostr Pubkey Hex:
+                      </div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          background: "var(--surface-sunken)",
+                          padding: "0.4rem 0.6rem",
+                          borderRadius: "4px",
+                          border: "1px solid var(--border-card)",
+                          fontFamily: "monospace",
+                          wordBreak: "break-all",
+                          color: "var(--text-mono)",
+                        }}
+                      >
+                        <span>{truncateString(p.nostr_pubkey_hex, 24, 12)}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyToClipboard(
+                              p.nostr_pubkey_hex!,
+                              `primary-hex-${p.profile_id}`,
+                            )
+                          }
+                          style={{
+                            padding: "0.2rem 0.5rem",
+                            fontSize: "0.75rem",
+                            marginLeft: "0.5rem",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {copiedKey === `primary-hex-${p.profile_id}`
+                            ? "✓ Copied"
+                            : "📋 Copy"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
               </div>
             );
@@ -1138,10 +1223,10 @@ export default function PersonaMatrix({
             style={{
               padding: "1.5rem",
               textAlign: "center",
-              background: "white",
+              background: "var(--surface-card)",
               borderRadius: "8px",
-              border: "1px dashed #d1d5db",
-              color: "#6b7280",
+              border: "1px dashed var(--border-card)",
+              color: "var(--text-muted)",
             }}
           >
             <p style={{ margin: 0, fontWeight: 500 }}>
@@ -1163,8 +1248,8 @@ export default function PersonaMatrix({
                   style={{
                     padding: "0.85rem",
                     borderRadius: "8px",
-                    background: isActive ? "#f0fdf4" : "white",
-                    border: isActive ? "2px solid #10b981" : "1px solid #e5e7eb",
+                    background: isActive ? "var(--surface-subtle)" : "var(--surface-card)",
+                    border: isActive ? "2px solid #10b981" : "1px solid var(--border-card)",
                     boxShadow: isActive
                       ? "0 0 0 2px #10b981, 0 0 14px rgba(16, 185, 129, 0.45)"
                       : undefined,
@@ -1189,13 +1274,14 @@ export default function PersonaMatrix({
                       <span
                         style={{
                           fontSize: "0.75rem",
-                          color: "#6b7280",
-                          background: "#f3f4f6",
+                          color: "var(--text-muted)",
+                          background: "var(--surface-sunken)",
                           padding: "0.1rem 0.4rem",
                           borderRadius: "4px",
+                          border: "1px solid var(--border-card)",
                         }}
                       >
-                        Index #{p.derivation_index}
+                        {simpleMode && !showAdvancedKeys ? "Disposable Profile" : `Index #${p.derivation_index}`}
                       </span>
                       {renderLinkedEmailBadges(p)}
                       {isActive && (
@@ -1243,9 +1329,9 @@ export default function PersonaMatrix({
                         style={{
                           padding: "0.25rem 0.6rem",
                           fontSize: "0.75rem",
-                          background: "#fee2e2",
-                          color: "#b91c1c",
-                          border: "1px solid #fecaca",
+                          background: "rgba(239, 68, 68, 0.15)",
+                          color: "#fca5a5",
+                          border: "1px solid rgba(239, 68, 68, 0.3)",
                           borderRadius: "4px",
                         }}
                       >
@@ -1254,83 +1340,121 @@ export default function PersonaMatrix({
                     </div>
                   </div>
 
-                  <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
-                    <div style={{ color: "#4b5563", marginBottom: "0.2rem" }}>
-                      DID:
-                    </div>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        background: "#f9fafb",
-                        padding: "0.4rem 0.6rem",
-                        borderRadius: "4px",
-                        border: "1px solid #e5e7eb",
-                        fontFamily: "monospace",
-                        wordBreak: "break-all",
-                      }}
-                    >
-                      <span>{p.did}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          copyToClipboard(p.did, `burner-did-${p.profile_id}`)
-                        }
-                        style={{
-                          padding: "0.2rem 0.5rem",
-                          fontSize: "0.75rem",
-                          marginLeft: "0.5rem",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {copiedKey === `burner-did-${p.profile_id}`
-                          ? "✓ Copied"
-                          : "📋 Copy"}
-                      </button>
-                    </div>
-                  </div>
-
-                  {p.nostr_pubkey_hex && (
-                    <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
-                      <div style={{ color: "#4b5563", marginBottom: "0.2rem" }}>
-                        Nostr Pubkey Hex:
+                  {simpleMode && !showAdvancedKeys ? (
+                    <div style={{ fontSize: "0.85rem", margin: "0.5rem 0", display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken)", padding: "0.5rem 0.75rem", borderRadius: "6px", border: "1px solid var(--border-card)" }}>
+                      <div>
+                        <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>Disposable Identity Card</span>
+                        <span style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginLeft: "0.5rem" }}>(Keys Active)</span>
                       </div>
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          background: "#f9fafb",
-                          padding: "0.4rem 0.6rem",
-                          borderRadius: "4px",
-                          border: "1px solid #e5e7eb",
-                          fontFamily: "monospace",
-                          wordBreak: "break-all",
-                        }}
-                      >
-                        <span>{truncateString(p.nostr_pubkey_hex, 24, 12)}</span>
+                      <div style={{ display: "flex", gap: "0.4rem" }}>
                         <button
                           type="button"
-                          onClick={() =>
-                            copyToClipboard(
-                              p.nostr_pubkey_hex!,
-                              `burner-hex-${p.profile_id}`,
-                            )
-                          }
-                          style={{
-                            padding: "0.2rem 0.5rem",
-                            fontSize: "0.75rem",
-                            marginLeft: "0.5rem",
-                            whiteSpace: "nowrap",
-                          }}
+                          onClick={() => setShowAdvancedKeys(true)}
+                          style={{ padding: "0.2rem 0.5rem", fontSize: "0.72rem", background: "var(--surface-subtle)", color: "var(--text-secondary)" }}
                         >
-                          {copiedKey === `burner-hex-${p.profile_id}`
-                            ? "✓ Copied"
-                            : "📋 Copy"}
+                          Show Advanced Keys
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => copyToClipboard(p.did, `burner-did-${p.profile_id}`)}
+                          style={{ padding: "0.2rem 0.5rem", fontSize: "0.72rem" }}
+                        >
+                          {copiedKey === `burner-did-${p.profile_id}` ? "✓ Copied" : "📋 Copy Card ID"}
                         </button>
                       </div>
                     </div>
+                  ) : (
+                    <>
+                      <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.2rem" }}>
+                          <span style={{ color: "var(--text-muted)" }}>DID:</span>
+                          {simpleMode && (
+                            <button
+                              type="button"
+                              onClick={() => setShowAdvancedKeys(false)}
+                              style={{ padding: "0.1rem 0.4rem", fontSize: "0.7rem", background: "transparent", border: "none", color: "var(--accent-violet-light)", cursor: "pointer" }}
+                            >
+                              Hide Keys
+                            </button>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            background: "var(--surface-sunken)",
+                            padding: "0.4rem 0.6rem",
+                            borderRadius: "4px",
+                            border: "1px solid var(--border-card)",
+                            fontFamily: "monospace",
+                            wordBreak: "break-all",
+                            color: "var(--text-mono)",
+                          }}
+                        >
+                          <span>{p.did}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              copyToClipboard(p.did, `burner-did-${p.profile_id}`)
+                            }
+                            style={{
+                              padding: "0.2rem 0.5rem",
+                              fontSize: "0.75rem",
+                              marginLeft: "0.5rem",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {copiedKey === `burner-did-${p.profile_id}`
+                              ? "✓ Copied"
+                              : "📋 Copy"}
+                          </button>
+                        </div>
+                      </div>
+
+                      {p.nostr_pubkey_hex && (
+                        <div style={{ fontSize: "0.85rem", margin: "0.4rem 0" }}>
+                          <div style={{ color: "var(--text-muted)", marginBottom: "0.2rem" }}>
+                            Nostr Pubkey Hex:
+                          </div>
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              background: "var(--surface-sunken)",
+                              padding: "0.4rem 0.6rem",
+                              borderRadius: "4px",
+                              border: "1px solid var(--border-card)",
+                              fontFamily: "monospace",
+                              wordBreak: "break-all",
+                              color: "var(--text-mono)",
+                            }}
+                          >
+                            <span>{truncateString(p.nostr_pubkey_hex, 24, 12)}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                copyToClipboard(
+                                  p.nostr_pubkey_hex!,
+                                  `burner-hex-${p.profile_id}`,
+                                )
+                              }
+                              style={{
+                                padding: "0.2rem 0.5rem",
+                                fontSize: "0.75rem",
+                                marginLeft: "0.5rem",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {copiedKey === `burner-hex-${p.profile_id}`
+                                ? "✓ Copied"
+                                : "📋 Copy"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
               );
@@ -1607,10 +1731,10 @@ export default function PersonaMatrix({
                 style={{
                   padding: "1.5rem",
                   textAlign: "center",
-                  background: "white",
+                  background: "var(--surface-card)",
                   borderRadius: "8px",
-                  border: "1px dashed #d1d5db",
-                  color: "#6b7280",
+                  border: "1px dashed var(--border-card)",
+                  color: "var(--text-muted)",
                   fontSize: "0.85rem",
                 }}
               >
@@ -1627,8 +1751,8 @@ export default function PersonaMatrix({
                       style={{
                         padding: "0.85rem",
                         borderRadius: "8px",
-                        background: isActive ? "#fffbeb" : "white",
-                        border: isActive ? "2px solid #10b981" : "1px solid #e5e7eb",
+                        background: isActive ? "var(--surface-subtle)" : "var(--surface-card)",
+                        border: isActive ? "2px solid #10b981" : "1px solid var(--border-card)",
                         boxShadow: isActive
                           ? "0 0 0 2px #10b981, 0 0 14px rgba(16, 185, 129, 0.45)"
                           : undefined,
@@ -2027,10 +2151,10 @@ export default function PersonaMatrix({
                 style={{
                   padding: "1.5rem",
                   textAlign: "center",
-                  background: "white",
+                  background: "var(--surface-card)",
                   borderRadius: "8px",
-                  border: "1px dashed #d1d5db",
-                  color: "#6b7280",
+                  border: "1px dashed var(--border-card)",
+                  color: "var(--text-muted)",
                   fontSize: "0.85rem",
                 }}
               >
@@ -2045,8 +2169,8 @@ export default function PersonaMatrix({
                       style={{
                         padding: "0.85rem",
                         borderRadius: "8px",
-                        background: "white",
-                        border: "1px solid #e5e7eb",
+                        background: "var(--surface-card)",
+                        border: "1px solid var(--border-card)",
                       }}
                     >
                       <div

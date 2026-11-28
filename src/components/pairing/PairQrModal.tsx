@@ -766,9 +766,9 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
             <button
               onClick={startPairing}
               style={{
-                background: "#f3f4f6",
-                border: "1px solid #d1d5db",
-                color: "var(--color-text-secondary)",
+                background: "var(--surface-sunken)",
+                border: "1px solid var(--border-card)",
+                color: "var(--text-primary)",
               }}
             >
               {"\uD83D\uDD04"} New Code
@@ -777,9 +777,9 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
           <button
             onClick={handleModalClose}
             style={{
-              background: "#f3f4f6",
-              border: "1px solid #d1d5db",
-              color: "var(--color-text-secondary)",
+              background: "var(--surface-sunken)",
+              border: "1px solid var(--border-card)",
+              color: "var(--text-primary)",
             }}
           >
             {status === "verified" ? "Finished" : "Close"}
