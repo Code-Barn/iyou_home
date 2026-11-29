@@ -215,9 +215,9 @@ export default function PersonaMatrix({
           display: "inline-flex",
           alignItems: "center",
           gap: "0.25rem",
-          background: "#d1fae5",
-          color: "#065f46",
-          border: "1px solid #6ee7b7",
+          background: "rgba(16, 185, 129, 0.15)",
+          color: "var(--status-unlocked)",
+          border: "1px solid rgba(16, 185, 129, 0.3)",
           padding: "0.15rem 0.55rem",
           borderRadius: "9999px",
           fontSize: "0.75rem",
@@ -472,12 +472,12 @@ export default function PersonaMatrix({
       {actionSuccess && (
         <div
           style={{
-            background: "#e6f4ea",
-            color: "#137333",
+            background: "rgba(16, 185, 129, 0.15)",
+            color: "var(--status-unlocked)",
             padding: "0.75rem 1rem",
             borderRadius: "6px",
             marginBottom: "1rem",
-            border: "1px solid #ceead6",
+            border: "1px solid rgba(16, 185, 129, 0.3)",
           }}
         >
           ✓ {actionSuccess}
@@ -603,13 +603,13 @@ export default function PersonaMatrix({
             {!expandedTiers.level0 && (
               <span
                 style={{
-                  background: "#f3e8ff",
-                  color: "#7e22ce",
+                  background: "rgba(124, 58, 237, 0.15)",
+                  color: "var(--accent-violet-light)",
                   padding: "0.2rem 0.6rem",
                   borderRadius: "12px",
                   fontSize: "0.75rem",
                   fontWeight: 600,
-                  border: "1px solid #e9d5ff",
+                  border: "1px solid rgba(124, 58, 237, 0.3)",
                 }}
               >
                 Shielded Root — Tap to Expand
@@ -617,15 +617,15 @@ export default function PersonaMatrix({
             )}
             <span
               style={{
-                background: "#ede9fe",
-                color: "#6d28d9",
+                background: "rgba(124, 58, 237, 0.2)",
+                color: "var(--accent-violet-light)",
                 padding: "0.2rem 0.6rem",
                 borderRadius: "12px",
                 fontSize: "0.75rem",
                 fontWeight: 700,
                 textTransform: "uppercase",
                 letterSpacing: "0.5px",
-                border: "1px solid #ddd6fe",
+                border: "1px solid rgba(124, 58, 237, 0.35)",
               }}
             >
               System Reserved • Zero Exposure
@@ -637,16 +637,16 @@ export default function PersonaMatrix({
           <div style={{ marginTop: "0.75rem" }}>
             <div
               style={{
-                background: "#fef3c7",
-            color: "#92400e",
-            padding: "0.6rem 0.85rem",
-            borderRadius: "6px",
-            margin: "0.75rem 0",
-            fontSize: "0.85rem",
-            border: "1px solid #fde68a",
-            lineHeight: "1.4",
-          }}
-        >
+                background: "rgba(245, 158, 11, 0.1)",
+                color: "var(--status-locked)",
+                padding: "0.6rem 0.85rem",
+                borderRadius: "6px",
+                margin: "0.75rem 0",
+                fontSize: "0.85rem",
+                border: "1px solid rgba(245, 158, 11, 0.3)",
+                lineHeight: "1.4",
+              }}
+            >
           ⚠️ <strong>Air-Gap Guarantee:</strong> This root anchor identity is
           permanently air-gapped from public feeds, satellite apps, and external
           signing pickers. It is strictly reserved for inner-circle P2P attestations
@@ -876,13 +876,13 @@ export default function PersonaMatrix({
           </div>
           <span
             style={{
-              background: "#dbeafe",
-              color: "#1d4ed8",
+              background: "rgba(37, 99, 235, 0.15)",
+              color: "var(--accent-peer-blue)",
               padding: "0.2rem 0.6rem",
               borderRadius: "12px",
               fontSize: "0.75rem",
               fontWeight: 700,
-              border: "1px solid #bfdbfe",
+              border: "1px solid rgba(37, 99, 235, 0.3)",
             }}
           >
             Public Social Identity
@@ -891,7 +891,7 @@ export default function PersonaMatrix({
 
         {expandedTiers.level1 && (
           <div style={{ marginTop: "0.75rem" }}>
-            <p style={{ fontSize: "0.85rem", color: "#4b5563", margin: "0.5rem 0 1rem" }}>
+            <p style={{ fontSize: "0.85rem", color: "var(--text-secondary)", margin: "0.5rem 0 1rem" }}>
           Default sovereign persona used for standard Nostr social broadcasting,
           Verifiable Credentials, and public signing requests.
         </p>
@@ -905,8 +905,8 @@ export default function PersonaMatrix({
               style={{
                 padding: "0.85rem",
                 borderRadius: "8px",
-                background: isActive ? "#eff6ff" : "white",
-                border: isActive ? "2px solid #10b981" : "1px solid #e5e7eb",
+                background: isActive ? "var(--surface-subtle)" : "var(--surface-card)",
+                border: isActive ? "2px solid var(--status-unlocked)" : "1px solid var(--border-card)",
                 boxShadow: isActive
                   ? "0 0 0 2px #10b981, 0 0 14px rgba(16, 185, 129, 0.45)"
                   : undefined,
@@ -1156,13 +1156,13 @@ export default function PersonaMatrix({
           </div>
           <span
             style={{
-              background: "#d1fae5",
-              color: "#065f46",
+              background: "rgba(16, 185, 129, 0.15)",
+              color: "var(--status-unlocked)",
               padding: "0.2rem 0.6rem",
               borderRadius: "12px",
               fontSize: "0.75rem",
               fontWeight: 700,
-              border: "1px solid #a7f3d0",
+              border: "1px solid rgba(16, 185, 129, 0.3)",
             }}
           >
             Disposable Pseudonyms
@@ -1171,7 +1171,7 @@ export default function PersonaMatrix({
 
         {expandedTiers.level2 && (
           <div style={{ marginTop: "0.75rem" }}>
-            <p style={{ fontSize: "0.85rem", color: "#4b5563", margin: "0.5rem 0 1rem" }}>
+            <p style={{ fontSize: "0.85rem", color: "var(--text-secondary)", margin: "0.5rem 0 1rem" }}>
           Contextual burner personas isolate distinct communities, sensitive
           topics, and P2P sockets without leaking your primary identity.
         </p>
@@ -1196,7 +1196,9 @@ export default function PersonaMatrix({
               flex: "1 1 250px",
               padding: "0.5rem 0.75rem",
               borderRadius: "6px",
-              border: "1px solid #d1d5db",
+              border: "1px solid var(--border-card)",
+              background: "var(--surface-sunken)",
+              color: "var(--text-primary)",
               fontSize: "0.9rem",
             }}
           />
@@ -1499,13 +1501,13 @@ export default function PersonaMatrix({
           </div>
           <span
             style={{
-              background: "#fef3c7",
-              color: "#92400e",
+              background: "rgba(245, 158, 11, 0.15)",
+              color: "var(--status-locked)",
               padding: "0.2rem 0.6rem",
               borderRadius: "12px",
               fontSize: "0.75rem",
               fontWeight: 700,
-              border: "1px solid #fde68a",
+              border: "1px solid rgba(245, 158, 11, 0.3)",
             }}
           >
             Accredited Role Isolation
@@ -1514,20 +1516,20 @@ export default function PersonaMatrix({
 
         {expandedTiers.level3 && (
           <div style={{ marginTop: "0.75rem" }}>
-            <p style={{ fontSize: "0.85rem", color: "#4b5563", margin: "0.5rem 0 0.75rem" }}>
+            <p style={{ fontSize: "0.85rem", color: "var(--text-secondary)", margin: "0.5rem 0 0.75rem" }}>
               Accredited organizational roles, collective delegations, and DAO authority paths.
               Derived deterministically under isolated namespace derivation subtrees.
             </p>
 
             <div
               style={{
-                background: "#fffbeb",
-                color: "#92400e",
+                background: "rgba(245, 158, 11, 0.1)",
+                color: "var(--status-locked)",
                 padding: "0.6rem 0.85rem",
                 borderRadius: "6px",
                 margin: "0.75rem 0",
                 fontSize: "0.85rem",
-                border: "1px solid #fde68a",
+                border: "1px solid rgba(245, 158, 11, 0.3)",
                 lineHeight: "1.4",
               }}
             >
@@ -1544,9 +1546,9 @@ export default function PersonaMatrix({
                     fontSize: "0.85rem",
                     fontWeight: 600,
                     borderRadius: "6px",
-                    background: "#fef3c7",
-                    color: "#b45309",
-                    border: "1px solid #fcd34d",
+                    background: "rgba(245, 158, 11, 0.15)",
+                    color: "var(--status-locked)",
+                    border: "1px solid rgba(245, 158, 11, 0.3)",
                     cursor: "pointer",
                   }}
                 >
@@ -1556,17 +1558,17 @@ export default function PersonaMatrix({
                 <form
                   onSubmit={handleCreateRole}
                   style={{
-                    background: "white",
+                    background: "var(--surface-card)",
                     padding: "1rem",
                     borderRadius: "8px",
-                    border: "1px solid #fde68a",
+                    border: "1px solid var(--border-card)",
                     display: "flex",
                     flexDirection: "column",
                     gap: "0.75rem",
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <h4 style={{ margin: 0, color: "#92400e", fontSize: "0.95rem" }}>
+                    <h4 style={{ margin: 0, color: "var(--status-locked)", fontSize: "0.95rem" }}>
                       New Accredited Role Profile
                     </h4>
                     <button
@@ -1575,7 +1577,7 @@ export default function PersonaMatrix({
                       style={{
                         background: "none",
                         border: "none",
-                        color: "#9ca3af",
+                        color: "var(--text-muted)",
                         cursor: "pointer",
                         fontSize: "1rem",
                       }}
@@ -1585,7 +1587,7 @@ export default function PersonaMatrix({
                   </div>
 
                   <div>
-                    <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, color: "#374151", marginBottom: "0.25rem" }}>
+                    <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, color: "var(--text-primary)", marginBottom: "0.25rem" }}>
                       Role Title *
                     </label>
                     <input
@@ -1598,14 +1600,16 @@ export default function PersonaMatrix({
                         width: "100%",
                         padding: "0.5rem",
                         borderRadius: "6px",
-                        border: "1px solid #d1d5db",
+                        border: "1px solid var(--border-card)",
+                        background: "var(--surface-sunken)",
+                        color: "var(--text-primary)",
                         fontSize: "0.85rem",
                       }}
                     />
                   </div>
 
                   <div>
-                    <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, color: "#374151", marginBottom: "0.25rem" }}>
+                    <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, color: "var(--text-primary)", marginBottom: "0.25rem" }}>
                       Namespace (Slug: a-z, 0-9, -, _) *
                     </label>
                     <input
@@ -1620,7 +1624,9 @@ export default function PersonaMatrix({
                         width: "100%",
                         padding: "0.5rem",
                         borderRadius: "6px",
-                        border: "1px solid #d1d5db",
+                        border: "1px solid var(--border-card)",
+                        background: "var(--surface-sunken)",
+                        color: "var(--text-primary)",
                         fontSize: "0.85rem",
                         fontFamily: "monospace",
                       }}
@@ -1824,8 +1830,9 @@ export default function PersonaMatrix({
                               padding: "0.25rem 0.6rem",
                               fontSize: "0.75rem",
                               borderRadius: "4px",
-                              border: "1px solid #d1d5db",
-                              background: "white",
+                              border: "1px solid var(--border-card)",
+                              background: "var(--surface-subtle)",
+                              color: "var(--text-primary)",
                               cursor: "pointer",
                             }}
                           >
@@ -1837,8 +1844,9 @@ export default function PersonaMatrix({
                               padding: "0.25rem 0.6rem",
                               fontSize: "0.75rem",
                               borderRadius: "4px",
-                              border: "1px solid #d1d5db",
-                              background: "white",
+                              border: "1px solid var(--border-card)",
+                              background: "var(--surface-subtle)",
+                              color: "var(--text-primary)",
                               cursor: "pointer",
                             }}
                           >
@@ -1847,7 +1855,7 @@ export default function PersonaMatrix({
                         </div>
                       </div>
 
-                      <div style={{ marginTop: "0.5rem", fontSize: "0.8rem", color: "#4b5563", display: "flex", flexDirection: "column", gap: "0.25rem" }}>
+                      <div style={{ marginTop: "0.5rem", fontSize: "0.8rem", color: "var(--text-secondary)", display: "flex", flexDirection: "column", gap: "0.25rem" }}>
                         <div>
                           <strong>DID:</strong>{" "}
                           <span style={{ fontFamily: "monospace" }}>{truncateString(r.did, 24, 10)}</span>
@@ -1929,13 +1937,13 @@ export default function PersonaMatrix({
           </div>
           <span
             style={{
-              background: "#cffafe",
-              color: "#0e7490",
+              background: "rgba(8, 145, 178, 0.15)",
+              color: "#38bdf8",
               padding: "0.2rem 0.6rem",
               borderRadius: "12px",
               fontSize: "0.75rem",
               fontWeight: 700,
-              border: "1px solid #a5f3fc",
+              border: "1px solid rgba(8, 145, 178, 0.3)",
             }}
           >
             Commercial Isolation
@@ -1944,19 +1952,19 @@ export default function PersonaMatrix({
 
         {expandedTiers.level4 && (
           <div style={{ marginTop: "0.75rem" }}>
-            <p style={{ fontSize: "0.85rem", color: "#4b5563", margin: "0.5rem 0 0.75rem" }}>
+            <p style={{ fontSize: "0.85rem", color: "var(--text-secondary)", margin: "0.5rem 0 0.75rem" }}>
               Commercial entities, merchant profiles, and corporate identities with legally registered jurisdictions.
             </p>
 
             <div
               style={{
-                background: "#ecfeff",
-                color: "#155e75",
+                background: "rgba(8, 145, 178, 0.1)",
+                color: "#38bdf8",
                 padding: "0.6rem 0.85rem",
                 borderRadius: "6px",
                 margin: "0.75rem 0",
                 fontSize: "0.85rem",
-                border: "1px solid #a5f3fc",
+                border: "1px solid rgba(8, 145, 178, 0.3)",
                 lineHeight: "1.4",
               }}
             >
@@ -1973,9 +1981,9 @@ export default function PersonaMatrix({
                     fontSize: "0.85rem",
                     fontWeight: 600,
                     borderRadius: "6px",
-                    background: "#cffafe",
-                    color: "#0e7490",
-                    border: "1px solid #67e8f9",
+                    background: "rgba(8, 145, 178, 0.15)",
+                    color: "#38bdf8",
+                    border: "1px solid rgba(8, 145, 178, 0.3)",
                     cursor: "pointer",
                   }}
                 >
@@ -1985,17 +1993,17 @@ export default function PersonaMatrix({
                 <form
                   onSubmit={handleCreateBusiness}
                   style={{
-                    background: "white",
+                    background: "var(--surface-card)",
                     padding: "1rem",
                     borderRadius: "8px",
-                    border: "1px solid #a5f3fc",
+                    border: "1px solid var(--border-card)",
                     display: "flex",
                     flexDirection: "column",
                     gap: "0.75rem",
                   }}
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <h4 style={{ margin: 0, color: "#0e7490", fontSize: "0.95rem" }}>
+                    <h4 style={{ margin: 0, color: "#38bdf8", fontSize: "0.95rem" }}>
                       New Business & Commerce Profile
                     </h4>
                     <button
@@ -2004,7 +2012,7 @@ export default function PersonaMatrix({
                       style={{
                         background: "none",
                         border: "none",
-                        color: "#9ca3af",
+                        color: "var(--text-muted)",
                         cursor: "pointer",
                         fontSize: "1rem",
                       }}
@@ -2014,7 +2022,7 @@ export default function PersonaMatrix({
                   </div>
 
                   <div>
-                    <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, color: "#374151", marginBottom: "0.25rem" }}>
+                    <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, color: "var(--text-primary)", marginBottom: "0.25rem" }}>
                       Business Legal Name *
                     </label>
                     <input
@@ -2027,14 +2035,16 @@ export default function PersonaMatrix({
                         width: "100%",
                         padding: "0.5rem",
                         borderRadius: "6px",
-                        border: "1px solid #d1d5db",
+                        border: "1px solid var(--border-card)",
+                        background: "var(--surface-sunken)",
+                        color: "var(--text-primary)",
                         fontSize: "0.85rem",
                       }}
                     />
                   </div>
 
                   <div>
-                    <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, color: "#374151", marginBottom: "0.25rem" }}>
+                    <label style={{ display: "block", fontSize: "0.8rem", fontWeight: 600, color: "var(--text-primary)", marginBottom: "0.25rem" }}>
                       Legal Jurisdiction *
                     </label>
                     <input
@@ -2047,7 +2057,9 @@ export default function PersonaMatrix({
                         width: "100%",
                         padding: "0.5rem",
                         borderRadius: "6px",
-                        border: "1px solid #d1d5db",
+                        border: "1px solid var(--border-card)",
+                        background: "var(--surface-sunken)",
+                        color: "var(--text-primary)",
                         fontSize: "0.85rem",
                       }}
                     />
@@ -2233,8 +2245,9 @@ export default function PersonaMatrix({
                               padding: "0.25rem 0.6rem",
                               fontSize: "0.75rem",
                               borderRadius: "4px",
-                              border: "1px solid #d1d5db",
-                              background: "white",
+                              border: "1px solid var(--border-card)",
+                              background: "var(--surface-subtle)",
+                              color: "var(--text-primary)",
                               cursor: "pointer",
                             }}
                           >
@@ -2246,8 +2259,9 @@ export default function PersonaMatrix({
                               padding: "0.25rem 0.6rem",
                               fontSize: "0.75rem",
                               borderRadius: "4px",
-                              border: "1px solid #d1d5db",
-                              background: "white",
+                              border: "1px solid var(--border-card)",
+                              background: "var(--surface-subtle)",
+                              color: "var(--text-primary)",
                               cursor: "pointer",
                             }}
                           >
@@ -2256,7 +2270,7 @@ export default function PersonaMatrix({
                         </div>
                       </div>
 
-                      <div style={{ marginTop: "0.5rem", fontSize: "0.8rem", color: "#4b5563", display: "flex", flexDirection: "column", gap: "0.25rem" }}>
+                      <div style={{ marginTop: "0.5rem", fontSize: "0.8rem", color: "var(--text-secondary)", display: "flex", flexDirection: "column", gap: "0.25rem" }}>
                         <div>
                           <strong>DID:</strong>{" "}
                           <span style={{ fontFamily: "monospace" }}>{truncateString(b.did, 24, 10)}</span>

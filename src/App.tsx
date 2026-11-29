@@ -19,7 +19,8 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { ChatPeerTarget, PersonaProfile, UserPreferences, VaultStatus } from "./lib/types";
-import { inactivityMinutesToMs, loadUserPreferences } from "./lib/appLock";
+import { DEFAULT_USER_PREFERENCES } from "./lib/types";
+import { inactivityMinutesToMs, loadUserPreferences, saveUserPreferences } from "./lib/appLock";
 import { checkAndBootstrapSponsor } from "./lib/authBridge";
 import AppLockOverlay from "./components/auth/AppLockOverlay";
 import FirstRunSeedGate from "./components/auth/FirstRunSeedGate";
@@ -104,30 +105,13 @@ function App() {
     const currentTheme = prefs?.appearance || "obsidian";
     const nextTheme = currentTheme === "obsidian" ? "daylight" : "obsidian";
     const current = prefs || {
-      active_profile_id: "",
-      default_signing_profile: "",
-      auto_sign: false,
-      last_active_tab: "services",
-      last_synced_at: 0,
-      seed_backup_confirmed: false,
-      app_lock_enabled: false,
-      inactivity_timeout_minutes: 15,
-      signing_grace_period_minutes: 0,
-      last_backup_at: 0,
-      relay_mesh: [],
-      update_preferences: { policy: "manual", release_channel: "stable", ignored_version: null },
-      mutual_contacts_only_dm: false,
-      restricted_feed_indexing: false,
-      public_persona_broadcast: true,
-      invite_min_contacts: 5,
-      enclave_lock_mode: "biometric_only",
-      simple_mode: false,
+      ...DEFAULT_USER_PREFERENCES,
       appearance: nextTheme,
     };
     const updated: UserPreferences = { ...current, appearance: nextTheme };
     setPrefs(updated);
     try {
-      await invoke("set_user_preferences", { prefs: updated });
+      await saveUserPreferences(updated);
     } catch {
       try {
         localStorage.setItem("iyou_home_appearance", nextTheme);
@@ -135,34 +119,17 @@ function App() {
     }
   }, [prefs]);
 
-  const handleToggleSimpleMode = useCallback(async (enabledOverride?: boolean) => {
+  const handleToggleSimpleMode = useCallback(async (enabledOverride?: boolean | unknown) => {
     const currentVal = prefs?.simple_mode ?? false;
-    const nextVal = enabledOverride !== undefined ? enabledOverride : !currentVal;
+    const nextVal = typeof enabledOverride === "boolean" ? enabledOverride : !currentVal;
     const current = prefs || {
-      active_profile_id: "",
-      default_signing_profile: "",
-      auto_sign: false,
-      last_active_tab: "services",
-      last_synced_at: 0,
-      seed_backup_confirmed: false,
-      app_lock_enabled: false,
-      inactivity_timeout_minutes: 15,
-      signing_grace_period_minutes: 0,
-      last_backup_at: 0,
-      relay_mesh: [],
-      update_preferences: { policy: "manual", release_channel: "stable", ignored_version: null },
-      mutual_contacts_only_dm: false,
-      restricted_feed_indexing: false,
-      public_persona_broadcast: true,
-      invite_min_contacts: 5,
-      enclave_lock_mode: "biometric_only",
+      ...DEFAULT_USER_PREFERENCES,
       simple_mode: nextVal,
-      appearance: "obsidian",
     };
     const updated: UserPreferences = { ...current, simple_mode: nextVal };
     setPrefs(updated);
     try {
-      await invoke("set_user_preferences", { prefs: updated });
+      await saveUserPreferences(updated);
     } catch {
       try {
         localStorage.setItem("iyou_home_simple_mode", String(nextVal));

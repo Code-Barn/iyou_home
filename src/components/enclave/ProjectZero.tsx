@@ -25,6 +25,7 @@ import GraduationWizard from "./GraduationWizard";
 import TrustAssets from "../TrustAssets";
 import PairQrModal from "../pairing/PairQrModal";
 import RootCustodyWarningGate from "../pairing/RootCustodyWarningGate";
+import EnclaveSegmentedPill from "../ui/EnclaveSegmentedPill";
 import { useSimpleMode } from "../../context/SimpleModeContext";
 
 interface ProjectZeroProps {
@@ -297,63 +298,33 @@ export default function ProjectZero({
       <div
         style={{
           display: "flex",
-          gap: "0.5rem",
           marginBottom: "1.5rem",
           borderBottom: "1px solid var(--border-card)",
           paddingBottom: "0.75rem",
         }}
       >
-        <button
-          type="button"
-          onClick={() => setSubTab("matrix")}
-          style={{
-            padding: "0.55rem 1.15rem",
-            background: subTab === "matrix" ? "var(--accent-violet)" : "var(--surface-subtle)",
-            color: subTab === "matrix" ? "#ffffff" : "var(--text-secondary)",
-            border: subTab === "matrix" ? "1px solid var(--accent-violet-light)" : "1px solid var(--border-card)",
-            borderRadius: "8px",
-            fontWeight: 600,
-            fontSize: "0.88rem",
-            cursor: "pointer",
-            transition: "all 0.15s ease",
-          }}
-        >
-          🎭 {simpleMode ? "Profiles" : "Persona Matrix"} ({profiles.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab("contacts")}
-          style={{
-            padding: "0.55rem 1.15rem",
-            background: subTab === "contacts" ? "var(--accent-violet)" : "var(--surface-subtle)",
-            color: subTab === "contacts" ? "#ffffff" : "var(--text-secondary)",
-            border: subTab === "contacts" ? "1px solid var(--accent-violet-light)" : "1px solid var(--border-card)",
-            borderRadius: "8px",
-            fontWeight: 600,
-            fontSize: "0.88rem",
-            cursor: "pointer",
-            transition: "all 0.15s ease",
-          }}
-        >
-          👥 {simpleMode ? "Contacts" : "Contact Enclave"} ({contacts.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab("credentials")}
-          style={{
-            padding: "0.55rem 1.15rem",
-            background: subTab === "credentials" ? "var(--accent-violet)" : "var(--surface-subtle)",
-            color: subTab === "credentials" ? "#ffffff" : "var(--text-secondary)",
-            border: subTab === "credentials" ? "1px solid var(--accent-violet-light)" : "1px solid var(--border-card)",
-            borderRadius: "8px",
-            fontWeight: 600,
-            fontSize: "0.88rem",
-            cursor: "pointer",
-            transition: "all 0.15s ease",
-          }}
-        >
-          📜 {simpleMode ? "Verified Cards" : "Credentials"}
-        </button>
+        <EnclaveSegmentedPill<"matrix" | "contacts" | "credentials">
+          ariaLabel="Project Zero Views"
+          value={subTab}
+          onChange={(val) => setSubTab(val)}
+          options={[
+            {
+              value: "matrix",
+              label: `${simpleMode ? "Profiles" : "Persona Matrix"} (${profiles.length})`,
+              icon: "🎭",
+            },
+            {
+              value: "contacts",
+              label: `${simpleMode ? "Contacts" : "Contact Enclave"} (${contacts.length})`,
+              icon: "👥",
+            },
+            {
+              value: "credentials",
+              label: simpleMode ? "Verified Cards" : "Credentials",
+              icon: "📜",
+            },
+          ]}
+        />
       </div>
 
       {/* Content Rendering */}

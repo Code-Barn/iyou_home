@@ -436,12 +436,12 @@ export default function QuickDispatchModal({
     >
       <div
         style={{
-          background: "#ffffff",
+          background: "var(--surface-card)",
           borderRadius: "14px",
           width: "100%",
           maxWidth: "580px",
-          boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.2)",
-          border: "1px solid #e2e8f0",
+          boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.4)",
+          border: "1px solid var(--border-card)",
           overflow: "hidden",
           display: "flex",
           flexDirection: "column",
@@ -486,8 +486,8 @@ export default function QuickDispatchModal({
         <div
           style={{
             display: "flex",
-            borderBottom: "1px solid #e2e8f0",
-            background: "#f8fafc",
+            borderBottom: "1px solid var(--border-card)",
+            background: "var(--pill-track-bg)",
           }}
         >
           <button
@@ -496,10 +496,10 @@ export default function QuickDispatchModal({
               flex: 1,
               padding: "0.75rem",
               border: "none",
-              borderBottom: tab === "note" ? "2px solid #4338ca" : "none",
-              background: tab === "note" ? "#ffffff" : "transparent",
+              borderBottom: tab === "note" ? "2px solid var(--accent-violet)" : "none",
+              background: tab === "note" ? "var(--pill-active-bg)" : "transparent",
               fontWeight: tab === "note" ? 700 : 500,
-              color: tab === "note" ? "#4338ca" : "#64748b",
+              color: tab === "note" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
               cursor: "pointer",
               fontSize: "0.88rem",
             }}
@@ -512,10 +512,10 @@ export default function QuickDispatchModal({
               flex: 1,
               padding: "0.75rem",
               border: "none",
-              borderBottom: tab === "media" ? "2px solid #4338ca" : "none",
-              background: tab === "media" ? "#ffffff" : "transparent",
+              borderBottom: tab === "media" ? "2px solid var(--accent-violet)" : "none",
+              background: tab === "media" ? "var(--pill-active-bg)" : "transparent",
               fontWeight: tab === "media" ? 700 : 500,
-              color: tab === "media" ? "#4338ca" : "#64748b",
+              color: tab === "media" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
               cursor: "pointer",
               fontSize: "0.88rem",
             }}
@@ -528,10 +528,10 @@ export default function QuickDispatchModal({
               flex: 1,
               padding: "0.75rem",
               border: "none",
-              borderBottom: tab === "poll" ? "2px solid #4338ca" : "none",
-              background: tab === "poll" ? "#ffffff" : "transparent",
+              borderBottom: tab === "poll" ? "2px solid var(--accent-violet)" : "none",
+              background: tab === "poll" ? "var(--pill-active-bg)" : "transparent",
               fontWeight: tab === "poll" ? 700 : 500,
-              color: tab === "poll" ? "#4338ca" : "#64748b",
+              color: tab === "poll" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
               cursor: "pointer",
               fontSize: "0.88rem",
             }}
@@ -541,7 +541,7 @@ export default function QuickDispatchModal({
         </div>
 
         {/* Modal Body */}
-        <div style={{ padding: "1.25rem", maxHeight: "65vh", overflowY: "auto" }}>
+        <div style={{ padding: "1.25rem", maxHeight: "65vh", overflowY: "auto", color: "var(--text-primary)" }}>
           {/* Active Signing Identity Badge */}
           <div
             style={{
@@ -549,10 +549,10 @@ export default function QuickDispatchModal({
               alignItems: "center",
               justifyContent: "space-between",
               padding: "0.55rem 0.85rem",
-              background: "#f8fafc",
+              background: "var(--surface-subtle)",
               borderRadius: "8px",
               marginBottom: "1rem",
-              border: "1px solid #e2e8f0",
+              border: "1px solid var(--border-card)",
               fontSize: "0.82rem",
               flexWrap: "wrap",
               gap: "0.5rem",
@@ -566,9 +566,9 @@ export default function QuickDispatchModal({
                     ? "🎭"
                     : "🛡️"}
               </span>
-              <span style={{ color: "#475569" }}>
+              <span style={{ color: "var(--text-secondary)" }}>
                 Posting as:{" "}
-                <strong style={{ color: "#1e293b" }}>
+                <strong style={{ color: "var(--text-primary)" }}>
                   {activeProfile
                     ? `[${activeProfile.name || activeProfile.profile_name} (L${activeProfile.level === 1 ? "1" : activeProfile.level === 0 ? "0" : "2"})]`
                     : "[Primary Identity (L1)]"}
@@ -579,9 +579,9 @@ export default function QuickDispatchModal({
               <span
                 style={{
                   fontFamily: "monospace",
-                  color: "#64748b",
+                  color: "var(--text-muted)",
                   fontSize: "0.75rem",
-                  background: "#f1f5f9",
+                  background: "var(--surface-sunken)",
                   padding: "0.15rem 0.4rem",
                   borderRadius: "4px",
                 }}
@@ -599,10 +599,10 @@ export default function QuickDispatchModal({
               style={{
                 marginBottom: "1rem",
                 padding: "0.75rem 1rem",
-                background: "#ecfdf5",
-                color: "#065f46",
+                background: "rgba(16, 185, 129, 0.15)",
+                color: "var(--status-unlocked)",
                 borderRadius: "6px",
-                border: "1px solid #a7f3d0",
+                border: "1px solid rgba(16, 185, 129, 0.3)",
                 fontSize: "0.88rem",
                 fontWeight: 600,
               }}
@@ -616,10 +616,10 @@ export default function QuickDispatchModal({
               style={{
                 marginBottom: "1rem",
                 padding: "0.75rem 1rem",
-                background: "#fef2f2",
-                color: "#991b1b",
+                background: "rgba(239, 68, 68, 0.15)",
+                color: "var(--status-danger)",
                 borderRadius: "6px",
-                border: "1px solid #fecaca",
+                border: "1px solid rgba(239, 68, 68, 0.3)",
                 fontSize: "0.88rem",
               }}
             >
@@ -635,7 +635,7 @@ export default function QuickDispatchModal({
                   display: "block",
                   fontSize: "0.85rem",
                   fontWeight: 600,
-                  color: "#334155",
+                  color: "var(--text-primary)",
                   marginBottom: "0.35rem",
                 }}
               >
@@ -651,7 +651,9 @@ export default function QuickDispatchModal({
                   width: "100%",
                   padding: "0.75rem",
                   borderRadius: "8px",
-                  border: "1px solid #cbd5e1",
+                  border: "1px solid var(--border-card)",
+                  background: "var(--surface-sunken)",
+                  color: "var(--text-primary)",
                   fontSize: "0.95rem",
                   fontFamily: "inherit",
                   resize: "vertical",
@@ -663,7 +665,7 @@ export default function QuickDispatchModal({
                   display: "flex",
                   justifyContent: "space-between",
                   fontSize: "0.75rem",
-                  color: "#64748b",
+                  color: "var(--text-muted)",
                   marginTop: "0.25rem",
                 }}
               >
@@ -684,9 +686,9 @@ export default function QuickDispatchModal({
                   style={{
                     padding: "0.5rem 1rem",
                     borderRadius: "6px",
-                    border: "1px solid #cbd5e1",
-                    background: "#f8fafc",
-                    color: "#475569",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-subtle)",
+                    color: "var(--text-secondary)",
                     cursor: "pointer",
                   }}
                 >
@@ -700,7 +702,7 @@ export default function QuickDispatchModal({
                     padding: "0.5rem 1.25rem",
                     borderRadius: "6px",
                     border: "none",
-                    background: "#4338ca",
+                    background: "var(--accent-violet)",
                     color: "#ffffff",
                     fontWeight: 600,
                     cursor: busy || !noteContent.trim() ? "not-allowed" : "pointer",
@@ -726,11 +728,11 @@ export default function QuickDispatchModal({
                   }
                 }}
                 style={{
-                  border: "2px dashed #cbd5e1",
+                  border: "2px dashed var(--border-card)",
                   borderRadius: "10px",
                   padding: "1.75rem 1rem",
                   textAlign: "center",
-                  background: "#f8fafc",
+                  background: "var(--surface-sunken)",
                   cursor: "pointer",
                   marginBottom: "1rem",
                 }}
@@ -748,19 +750,19 @@ export default function QuickDispatchModal({
                 <div style={{ fontSize: "2rem", marginBottom: "0.5rem" }}>📤</div>
                 {selectedFile ? (
                   <div>
-                    <div style={{ fontWeight: 600, color: "#1e293b", fontSize: "0.95rem" }}>
+                    <div style={{ fontWeight: 600, color: "var(--text-primary)", fontSize: "0.95rem" }}>
                       {selectedFile.name}
                     </div>
-                    <div style={{ fontSize: "0.78rem", color: "#64748b", marginTop: "0.2rem" }}>
+                    <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.2rem" }}>
                       {(selectedFile.size / 1024).toFixed(1)} KB · {selectedFile.type || "binary"}
                     </div>
                   </div>
                 ) : (
                   <div>
-                    <div style={{ fontWeight: 600, color: "#334155" }}>
+                    <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>
                       Drop file here or click to browse
                     </div>
-                    <div style={{ fontSize: "0.78rem", color: "#64748b", marginTop: "0.25rem" }}>
+                    <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
                       Files are SHA-256 hashed and uploaded directly to local Blossom PDS
                     </div>
                   </div>
@@ -773,7 +775,7 @@ export default function QuickDispatchModal({
                     display: "block",
                     fontSize: "0.85rem",
                     fontWeight: 600,
-                    color: "#334155",
+                    color: "var(--text-primary)",
                     marginBottom: "0.25rem",
                   }}
                 >
@@ -788,7 +790,9 @@ export default function QuickDispatchModal({
                     width: "100%",
                     padding: "0.6rem 0.75rem",
                     borderRadius: "6px",
-                    border: "1px solid #cbd5e1",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-primary)",
                     fontSize: "0.9rem",
                     boxSizing: "border-box",
                   }}
@@ -803,9 +807,9 @@ export default function QuickDispatchModal({
                   style={{
                     padding: "0.5rem 1rem",
                     borderRadius: "6px",
-                    border: "1px solid #cbd5e1",
-                    background: "#f8fafc",
-                    color: "#475569",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-subtle)",
+                    color: "var(--text-secondary)",
                     cursor: "pointer",
                   }}
                 >
@@ -819,7 +823,7 @@ export default function QuickDispatchModal({
                     padding: "0.5rem 1.25rem",
                     borderRadius: "6px",
                     border: "none",
-                    background: "#4338ca",
+                    background: "var(--accent-violet)",
                     color: "#ffffff",
                     fontWeight: 600,
                     cursor: busy || !selectedFile ? "not-allowed" : "pointer",
@@ -841,7 +845,7 @@ export default function QuickDispatchModal({
                     display: "block",
                     fontSize: "0.85rem",
                     fontWeight: 600,
-                    color: "#334155",
+                    color: "var(--text-primary)",
                     marginBottom: "0.25rem",
                   }}
                 >
@@ -856,7 +860,9 @@ export default function QuickDispatchModal({
                     width: "100%",
                     padding: "0.6rem 0.75rem",
                     borderRadius: "6px",
-                    border: "1px solid #cbd5e1",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-primary)",
                     fontSize: "0.9rem",
                     boxSizing: "border-box",
                   }}
@@ -869,7 +875,7 @@ export default function QuickDispatchModal({
                     display: "block",
                     fontSize: "0.85rem",
                     fontWeight: 600,
-                    color: "#334155",
+                    color: "var(--text-primary)",
                     marginBottom: "0.25rem",
                   }}
                 >
@@ -884,7 +890,9 @@ export default function QuickDispatchModal({
                     width: "100%",
                     padding: "0.6rem 0.75rem",
                     borderRadius: "6px",
-                    border: "1px solid #cbd5e1",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-primary)",
                     fontSize: "0.9rem",
                     fontFamily: "inherit",
                     boxSizing: "border-box",
@@ -898,7 +906,7 @@ export default function QuickDispatchModal({
                     display: "block",
                     fontSize: "0.85rem",
                     fontWeight: 600,
-                    color: "#334155",
+                    color: "var(--text-primary)",
                     marginBottom: "0.35rem",
                   }}
                 >
@@ -915,7 +923,9 @@ export default function QuickDispatchModal({
                         flex: 1,
                         padding: "0.5rem 0.65rem",
                         borderRadius: "6px",
-                        border: "1px solid #cbd5e1",
+                        border: "1px solid var(--border-card)",
+                        background: "var(--surface-sunken)",
+                        color: "var(--text-primary)",
                         fontSize: "0.88rem",
                       }}
                     />
@@ -924,9 +934,9 @@ export default function QuickDispatchModal({
                         type="button"
                         onClick={() => handleRemoveOption(idx)}
                         style={{
-                          background: "#fee2e2",
-                          border: "1px solid #fecaca",
-                          color: "#991b1b",
+                          background: "rgba(239, 68, 68, 0.15)",
+                          border: "1px solid rgba(239, 68, 68, 0.3)",
+                          color: "var(--status-danger)",
                           borderRadius: "6px",
                           padding: "0.4rem 0.6rem",
                           cursor: "pointer",
@@ -944,8 +954,8 @@ export default function QuickDispatchModal({
                     onClick={handleAddOption}
                     style={{
                       background: "transparent",
-                      border: "1px dashed #94a3b8",
-                      color: "#475569",
+                      border: "1px dashed var(--border-card)",
+                      color: "var(--text-secondary)",
                       borderRadius: "6px",
                       padding: "0.35rem 0.75rem",
                       cursor: "pointer",
@@ -966,7 +976,7 @@ export default function QuickDispatchModal({
                       display: "block",
                       fontSize: "0.82rem",
                       fontWeight: 600,
-                      color: "#334155",
+                      color: "var(--text-primary)",
                       marginBottom: "0.25rem",
                     }}
                   >
@@ -980,7 +990,9 @@ export default function QuickDispatchModal({
                       width: "100%",
                       padding: "0.5rem 0.65rem",
                       borderRadius: "6px",
-                      border: "1px solid #cbd5e1",
+                      border: "1px solid var(--border-card)",
+                      background: "var(--surface-sunken)",
+                      color: "var(--text-primary)",
                       fontSize: "0.85rem",
                     }}
                   >
@@ -995,7 +1007,7 @@ export default function QuickDispatchModal({
                       display: "block",
                       fontSize: "0.82rem",
                       fontWeight: 600,
-                      color: "#334155",
+                      color: "var(--text-primary)",
                       marginBottom: "0.25rem",
                     }}
                   >
@@ -1008,7 +1020,9 @@ export default function QuickDispatchModal({
                       width: "100%",
                       padding: "0.5rem 0.65rem",
                       borderRadius: "6px",
-                      border: "1px solid #cbd5e1",
+                      border: "1px solid var(--border-card)",
+                      background: "var(--surface-sunken)",
+                      color: "var(--text-primary)",
                       fontSize: "0.85rem",
                     }}
                   >
@@ -1027,9 +1041,9 @@ export default function QuickDispatchModal({
                   style={{
                     padding: "0.5rem 1rem",
                     borderRadius: "6px",
-                    border: "1px solid #cbd5e1",
-                    background: "#f8fafc",
-                    color: "#475569",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-subtle)",
+                    color: "var(--text-secondary)",
                     cursor: "pointer",
                   }}
                 >
@@ -1043,7 +1057,7 @@ export default function QuickDispatchModal({
                     padding: "0.5rem 1.25rem",
                     borderRadius: "6px",
                     border: "none",
-                    background: "#4338ca",
+                    background: "var(--accent-violet)",
                     color: "#ffffff",
                     fontWeight: 600,
                     cursor: busy || !pollTitle.trim() ? "not-allowed" : "pointer",

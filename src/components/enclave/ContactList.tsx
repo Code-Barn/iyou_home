@@ -237,12 +237,12 @@ export default function ContactList({
       {actionSuccess && (
         <div
           style={{
-            background: "#e6f4ea",
-            color: "#137333",
+            background: "rgba(16, 185, 129, 0.15)",
+            color: "var(--status-unlocked)",
             padding: "0.75rem 1rem",
             borderRadius: "6px",
             marginBottom: "1rem",
-            border: "1px solid #ceead6",
+            border: "1px solid rgba(16, 185, 129, 0.3)",
           }}
         >
           ✓ {actionSuccess}
@@ -316,7 +316,9 @@ export default function ContactList({
               width: "100%",
               padding: "0.5rem 0.75rem",
               borderRadius: "6px",
-              border: "1px solid #d1d5db",
+              border: "1px solid var(--border-card)",
+              background: "var(--surface-sunken)",
+              color: "var(--text-primary)",
               fontSize: "0.9rem",
             }}
           />
@@ -328,18 +330,18 @@ export default function ContactList({
         <div
           style={{
             padding: "0.5rem 0.75rem",
-            background: "#eff6ff",
-            border: "1px solid #bfdbfe",
+            background: "rgba(37, 99, 235, 0.12)",
+            border: "1px solid rgba(37, 99, 235, 0.3)",
             borderRadius: "6px",
             fontSize: "0.78rem",
-            color: "#1e40af",
+            color: "var(--text-secondary)",
             marginBottom: "1rem",
             lineHeight: 1.45,
           }}
         >
           Inner Circle (Level 0) peer keys are masked by default and require
           confirmation to copy. Live communications route through your{" "}
-          <strong>Level 1 persona</strong>.
+          <strong style={{ color: "var(--text-primary)" }}>Level 1 persona</strong>.
         </div>
       )}
 
@@ -348,16 +350,16 @@ export default function ContactList({
           style={{
             padding: "2.5rem 1.5rem",
             textAlign: "center",
-            background: "#f9fafb",
+            background: "var(--surface-subtle)",
             borderRadius: "8px",
-            border: "1px dashed #d1d5db",
-            color: "#6b7280",
+            border: "1px dashed var(--border-card)",
+            color: "var(--text-secondary)",
           }}
         >
           <span style={{ fontSize: "2rem", display: "block", marginBottom: "0.5rem" }}>
             👥
           </span>
-          <h4 style={{ margin: "0 0 0.5rem", color: "#374151" }}>
+          <h4 style={{ margin: "0 0 0.5rem", color: "var(--text-primary)" }}>
             Contact Enclave is Empty
           </h4>
           <p style={{ margin: "0 0 1rem", fontSize: "0.9rem" }}>
@@ -536,9 +538,9 @@ export default function ContactList({
                       style={{
                         padding: "0.25rem 0.6rem",
                         fontSize: "0.75rem",
-                        background: "#f3f4f6",
-                        color: "#374151",
-                        border: "1px solid #d1d5db",
+                        background: "var(--surface-subtle)",
+                        color: "var(--text-primary)",
+                        border: "1px solid var(--border-card)",
                         borderRadius: "4px",
                       }}
                     >
@@ -717,7 +719,9 @@ export default function ContactList({
                   style={{
                     padding: "0.6rem",
                     borderRadius: "4px",
-                    border: "1px solid #ccc",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-primary)",
                     fontSize: "0.9rem",
                   }}
                 >
@@ -752,9 +756,9 @@ export default function ContactList({
                   onClick={() => setShowUpsertModal(false)}
                   style={{
                     padding: "0.5rem 1rem",
-                    background: "#f3f4f6",
-                    color: "#374151",
-                    border: "1px solid #d1d5db",
+                    background: "var(--surface-subtle)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-card)",
                     borderRadius: "6px",
                   }}
                 >

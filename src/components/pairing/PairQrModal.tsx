@@ -135,6 +135,8 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
     setRelayMessage(null);
     try {
       const f = await invoke<PairFrame>("pair_begin");
+      frameRef.current = f;
+      statusRef.current = "scanning";
       setFrame(f);
       setStatus("scanning");
       setRemaining(secondsLeft(f.expires_at));

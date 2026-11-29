@@ -27,8 +27,10 @@ import GovernanceAuditor from "./GovernanceAuditor";
 import { checkAndBootstrapSponsor } from "../lib/authBridge";
 import { openExternalUrl, getChatAppUrl } from "../lib/externalLauncher";
 import { useSimpleMode } from "../context/SimpleModeContext";
+import EnclaveSegmentedPill from "./ui/EnclaveSegmentedPill";
 
 type ServiceStatus = "running" | "stopped" | "starting";
+type SubView = "daemons" | "media" | "community" | "invites" | "admin";
 
 interface SyncStatus {
   last_synced_at: number;
@@ -198,7 +200,7 @@ export default function ServiceSwitchPanel() {
 
   return (
     <>
-      <h2 style={{ fontSize: "1.35rem", fontWeight: 700, marginBottom: "1rem", color: "#0f172a" }}>
+      <h2 style={{ fontSize: "1.35rem", fontWeight: 700, marginBottom: "1rem", color: "var(--text-primary)" }}>
         Services
       </h2>
 
@@ -211,105 +213,24 @@ export default function ServiceSwitchPanel() {
       {/* 3. Sub-View Selector Tabs */}
       <div
         style={{
-          display: "flex",
-          gap: "0.5rem",
           marginTop: "1.5rem",
           marginBottom: "1.25rem",
           borderBottom: "1px solid var(--border-card)",
-          paddingBottom: "0.5rem",
-          flexWrap: "wrap",
+          paddingBottom: "0.75rem",
         }}
       >
-        <button
-          type="button"
-          onClick={() => setSubView("daemons")}
-          style={{
-            padding: "0.5rem 1rem",
-            background: subView === "daemons" ? "var(--pill-active-bg)" : "transparent",
-            color: subView === "daemons" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
-            border: "1px solid " + (subView === "daemons" ? "var(--accent-violet)" : "transparent"),
-            borderRadius: "6px",
-            fontWeight: 600,
-            fontSize: "0.85rem",
-            boxShadow: subView === "daemons" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
-            cursor: "pointer",
-            transition: "all 0.15s",
-          }}
-        >
-          ⚙️ Daemons & Protocols
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubView("media")}
-          style={{
-            padding: "0.5rem 1rem",
-            background: subView === "media" ? "var(--pill-active-bg)" : "transparent",
-            color: subView === "media" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
-            border: "1px solid " + (subView === "media" ? "var(--accent-violet)" : "transparent"),
-            borderRadius: "6px",
-            fontWeight: 600,
-            fontSize: "0.85rem",
-            boxShadow: subView === "media" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
-            cursor: "pointer",
-            transition: "all 0.15s",
-          }}
-        >
-          🗄️ Offline Media Vault
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubView("community")}
-          style={{
-            padding: "0.5rem 1rem",
-            background: subView === "community" ? "var(--pill-active-bg)" : "transparent",
-            color: subView === "community" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
-            border: "1px solid " + (subView === "community" ? "var(--accent-violet)" : "transparent"),
-            borderRadius: "6px",
-            fontWeight: 600,
-            fontSize: "0.85rem",
-            boxShadow: subView === "community" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
-            cursor: "pointer",
-            transition: "all 0.15s",
-          }}
-        >
-          🏛️ Community &amp; Audit
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubView("invites")}
-          style={{
-            padding: "0.5rem 1rem",
-            background: subView === "invites" ? "var(--pill-active-bg)" : "transparent",
-            color: subView === "invites" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
-            border: "1px solid " + (subView === "invites" ? "var(--accent-violet)" : "transparent"),
-            borderRadius: "6px",
-            fontWeight: 600,
-            fontSize: "0.85rem",
-            boxShadow: subView === "invites" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
-            cursor: "pointer",
-            transition: "all 0.15s",
-          }}
-        >
-          📨 Invites & Referrals
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubView("admin")}
-          style={{
-            padding: "0.5rem 1rem",
-            background: subView === "admin" ? "var(--pill-active-bg)" : "transparent",
-            color: subView === "admin" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
-            border: "1px solid " + (subView === "admin" ? "var(--accent-violet)" : "transparent"),
-            borderRadius: "6px",
-            fontWeight: 600,
-            fontSize: "0.85rem",
-            boxShadow: subView === "admin" ? "0 2px 4px rgba(0,0,0,0.1)" : "none",
-            cursor: "pointer",
-            transition: "all 0.15s",
-          }}
-        >
-          🛡️ Admin
-        </button>
+        <EnclaveSegmentedPill<SubView>
+          ariaLabel="Service Views"
+          value={subView}
+          onChange={(val) => setSubView(val)}
+          options={[
+            { value: "daemons", label: "Daemons & Protocols", icon: "⚙️" },
+            { value: "media", label: "Offline Media Vault", icon: "🗄️" },
+            { value: "community", label: "Community & Audit", icon: "🏛️" },
+            { value: "invites", label: "Invites & Referrals", icon: "📨" },
+            { value: "admin", label: "Admin", icon: "🛡️" },
+          ]}
+        />
       </div>
 
       {/* 4. Conditional Sub-Views */}
@@ -367,9 +288,9 @@ export default function ServiceSwitchPanel() {
                                 fontSize: "0.75rem",
                                 padding: "0.2rem 0.55rem",
                                 borderRadius: "999px",
-                                background: "#ecfdf5",
-                                color: "#047857",
-                                border: "1px solid #a7f3d0",
+                                background: "rgba(16, 185, 129, 0.15)",
+                                color: "var(--status-unlocked)",
+                                border: "1px solid rgba(16, 185, 129, 0.3)",
                                 fontWeight: 600,
                               }}
                             >
@@ -382,9 +303,9 @@ export default function ServiceSwitchPanel() {
                                 fontSize: "0.75rem",
                                 padding: "0.2rem 0.55rem",
                                 borderRadius: "999px",
-                                background: "#fef3c7",
-                                color: "#92400e",
-                                border: "1px solid #fde68a",
+                                background: "rgba(245, 158, 11, 0.15)",
+                                color: "var(--status-locked)",
+                                border: "1px solid rgba(245, 158, 11, 0.3)",
                                 fontWeight: 600,
                               }}
                             >

@@ -529,7 +529,7 @@ export default function WsSignPopup({
                 style={{
                   fontWeight: 600,
                   fontSize: "0.9rem",
-                  color: "#1e3a8a",
+                  color: "var(--text-primary)",
                   display: "flex",
                   alignItems: "center",
                   gap: "0.35rem",
@@ -547,11 +547,11 @@ export default function WsSignPopup({
                 style={{
                   padding: "0.4rem 0.75rem",
                   borderRadius: "6px",
-                  border: "1px solid #93c5fd",
-                  background: useEphemeralBurner ? "#f3f4f6" : "white",
+                  border: "1px solid var(--border-card)",
+                  background: useEphemeralBurner ? "var(--surface-subtle)" : "var(--surface-sunken)",
                   fontSize: "0.85rem",
                   fontWeight: 500,
-                  color: "#1e40af",
+                  color: "var(--text-primary)",
                   cursor: useEphemeralBurner ? "not-allowed" : "pointer",
                   opacity: useEphemeralBurner ? 0.65 : 1,
                 }}
@@ -574,24 +574,24 @@ export default function WsSignPopup({
                   flexWrap: "wrap",
                   gap: "0.5rem",
                   fontSize: "0.82rem",
-                  color: "#1e40af",
-                  background: "rgba(255, 255, 255, 0.8)",
+                  color: "var(--text-primary)",
+                  background: "var(--surface-subtle)",
                   padding: "0.45rem 0.65rem",
                   borderRadius: "6px",
-                  border: "1px solid #dbeafe",
+                  border: "1px solid var(--border-card)",
                 }}
               >
                 <div>
-                  <span style={{ color: "#4b5563", marginRight: "0.35rem" }}>Profile Name:</span>
-                  <strong style={{ color: "#1e3a8a" }}>{currentSigningProfile.profile_name}</strong>
+                  <span style={{ color: "var(--text-muted)", marginRight: "0.35rem" }}>Profile Name:</span>
+                  <strong style={{ color: "var(--text-primary)" }}>{currentSigningProfile.profile_name}</strong>
                 </div>
                 <div>
-                  <span style={{ color: "#4b5563", marginRight: "0.35rem" }}>DID:</span>
+                  <span style={{ color: "var(--text-muted)", marginRight: "0.35rem" }}>DID:</span>
                   <span
                     style={{
                       fontFamily: "monospace",
                       fontSize: "0.8rem",
-                      color: "#1f2937",
+                      color: "var(--text-mono)",
                     }}
                     title={currentSigningProfile.did}
                   >
@@ -608,11 +608,11 @@ export default function WsSignPopup({
                 alignItems: "center",
                 gap: "0.5rem",
                 fontSize: "0.82rem",
-                color: "#065f46",
-                background: useEphemeralBurner ? "#ecfdf5" : "rgba(255, 255, 255, 0.6)",
+                color: useEphemeralBurner ? "var(--status-unlocked)" : "var(--text-secondary)",
+                background: useEphemeralBurner ? "rgba(16, 185, 129, 0.15)" : "var(--surface-subtle)",
                 padding: "0.45rem 0.65rem",
                 borderRadius: "6px",
-                border: useEphemeralBurner ? "1px solid #6ee7b7" : "1px solid #dbeafe",
+                border: useEphemeralBurner ? "1px solid rgba(16, 185, 129, 0.3)" : "1px solid var(--border-card)",
                 cursor: "pointer",
                 fontWeight: 500,
               }}
@@ -638,12 +638,13 @@ export default function WsSignPopup({
               <strong>Challenge:</strong>
               <pre
                 style={{
-                  background: "#f4f4f4",
+                  background: "var(--surface-sunken)",
+                  border: "1px solid var(--border-card)",
                   padding: "1rem",
                   borderRadius: "6px",
                   overflowX: "auto",
                   fontSize: "0.85em",
-                  color: "#333",
+                  color: "var(--text-mono)",
                 }}
               >
                 {request.challenge}
@@ -831,9 +832,9 @@ export default function WsSignPopup({
               onClick={() => handleResponse(false)}
               disabled={isProcessing}
               style={{
-                background: "#f4f4f4",
-                color: "#333",
-                border: "1px solid #ccc",
+                background: "var(--surface-subtle)",
+                color: "var(--text-secondary)",
+                border: "1px solid var(--border-card)",
               }}
             >
               Deny

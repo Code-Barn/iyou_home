@@ -250,7 +250,7 @@ export default function GlobalStatusBar({
                 boxShadow: enclaveStatus?.locked ? "0 0 6px var(--status-locked)" : "0 0 6px var(--status-unlocked)",
               }}
             />
-            <span>
+            <span style={{ whiteSpace: "nowrap" }}>
               {enclaveStatus?.locked
                 ? (simpleMode ? "Safe Locked" : "Enclave Locked")
                 : enclaveStatus?.grace_remaining_secs && enclaveStatus.grace_remaining_secs > 0
@@ -268,7 +268,7 @@ export default function GlobalStatusBar({
                 alignItems: "center",
                 gap: "0.35rem",
                 padding: "0.3rem 0.75rem",
-                background: "transparent",
+                background: "var(--surface-subtle)",
                 border: "1px solid var(--border-card)",
                 borderRadius: "8px",
                 fontSize: "0.78rem",
@@ -293,7 +293,7 @@ export default function GlobalStatusBar({
             <button
               type="button"
               data-testid="simple-mode-toggle-btn"
-              onClick={onSimpleModeToggle}
+              onClick={() => onSimpleModeToggle?.()}
               aria-label={simpleMode ? "Switch to Technical Mode" : "Switch to Simple Mode"}
               title={simpleMode ? "Simple Mode active. Click for Technical Mode." : "Technical Mode active. Click for Simple Mode."}
               style={{
@@ -321,7 +321,7 @@ export default function GlobalStatusBar({
             <button
               type="button"
               data-testid="theme-toggle-btn"
-              onClick={onThemeToggle}
+              onClick={() => onThemeToggle?.()}
               aria-label={theme === "obsidian" ? "Switch to Daylight Mode" : "Switch to Obsidian Dark Mode"}
               title={theme === "obsidian" ? "Obsidian Dark active. Click for Daylight Mode." : "Daylight Mode active. Click for Obsidian Dark Mode."}
               style={{
@@ -403,7 +403,12 @@ export default function GlobalStatusBar({
             className="status-bar-persona"
             onClick={onNavigateEnclave}
             title={activeProfile?.did || "No identity"}
-            style={{ minHeight: "36px" }}
+            style={{
+              minHeight: "36px",
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border-card)",
+              color: "var(--text-primary)",
+            }}
           >
             <span className="persona-icon">{personaIcon}</span>
             <span className="persona-label">{personaLabel}</span>

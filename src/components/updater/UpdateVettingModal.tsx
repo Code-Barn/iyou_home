@@ -98,12 +98,12 @@ export default function UpdateVettingModal({
     >
       <div
         style={{
-          background: "#ffffff",
+          background: "var(--surface-card)",
           borderRadius: "12px",
           width: "100%",
           maxWidth: "580px",
-          boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.25)",
-          border: "1px solid #cbd5e1",
+          boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.5)",
+          border: "1px solid var(--border-card)",
           padding: "1.5rem",
           maxHeight: "90vh",
           overflowY: "auto",
@@ -117,18 +117,18 @@ export default function UpdateVettingModal({
             alignItems: "flex-start",
             justifyContent: "space-between",
             marginBottom: "1rem",
-            borderBottom: "1px solid #f1f5f9",
+            borderBottom: "1px solid var(--border-subtle)",
             paddingBottom: "0.85rem",
           }}
         >
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
               <span style={{ fontSize: "1.3rem" }}>🛡️</span>
-              <span style={{ fontWeight: 700, fontSize: "1.1rem", color: "#0f172a" }}>
+              <span style={{ fontWeight: 700, fontSize: "1.1rem", color: "var(--text-primary)" }}>
                 Cryptographic Release Vetting
               </span>
             </div>
-            <div style={{ fontSize: "0.82rem", color: "#64748b", marginTop: "0.2rem" }}>
+            <div style={{ fontSize: "0.82rem", color: "var(--text-muted)", marginTop: "0.2rem" }}>
               Zero-Trust Binary Inspection before local installation
             </div>
           </div>
@@ -139,7 +139,7 @@ export default function UpdateVettingModal({
             style={{
               background: "transparent",
               border: "none",
-              color: "#64748b",
+              color: "var(--text-muted)",
               fontSize: "1.2rem",
               cursor: "pointer",
               padding: "0.2rem",
@@ -156,23 +156,23 @@ export default function UpdateVettingModal({
             alignItems: "center",
             justifyContent: "space-between",
             padding: "0.75rem 1rem",
-            background: "#f0fdf4",
-            border: "1px solid #bbf7d0",
+            background: "rgba(16, 185, 129, 0.12)",
+            border: "1px solid rgba(16, 185, 129, 0.3)",
             borderRadius: "8px",
             marginBottom: "1.25rem",
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "0.6rem" }}>
-            <span style={{ fontWeight: 700, fontSize: "0.95rem", color: "#166534" }}>
+            <span style={{ fontWeight: 700, fontSize: "0.95rem", color: "var(--text-primary)" }}>
               v{updateMetadata.current_version}
             </span>
-            <span style={{ color: "#059669" }}>➔</span>
+            <span style={{ color: "var(--status-unlocked)" }}>➔</span>
             <span
               style={{
                 fontWeight: 700,
                 fontSize: "1.05rem",
-                color: "#047857",
-                background: "#dcfce7",
+                color: "var(--status-unlocked)",
+                background: "rgba(16, 185, 129, 0.2)",
                 padding: "0.2rem 0.6rem",
                 borderRadius: "6px",
               }}
@@ -185,11 +185,11 @@ export default function UpdateVettingModal({
             style={{
               fontSize: "0.75rem",
               fontWeight: 700,
-              color: "#047857",
-              background: "#dcfce7",
+              color: "var(--status-unlocked)",
+              background: "rgba(16, 185, 129, 0.2)",
               padding: "0.2rem 0.5rem",
               borderRadius: "999px",
-              border: "1px solid #86efac",
+              border: "1px solid rgba(16, 185, 129, 0.35)",
             }}
           >
             ✓ Verified Release
@@ -208,8 +208,8 @@ export default function UpdateVettingModal({
           {/* 1. Git Commit Hash & Diff Link */}
           <div
             style={{
-              background: "#f8fafc",
-              border: "1px solid #e2e8f0",
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border-card)",
               borderRadius: "8px",
               padding: "0.75rem 0.9rem",
             }}
@@ -222,7 +222,7 @@ export default function UpdateVettingModal({
                 marginBottom: "0.3rem",
               }}
             >
-              <span style={{ fontSize: "0.8rem", fontWeight: 600, color: "#475569" }}>
+              <span style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--text-secondary)" }}>
                 Git Commit SHA
               </span>
               <a
@@ -231,7 +231,7 @@ export default function UpdateVettingModal({
                 rel="noreferrer"
                 style={{
                   fontSize: "0.75rem",
-                  color: "#2563eb",
+                  color: "var(--accent-peer-blue)",
                   fontWeight: 600,
                   textDecoration: "none",
                 }}
@@ -246,7 +246,7 @@ export default function UpdateVettingModal({
                 justifyContent: "space-between",
               }}
             >
-              <code style={{ fontSize: "0.82rem", color: "#0f172a" }}>
+              <code style={{ fontSize: "0.82rem", color: "var(--text-primary)" }}>
                 {commitTruncated} ({updateMetadata.git_commit_hash})
               </code>
               <button
@@ -255,11 +255,11 @@ export default function UpdateVettingModal({
                 style={{
                   fontSize: "0.75rem",
                   padding: "0.2rem 0.5rem",
-                  background: "#e2e8f0",
-                  border: "none",
+                  background: "var(--surface-sunken)",
+                  border: "1px solid var(--border-card)",
                   borderRadius: "4px",
                   cursor: "pointer",
-                  color: "#334155",
+                  color: "var(--text-secondary)",
                 }}
               >
                 {copiedField === "commit" ? "✓ Copied" : "Copy"}
@@ -270,8 +270,8 @@ export default function UpdateVettingModal({
           {/* 2. Binary SHA-256 Checksum */}
           <div
             style={{
-              background: "#f8fafc",
-              border: "1px solid #e2e8f0",
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border-card)",
               borderRadius: "8px",
               padding: "0.75rem 0.9rem",
             }}
@@ -284,7 +284,7 @@ export default function UpdateVettingModal({
                 marginBottom: "0.3rem",
               }}
             >
-              <span style={{ fontSize: "0.8rem", fontWeight: 600, color: "#475569" }}>
+              <span style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--text-secondary)" }}>
                 Binary SHA-256 Checksum
               </span>
               <button
@@ -293,11 +293,11 @@ export default function UpdateVettingModal({
                 style={{
                   fontSize: "0.75rem",
                   padding: "0.2rem 0.5rem",
-                  background: "#e2e8f0",
-                  border: "none",
+                  background: "var(--surface-sunken)",
+                  border: "1px solid var(--border-card)",
                   borderRadius: "4px",
                   cursor: "pointer",
-                  color: "#334155",
+                  color: "var(--text-secondary)",
                 }}
               >
                 {copiedField === "sha256" ? "✓ Copied" : "Copy"}
@@ -306,7 +306,7 @@ export default function UpdateVettingModal({
             <code
               style={{
                 fontSize: "0.75rem",
-                color: "#0f172a",
+                color: "var(--text-primary)",
                 wordBreak: "break-all",
                 display: "block",
               }}
@@ -318,8 +318,8 @@ export default function UpdateVettingModal({
           {/* 3. Minisign Cryptographic Signature */}
           <div
             style={{
-              background: "#f8fafc",
-              border: "1px solid #e2e8f0",
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border-card)",
               borderRadius: "8px",
               padding: "0.75rem 0.9rem",
             }}
@@ -332,14 +332,14 @@ export default function UpdateVettingModal({
               }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
-                <span style={{ fontSize: "0.8rem", fontWeight: 600, color: "#475569" }}>
+                <span style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--text-secondary)" }}>
                   Minisign Signature
                 </span>
                 <span
                   style={{
                     fontSize: "0.7rem",
-                    color: "#047857",
-                    background: "#dcfce7",
+                    color: "var(--status-unlocked)",
+                    background: "rgba(16, 185, 129, 0.2)",
                     padding: "0.1rem 0.4rem",
                     borderRadius: "4px",
                     fontWeight: 600,
@@ -356,7 +356,7 @@ export default function UpdateVettingModal({
                   fontSize: "0.75rem",
                   background: "transparent",
                   border: "none",
-                  color: "#2563eb",
+                  color: "var(--accent-peer-blue)",
                   cursor: "pointer",
                   padding: "0.2rem",
                 }}
@@ -370,8 +370,9 @@ export default function UpdateVettingModal({
                 <pre
                   style={{
                     fontSize: "0.7rem",
-                    background: "#1e293b",
-                    color: "#e2e8f0",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-mono)",
+                    border: "1px solid var(--border-card)",
                     padding: "0.5rem",
                     borderRadius: "4px",
                     overflowX: "auto",
@@ -394,7 +395,7 @@ export default function UpdateVettingModal({
             style={{
               fontSize: "0.82rem",
               fontWeight: 600,
-              color: "#334155",
+              color: "var(--text-primary)",
               marginBottom: "0.4rem",
             }}
           >
@@ -403,8 +404,9 @@ export default function UpdateVettingModal({
           <div
             style={{
               fontSize: "0.8rem",
-              color: "#475569",
-              background: "#f1f5f9",
+              color: "var(--text-secondary)",
+              background: "var(--surface-sunken)",
+              border: "1px solid var(--border-card)",
               borderRadius: "6px",
               padding: "0.65rem 0.85rem",
               whiteSpace: "pre-wrap",
@@ -420,8 +422,8 @@ export default function UpdateVettingModal({
           <div
             style={{
               padding: "0.6rem",
-              background: "#ecfdf5",
-              color: "#065f46",
+              background: "rgba(16, 185, 129, 0.15)",
+              color: "var(--status-unlocked)",
               borderRadius: "6px",
               fontSize: "0.82rem",
               fontWeight: 600,
@@ -436,8 +438,8 @@ export default function UpdateVettingModal({
           <div
             style={{
               padding: "0.6rem",
-              background: "#fef2f2",
-              color: "#991b1b",
+              background: "rgba(239, 68, 68, 0.15)",
+              color: "var(--status-danger)",
               borderRadius: "6px",
               fontSize: "0.82rem",
               marginBottom: "1rem",
@@ -455,7 +457,7 @@ export default function UpdateVettingModal({
             justifyContent: "space-between",
             flexWrap: "wrap",
             gap: "0.6rem",
-            borderTop: "1px solid #f1f5f9",
+            borderTop: "1px solid var(--border-subtle)",
             paddingTop: "1rem",
           }}
         >
@@ -466,9 +468,9 @@ export default function UpdateVettingModal({
               fontSize: "0.8rem",
               padding: "0.45rem 0.85rem",
               background: "transparent",
-              border: "1px solid #cbd5e1",
+              border: "1px solid var(--border-card)",
               borderRadius: "6px",
-              color: "#64748b",
+              color: "var(--text-muted)",
               cursor: "pointer",
             }}
           >
@@ -483,10 +485,10 @@ export default function UpdateVettingModal({
               style={{
                 fontSize: "0.82rem",
                 padding: "0.45rem 0.9rem",
-                background: "#f8fafc",
-                border: "1px solid #cbd5e1",
+                background: "var(--surface-subtle)",
+                border: "1px solid var(--border-card)",
                 borderRadius: "6px",
-                color: "#475569",
+                color: "var(--text-secondary)",
                 cursor: "pointer",
               }}
             >
@@ -499,7 +501,7 @@ export default function UpdateVettingModal({
               style={{
                 fontSize: "0.82rem",
                 padding: "0.45rem 1.1rem",
-                background: "#059669",
+                background: "var(--status-unlocked)",
                 color: "#ffffff",
                 border: "none",
                 borderRadius: "6px",
