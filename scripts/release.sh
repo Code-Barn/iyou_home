@@ -1944,6 +1944,19 @@ if [[ "${DRY_RUN:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS
   fi
 fi
 
+# Verify libs/did_rust submodule pin is pushed to GitHub so Windows CI checkout does not fail
+if [[ "${DRY_RUN:-0}" != "1" && "${SKIP_UPLOAD:-0}" != "1" && "${SKIP_WINDOWS:-0}" != "1" ]]; then
+  DID_PIN="$(git rev-parse HEAD:libs/did_rust 2>/dev/null || true)"
+  if [[ -n "$DID_PIN" ]]; then
+    log "Checking libs/did_rust submodule pin reachability on GitHub ($DID_PIN)..."
+    if ! (git -C libs/did_rust fetch --quiet https://github.com/Code-Barn/did_rust.git main 2>/dev/null || git -C libs/did_rust fetch --quiet git@github.com:Code-Barn/did_rust.git main 2>/dev/null) || \
+       ! git -C libs/did_rust merge-base --is-ancestor "$DID_PIN" FETCH_HEAD 2>/dev/null; then
+      fail "Pinned submodule libs/did_rust commit '$DID_PIN' is not reachable on https://github.com/Code-Barn/did_rust.git main. Push the commit to GitHub before releasing: git -C libs/did_rust push git@github.com:Code-Barn/did_rust.git $DID_PIN:refs/heads/main"
+    fi
+    log "libs/did_rust submodule pin is verified on GitHub."
+  fi
+fi
+
 # If user invoked specifically with --patch-idp
 if [[ "${PATCH_IDP_ONLY:-0}" == "1" ]]; then
   auto_patch_idp
