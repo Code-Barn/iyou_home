@@ -19,6 +19,7 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { CSSProperties } from "react";
 import RevokeEscalationModal from "./RevokeEscalationModal";
+import { useSimpleMode } from "../../context/SimpleModeContext";
 
 export interface PairedDeviceRecord {
   device_id: string;
@@ -47,6 +48,7 @@ interface Props {
 }
 
 export default function PairedDeviceList({ devices, onChanged }: Props) {
+  const { simpleMode } = useSimpleMode();
   const [selectedDeviceForRevoke, setSelectedDeviceForRevoke] = useState<PairedDeviceRecord | null>(null);
   const activeCount = devices.filter((d) => !d.revoked_at).length;
 
@@ -55,13 +57,14 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
       <p
         style={{
           fontSize: "0.83rem",
-          color: "var(--color-text-muted)",
+          color: "var(--text-muted)",
           margin: 0,
           padding: "0.75rem 0",
         }}
       >
-        No paired devices yet. Pair a mobile companion to mirror seed-encrypted
-        identity frames to it over a local network.
+        {simpleMode
+          ? "No mobile phones connected yet. Connect your phone above to sync your profile."
+          : "No paired devices yet. Pair a mobile companion to mirror seed-encrypted identity frames to it over a local network."}
       </p>
     );
   }
@@ -85,7 +88,7 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
         <thead>
           <tr style={{ textAlign: "left" }}>
             <th style={thStyle}>Device Name</th>
-            <th style={thStyle}>Device DID</th>
+            <th style={thStyle}>{simpleMode ? "Connection ID" : "Device DID"}</th>
             <th style={thStyle}>Paired</th>
             <th style={thStyle}>Status</th>
             <th style={{ ...thStyle, textAlign: "right" }}>Action</th>
@@ -95,28 +98,34 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
           {devices.map((d) => {
             const revoked = Boolean(d.revoked_at);
             return (
-              <tr key={d.device_id} style={{ borderTop: "1px solid var(--color-border, #e5e7eb)" }}>
+              <tr key={d.device_id} style={{ borderTop: "1px solid var(--border-card)" }}>
                 <td style={tdStyle}>
-                  <span style={{ fontWeight: 600 }}>{d.device_name}</span>
+                  <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>{d.device_name}</span>
                   <span
                     style={{
                       display: "block",
                       fontSize: "0.72rem",
-                      color: "var(--color-text-muted)",
+                      color: "var(--text-muted)",
                     }}
                   >
                     {d.device_id.slice(0, 8)}
                   </span>
                 </td>
                 <td style={tdStyle}>
-                  <span
-                    title={d.device_did}
-                    style={{ fontFamily: "var(--font-mono, monospace)" }}
-                  >
-                    {truncateDid(d.device_did)}
-                  </span>
+                  {simpleMode ? (
+                    <span style={{ color: "var(--text-secondary)", fontSize: "0.8rem" }}>
+                      Authorized Companion
+                    </span>
+                  ) : (
+                    <span
+                      title={d.device_did}
+                      style={{ fontFamily: "var(--font-mono, monospace)", color: "var(--text-mono)" }}
+                    >
+                      {truncateDid(d.device_did)}
+                    </span>
+                  )}
                 </td>
-                <td style={tdStyle}>{formatPairedDate(d.paired_at)}</td>
+                <td style={{ ...tdStyle, color: "var(--text-secondary)" }}>{formatPairedDate(d.paired_at)}</td>
                 <td style={tdStyle}>
                   <div style={{ display: "flex", flexDirection: "column", gap: "0.2rem" }}>
                     <span
@@ -126,8 +135,8 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
                         borderRadius: "999px",
                         fontSize: "0.75rem",
                         fontWeight: 600,
-                        color: revoked ? "#6b7280" : "#137333",
-                        background: revoked ? "#f3f4f6" : "#e7f6ec",
+                        color: revoked ? "var(--text-muted)" : "var(--status-unlocked)",
+                        background: revoked ? "var(--surface-sunken)" : "rgba(16, 185, 129, 0.15)",
                         width: "fit-content",
                       }}
                     >
@@ -137,7 +146,7 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
                       <span
                         style={{
                           fontSize: "0.7rem",
-                          color: "#1d4ed8",
+                          color: "var(--accent-peer-blue)",
                           fontWeight: 500,
                         }}
                       >
@@ -223,8 +232,8 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
 const thStyle: CSSProperties = {
   padding: "0.5rem 0.75rem",
   fontWeight: 600,
-  color: "var(--color-text-secondary, #475569)",
-  borderBottom: "2px solid var(--color-border, #e5e7eb)",
+  color: "var(--text-secondary)",
+  borderBottom: "2px solid var(--border-card)",
 };
 
 const tdStyle: CSSProperties = {

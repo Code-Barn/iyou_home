@@ -18,16 +18,22 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getVersion } from "@tauri-apps/api/app";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Profile, UpdateMetadata, UpdatePreferences, EnclaveStatusPayload } from "../lib/types";
 import QuickDispatchModal from "./QuickDispatchModal";
 import UpdateVettingModal from "./updater/UpdateVettingModal";
+import appIcon from "../assets/app-icon.png";
 import pkg from "../../package.json";
 
 interface GlobalStatusBarProps {
   onNavigateEnclave: () => void;
   activeProfile?: Profile | null;
   setActiveProfile?: (profile: Profile | null) => void;
+  theme?: "obsidian" | "daylight";
+  onThemeToggle?: () => void;
+  simpleMode?: boolean;
+  onSimpleModeToggle?: () => void;
 }
 
 function truncateDid(did: string, lead = 16): string {
@@ -39,16 +45,38 @@ function truncateDid(did: string, lead = 16): string {
 export default function GlobalStatusBar({
   onNavigateEnclave,
   activeProfile: propActiveProfile,
+  theme = "obsidian",
+  onThemeToggle,
+  simpleMode = false,
+  onSimpleModeToggle,
 }: GlobalStatusBarProps) {
   const [localActiveProfile, setLocalActiveProfile] = useState<Profile | null>(null);
   const activeProfile = propActiveProfile !== undefined ? propActiveProfile : localActiveProfile;
   const [copiedDid, setCopiedDid] = useState(false);
   const [isDispatchOpen, setIsDispatchOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState<string>(pkg.version);
 
   // Update check states
   const [availableUpdate, setAvailableUpdate] = useState<UpdateMetadata | null>(null);
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
   const [enclaveStatus, setEnclaveStatus] = useState<EnclaveStatusPayload | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    try {
+      const p = getVersion?.();
+      if (p && typeof p.then === "function") {
+        p.then((ver) => {
+          if (mounted && ver) setAppVersion(ver);
+        }).catch(() => {});
+      }
+    } catch {
+      // Fallback stays as pkg.version
+    }
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const loadEnclaveStatus = useCallback(async () => {
     try {
@@ -154,8 +182,10 @@ export default function GlobalStatusBar({
 
   const personaLabel = activeProfile
     ? activeProfile.level === 0
-      ? "Anchor (L0)"
-      : `${activeProfile.name || activeProfile.profile_name} (${activeProfile.level === 1 ? "L1" : "L2"})`
+      ? simpleMode ? "Master Key (L0)" : "Anchor (L0)"
+      : simpleMode
+        ? (activeProfile.display_name || activeProfile.profile_name || activeProfile.name || "Personal Profile")
+        : `${activeProfile.name || activeProfile.profile_name} (${activeProfile.level === 1 ? "L1" : "L2"})`
     : "Loading…";
 
   const personaIcon = activeProfile
@@ -180,14 +210,16 @@ export default function GlobalStatusBar({
   return (
     <>
       <div className="global-status-bar">
-        {/* Left cluster: Wordmark */}
+        {/* Left cluster: Triskelion squircle logo & lowercase iyou_home wordmark */}
         <button
           type="button"
           className="status-bar-wordmark"
           onClick={onNavigateEnclave}
+          style={{ minHeight: "36px" }}
         >
+          <img src={appIcon} alt="iyou Triskelion Logo" className="status-bar-logo" />
           <span className="wordmark-text">iyou_home</span>
-          <span className="wordmark-badge">v{pkg.version} · Enclave Active</span>
+          <span className="wordmark-badge">v{appVersion} · Enclave Active</span>
         </button>
 
         {/* Center cluster: Lock Posture Pulse + Instant Lock Button */}
@@ -196,14 +228,16 @@ export default function GlobalStatusBar({
             style={{
               display: "inline-flex",
               alignItems: "center",
-              gap: "0.4rem",
-              padding: "0.25rem 0.65rem",
+              gap: "0.45rem",
+              padding: "0.3rem 0.75rem",
               borderRadius: "999px",
               background: enclaveStatus?.locked ? "rgba(245, 158, 11, 0.12)" : "rgba(16, 185, 129, 0.12)",
-              border: enclaveStatus?.locked ? "1px solid rgba(245, 158, 11, 0.3)" : "1px solid rgba(16, 185, 129, 0.3)",
-              fontSize: "0.76rem",
+              border: enclaveStatus?.locked ? "1px solid rgba(245, 158, 11, 0.35)" : "1px solid rgba(16, 185, 129, 0.35)",
+              fontSize: "0.78rem",
               fontWeight: 600,
-              color: enclaveStatus?.locked ? "#d97706" : "#059669",
+              color: enclaveStatus?.locked ? "var(--status-locked)" : "var(--status-unlocked)",
+              minHeight: "36px",
+              boxSizing: "border-box",
             }}
             title={enclaveStatus?.locked ? "Enclave Locked: signing keys sealed" : "Enclave Active: keys unsealed in memory"}
           >
@@ -212,16 +246,16 @@ export default function GlobalStatusBar({
                 width: "8px",
                 height: "8px",
                 borderRadius: "50%",
-                background: enclaveStatus?.locked ? "#f59e0b" : "#10b981",
-                boxShadow: enclaveStatus?.locked ? "0 0 6px #f59e0b" : "0 0 6px #10b981",
+                background: enclaveStatus?.locked ? "var(--status-locked)" : "var(--status-unlocked)",
+                boxShadow: enclaveStatus?.locked ? "0 0 6px var(--status-locked)" : "0 0 6px var(--status-unlocked)",
               }}
             />
             <span>
               {enclaveStatus?.locked
-                ? "Enclave Locked"
+                ? (simpleMode ? "Safe Locked" : "Enclave Locked")
                 : enclaveStatus?.grace_remaining_secs && enclaveStatus.grace_remaining_secs > 0
                   ? `Enclave Active (${Math.ceil(enclaveStatus.grace_remaining_secs / 60)}m grace)`
-                  : "Enclave Active"}
+                  : (simpleMode ? "Safe Active" : "Enclave Active")}
             </span>
           </div>
 
@@ -232,17 +266,19 @@ export default function GlobalStatusBar({
               style={{
                 display: "inline-flex",
                 alignItems: "center",
-                gap: "0.3rem",
-                padding: "0.25rem 0.6rem",
+                gap: "0.35rem",
+                padding: "0.3rem 0.75rem",
                 background: "transparent",
-                border: "1px solid var(--color-border, #cbd5e1)",
-                borderRadius: "6px",
-                fontSize: "0.75rem",
+                border: "1px solid var(--border-card)",
+                borderRadius: "8px",
+                fontSize: "0.78rem",
                 fontWeight: 600,
-                color: "var(--color-text-secondary, #475569)",
+                color: "var(--text-secondary)",
                 cursor: "pointer",
+                minHeight: "36px",
+                transition: "all 0.15s ease",
               }}
-              title="Instantly seal keys and lock enclave"
+              title={simpleMode ? "Lock Safe immediately" : "Instantly seal keys and lock enclave"}
             >
               <span>🔒</span>
               <span>Lock</span>
@@ -250,8 +286,66 @@ export default function GlobalStatusBar({
           )}
         </div>
 
-        {/* Right cluster: Update badge + Quick Dispatch trigger + Active persona pill */}
+        {/* Right cluster: Toggles + Update badge + Dispatch + Active persona pill */}
         <div style={{ display: "flex", alignItems: "center", gap: "0.6rem" }}>
+          {/* Simple Mode Toggle */}
+          {onSimpleModeToggle && (
+            <button
+              type="button"
+              data-testid="simple-mode-toggle-btn"
+              onClick={onSimpleModeToggle}
+              aria-label={simpleMode ? "Switch to Technical Mode" : "Switch to Simple Mode"}
+              title={simpleMode ? "Simple Mode active. Click for Technical Mode." : "Technical Mode active. Click for Simple Mode."}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "0.35rem",
+                padding: "0.3rem 0.75rem",
+                borderRadius: "999px",
+                fontSize: "0.76rem",
+                fontWeight: 600,
+                background: simpleMode ? "var(--accent-violet)" : "var(--surface-subtle)",
+                color: simpleMode ? "#ffffff" : "var(--text-secondary)",
+                border: simpleMode ? "1px solid var(--accent-violet-light)" : "1px solid var(--border-card)",
+                cursor: "pointer",
+                minHeight: "36px",
+                transition: "all 0.15s ease",
+              }}
+            >
+              <span>{simpleMode ? "✨ Simple" : "⚙️ Tech"}</span>
+            </button>
+          )}
+
+          {/* Theme Toggle (Obsidian 🌙 / Daylight ☀️) */}
+          {onThemeToggle && (
+            <button
+              type="button"
+              data-testid="theme-toggle-btn"
+              onClick={onThemeToggle}
+              aria-label={theme === "obsidian" ? "Switch to Daylight Mode" : "Switch to Obsidian Dark Mode"}
+              title={theme === "obsidian" ? "Obsidian Dark active. Click for Daylight Mode." : "Daylight Mode active. Click for Obsidian Dark Mode."}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: "0.35rem",
+                padding: "0.3rem 0.7rem",
+                borderRadius: "999px",
+                fontSize: "0.78rem",
+                fontWeight: 600,
+                background: "var(--surface-subtle)",
+                color: "var(--text-primary)",
+                border: "1px solid var(--border-card)",
+                cursor: "pointer",
+                minHeight: "36px",
+                transition: "all 0.15s ease",
+              }}
+            >
+              <span>{theme === "obsidian" ? "🌙" : "☀️"}</span>
+              <span style={{ fontSize: "0.72rem" }}>{theme === "obsidian" ? "Dark" : "Light"}</span>
+            </button>
+          )}
+
           {availableUpdate && (
             <button
               type="button"
@@ -260,14 +354,15 @@ export default function GlobalStatusBar({
                 display: "inline-flex",
                 alignItems: "center",
                 gap: "0.3rem",
-                padding: "0.25rem 0.65rem",
-                background: "#ecfdf5",
-                color: "#047857",
-                border: "1px solid #a7f3d0",
+                padding: "0.3rem 0.75rem",
+                background: "rgba(16, 185, 129, 0.15)",
+                color: "var(--status-unlocked)",
+                border: "1px solid rgba(16, 185, 129, 0.3)",
                 borderRadius: "999px",
                 fontSize: "0.75rem",
                 fontWeight: 700,
                 cursor: "pointer",
+                minHeight: "36px",
                 transition: "all 0.15s",
               }}
               title="Click to cryptographically inspect and install update"
@@ -286,15 +381,16 @@ export default function GlobalStatusBar({
               display: "inline-flex",
               alignItems: "center",
               gap: "0.35rem",
-              padding: "0.35rem 0.8rem",
-              background: "linear-gradient(135deg, #4338ca 0%, #312e81 100%)",
+              padding: "0.35rem 0.85rem",
+              background: "linear-gradient(135deg, #7c3aed 0%, #4f46e5 100%)",
               color: "#ffffff",
-              border: "1px solid rgba(199, 210, 254, 0.4)",
+              border: "1px solid rgba(199, 210, 254, 0.3)",
               borderRadius: "999px",
               fontSize: "0.78rem",
               fontWeight: 700,
               cursor: "pointer",
-              boxShadow: "0 1px 4px rgba(0,0,0,0.15)",
+              boxShadow: "0 1px 4px rgba(0,0,0,0.2)",
+              minHeight: "36px",
               transition: "transform 0.1s, opacity 0.15s",
             }}
           >
@@ -307,19 +403,22 @@ export default function GlobalStatusBar({
             className="status-bar-persona"
             onClick={onNavigateEnclave}
             title={activeProfile?.did || "No identity"}
+            style={{ minHeight: "36px" }}
           >
             <span className="persona-icon">{personaIcon}</span>
             <span className="persona-label">{personaLabel}</span>
             {activeProfile?.did && (
               <>
-                <span className="persona-did font-mono">{truncateDid(activeProfile.did)}</span>
+                {!simpleMode && (
+                  <span className="persona-did font-mono">{truncateDid(activeProfile.did)}</span>
+                )}
                 <span
                   className="persona-copy"
                   onClick={(e) => {
                     e.stopPropagation();
                     handleCopyDid();
                   }}
-                  title="Copy DID"
+                  title={simpleMode ? "Copy Identity Card" : "Copy DID"}
                 >
                   {copiedDid ? "✓" : "📋"}
                 </span>

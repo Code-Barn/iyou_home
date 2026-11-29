@@ -19,6 +19,7 @@ import { useState, useEffect, useRef } from "react";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { Profile } from "../lib/types";
 import { isAnchor } from "../lib/enclaveFilters";
+import { useSimpleMode } from "../context/SimpleModeContext";
 
 export type SignRequest =
   | { type: "sign"; challenge: string; profile_id?: string; wasQueued?: boolean; conn_id?: number | null; req_id?: string | null }
@@ -129,6 +130,8 @@ export default function WsSignPopup({
   authSessionValidUntilRef.current = authSessionValidUntil;
   const prevIsAppLockedRef = useRef(isAppLocked);
 
+  const { simpleMode } = useSimpleMode();
+  const [showPayload, setShowPayload] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [autoSign, setAutoSign] = useState(false);
   const [useEphemeralBurner, setUseEphemeralBurner] = useState(false);
@@ -469,22 +472,32 @@ export default function WsSignPopup({
       <div
         className="popup-content"
         style={{
-          background: "white",
+          background: "var(--surface-card)",
+          color: "var(--text-primary)",
+          border: "1px solid var(--border-card)",
           padding: "2rem",
           borderRadius: "12px",
           maxWidth: "500px",
           width: "100%",
-          boxShadow: "0 10px 25px rgba(0,0,0,0.2)",
+          boxShadow: "0 10px 25px rgba(0,0,0,0.4)",
         }}
       >
-        <h2 style={{ marginTop: 0 }}>
-          {request.type === "sign_event"
-            ? "Nostr Event Signing Request"
-            : request.type === "sign_credential"
-              ? `${getCredentialTitle(request.credential)} Signing Request`
-              : request.type === "POLY_CREDENTIAL_REQUEST"
-                ? "Credential Sharing Request"
-                : "Signature Request"}
+        <h2 style={{ marginTop: 0, color: "var(--text-primary)" }}>
+          {simpleMode
+            ? request.type === "sign_event"
+              ? "Approve Website Action"
+              : request.type === "sign_credential"
+                ? "Approve Identity Verification"
+                : request.type === "POLY_CREDENTIAL_REQUEST"
+                  ? "Approve Credential Request"
+                  : "Approve Signature"
+            : request.type === "sign_event"
+              ? "Nostr Event Signing Request"
+              : request.type === "sign_credential"
+                ? `${getCredentialTitle(request.credential)} Signing Request`
+                : request.type === "POLY_CREDENTIAL_REQUEST"
+                  ? "Credential Sharing Request"
+                  : "Signature Request"}
         </h2>
 
         {/* Persona Selector inside WsSignPopup */}
@@ -492,8 +505,8 @@ export default function WsSignPopup({
           <div
             className="persona-selector-section"
             style={{
-              background: "#eff6ff",
-              border: "1px solid #bfdbfe",
+              background: "var(--surface-sunken)",
+              border: "1px solid var(--border-card)",
               borderRadius: "8px",
               padding: "0.85rem 1rem",
               margin: "1rem 0",
@@ -641,79 +654,116 @@ export default function WsSignPopup({
 
         {request.type === "sign_event" && (
           <>
-            <p>
-              A local application is requesting to sign a Nostr event with your
-              Vault identity.
+            <p style={{ color: "var(--text-secondary)" }}>
+              {simpleMode
+                ? "A connected web application is requesting your approval for an identity action."
+                : "A local application is requesting to sign a Nostr event with your Vault identity."}
             </p>
             <div style={{ margin: "1.5rem 0" }}>
-              <strong>Event Details:</strong>
-              <pre
-                style={{
-                  background: "#f4f4f4",
-                  padding: "1rem",
-                  borderRadius: "6px",
-                  overflowX: "auto",
-                  fontSize: "0.85em",
-                  color: "#333",
-                  maxHeight: "250px",
-                  overflowY: "auto",
-                }}
-              >
-                {JSON.stringify(request.event, null, 2)}
-              </pre>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <strong>Event Details:</strong>
+                {simpleMode && (
+                  <button
+                    type="button"
+                    onClick={() => setShowPayload(!showPayload)}
+                    style={{ fontSize: "0.75rem", background: "none", border: "none", color: "var(--accent-violet-light)", cursor: "pointer" }}
+                  >
+                    {showPayload ? "Hide Details" : "Show Technical Details"}
+                  </button>
+                )}
+              </div>
+              {(!simpleMode || showPayload) && (
+                <pre
+                  style={{
+                    background: "var(--surface-sunken)",
+                    border: "1px solid var(--border-card)",
+                    padding: "1rem",
+                    borderRadius: "6px",
+                    overflowX: "auto",
+                    fontSize: "0.85em",
+                    color: "var(--text-mono)",
+                    maxHeight: "250px",
+                    overflowY: "auto",
+                    marginTop: "0.5rem",
+                  }}
+                >
+                  {JSON.stringify(request.event, null, 2)}
+                </pre>
+              )}
             </div>
           </>
         )}
 
         {request.type === "sign_credential" && (
           <>
-            <p>
-              A local application is requesting to issue a Verifiable Credential
-              with your Vault identity as issuer.
+            <p style={{ color: "var(--text-secondary)" }}>
+              {simpleMode
+                ? "A connected application is requesting to issue a verified credential."
+                : "A local application is requesting to issue a Verifiable Credential with your Vault identity as issuer."}
             </p>
-            <div style={{ margin: "1.5rem 0" }}>
-              <strong>Issuer DID:</strong>
-              <span
-                style={{
-                  fontFamily: "monospace",
-                  fontSize: "0.85em",
-                  display: "block",
-                  marginTop: "0.3rem",
-                }}
-              >
-                {request.holder_did}
-              </span>
-            </div>
+            {!simpleMode && (
+              <div style={{ margin: "1.5rem 0" }}>
+                <strong>Issuer DID:</strong>
+                <span
+                  style={{
+                    fontFamily: "monospace",
+                    fontSize: "0.85em",
+                    display: "block",
+                    marginTop: "0.3rem",
+                    color: "var(--text-mono)",
+                  }}
+                >
+                  {request.holder_did}
+                </span>
+              </div>
+            )}
             <div style={{ margin: "1rem 0" }}>
-              <strong>Credential Body:</strong>
-              <pre
-                style={{
-                  background: "#f4f4f4",
-                  padding: "1rem",
-                  borderRadius: "6px",
-                  overflowX: "auto",
-                  fontSize: "0.85em",
-                  color: "#333",
-                  maxHeight: "250px",
-                  overflowY: "auto",
-                }}
-              >
-                {JSON.stringify(request.credential, null, 2)}
-              </pre>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <strong>Credential Body:</strong>
+                {simpleMode && (
+                  <button
+                    type="button"
+                    onClick={() => setShowPayload(!showPayload)}
+                    style={{ fontSize: "0.75rem", background: "none", border: "none", color: "var(--accent-violet-light)", cursor: "pointer" }}
+                  >
+                    {showPayload ? "Hide Details" : "Show Technical Details"}
+                  </button>
+                )}
+              </div>
+              {(!simpleMode || showPayload) && (
+                <pre
+                  style={{
+                    background: "var(--surface-sunken)",
+                    border: "1px solid var(--border-card)",
+                    padding: "1rem",
+                    borderRadius: "6px",
+                    overflowX: "auto",
+                    fontSize: "0.85em",
+                    color: "var(--text-mono)",
+                    maxHeight: "250px",
+                    overflowY: "auto",
+                    marginTop: "0.5rem",
+                  }}
+                >
+                  {JSON.stringify(request.credential, null, 2)}
+                </pre>
+              )}
             </div>
           </>
         )}
 
         {request.type === "POLY_CREDENTIAL_REQUEST" && (
           <>
-            <p>
+            <p style={{ color: "var(--text-secondary)" }}>
               A local application is requesting proof of{" "}
               <strong>{request.required_credential_type}</strong> from your
               vault.
             </p>
             <div
               style={{
-                background: "#fff3e0",
+                background: "rgba(245, 158, 11, 0.15)",
+                border: "1px solid rgba(245, 158, 11, 0.3)",
+                color: "var(--text-primary)",
                 padding: "0.75rem 1rem",
                 borderRadius: "6px",
                 margin: "1rem 0",
@@ -726,6 +776,7 @@ export default function WsSignPopup({
                   fontFamily: "monospace",
                   fontSize: "1.1em",
                   marginTop: "0.3rem",
+                  color: "var(--text-mono)",
                 }}
               >
                 {request.required_credential_type}
@@ -735,11 +786,12 @@ export default function WsSignPopup({
               <strong>Challenge (anti-replay):</strong>
               <pre
                 style={{
-                  background: "#f4f4f4",
+                  background: "var(--surface-sunken)",
+                  border: "1px solid var(--border-card)",
                   padding: "0.5rem",
                   borderRadius: "4px",
                   fontSize: "0.8em",
-                  color: "#555",
+                  color: "var(--text-mono)",
                   overflowX: "auto",
                 }}
               >

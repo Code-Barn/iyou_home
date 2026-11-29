@@ -33,6 +33,7 @@ import GovernanceAuditor from "./components/GovernanceAuditor";
 import WsSignPopup from "./components/WsSignPopup";
 import ProjectZero from "./components/enclave/ProjectZero";
 import { openExternalUrl, getChatAppUrl } from "./lib/externalLauncher";
+import { SimpleModeContext } from "./context/SimpleModeContext";
 import "./App.css";
 
 type TabId =
@@ -84,16 +85,90 @@ function App() {
 
   // Apply appearance theme
   useEffect(() => {
-    const theme = prefs?.appearance || "daylight";
+    const theme = prefs?.appearance || "obsidian";
     document.documentElement.setAttribute("data-theme", theme);
     if (theme === "obsidian") {
       document.body.classList.add("dark", "obsidian-theme");
       document.body.classList.remove("light", "daylight-theme");
+      document.documentElement.classList.add("dark", "obsidian-theme");
+      document.documentElement.classList.remove("light", "daylight-theme");
     } else {
       document.body.classList.add("light", "daylight-theme");
       document.body.classList.remove("dark", "obsidian-theme");
+      document.documentElement.classList.add("light", "daylight-theme");
+      document.documentElement.classList.remove("dark", "obsidian-theme");
     }
   }, [prefs?.appearance]);
+
+  const handleToggleTheme = useCallback(async () => {
+    const currentTheme = prefs?.appearance || "obsidian";
+    const nextTheme = currentTheme === "obsidian" ? "daylight" : "obsidian";
+    const current = prefs || {
+      active_profile_id: "",
+      default_signing_profile: "",
+      auto_sign: false,
+      last_active_tab: "services",
+      last_synced_at: 0,
+      seed_backup_confirmed: false,
+      app_lock_enabled: false,
+      inactivity_timeout_minutes: 15,
+      signing_grace_period_minutes: 0,
+      last_backup_at: 0,
+      relay_mesh: [],
+      update_preferences: { policy: "manual", release_channel: "stable", ignored_version: null },
+      mutual_contacts_only_dm: false,
+      restricted_feed_indexing: false,
+      public_persona_broadcast: true,
+      invite_min_contacts: 5,
+      enclave_lock_mode: "biometric_only",
+      simple_mode: false,
+      appearance: nextTheme,
+    };
+    const updated: UserPreferences = { ...current, appearance: nextTheme };
+    setPrefs(updated);
+    try {
+      await invoke("set_user_preferences", { prefs: updated });
+    } catch {
+      try {
+        localStorage.setItem("iyou_home_appearance", nextTheme);
+      } catch {}
+    }
+  }, [prefs]);
+
+  const handleToggleSimpleMode = useCallback(async (enabledOverride?: boolean) => {
+    const currentVal = prefs?.simple_mode ?? false;
+    const nextVal = enabledOverride !== undefined ? enabledOverride : !currentVal;
+    const current = prefs || {
+      active_profile_id: "",
+      default_signing_profile: "",
+      auto_sign: false,
+      last_active_tab: "services",
+      last_synced_at: 0,
+      seed_backup_confirmed: false,
+      app_lock_enabled: false,
+      inactivity_timeout_minutes: 15,
+      signing_grace_period_minutes: 0,
+      last_backup_at: 0,
+      relay_mesh: [],
+      update_preferences: { policy: "manual", release_channel: "stable", ignored_version: null },
+      mutual_contacts_only_dm: false,
+      restricted_feed_indexing: false,
+      public_persona_broadcast: true,
+      invite_min_contacts: 5,
+      enclave_lock_mode: "biometric_only",
+      simple_mode: nextVal,
+      appearance: "obsidian",
+    };
+    const updated: UserPreferences = { ...current, simple_mode: nextVal };
+    setPrefs(updated);
+    try {
+      await invoke("set_user_preferences", { prefs: updated });
+    } catch {
+      try {
+        localStorage.setItem("iyou_home_simple_mode", String(nextVal));
+      } catch {}
+    }
+  }, [prefs]);
   // Vault lifecycle: null until the boot query resolves.
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
   // True while the onboarding gateway is on screen. Stays true across the
@@ -420,7 +495,12 @@ function App() {
   // gateway stays mounted through the seed ceremony until `onInitialized`.
   if (showGateway) {
     return (
-      <>
+      <SimpleModeContext.Provider
+        value={{
+          simpleMode: prefs?.simple_mode ?? false,
+          setSimpleMode: handleToggleSimpleMode,
+        }}
+      >
         <FirstRunGateway
           onInitialized={() => {
             void handleInitialized();
@@ -434,35 +514,51 @@ function App() {
             onUnlock={unlockApp}
           />
         )}
-      </>
+      </SimpleModeContext.Provider>
     );
   }
 
   return (
-    <>
+    <SimpleModeContext.Provider
+      value={{
+        simpleMode: prefs?.simple_mode ?? false,
+        setSimpleMode: handleToggleSimpleMode,
+      }}
+    >
       <WsSignPopup
         isAppLocked={isAppLocked}
         authSessionValidUntil={authSessionValidUntil}
       />
-      <GlobalStatusBar
-        onNavigateEnclave={() => setActiveTab("enclave")}
-        activeProfile={activeProfile}
-        setActiveProfile={setActiveProfile}
-      />
+      <header className="sticky-nav-shell">
+        <GlobalStatusBar
+          onNavigateEnclave={() => setActiveTab("enclave")}
+          activeProfile={activeProfile}
+          setActiveProfile={setActiveProfile}
+          theme={prefs?.appearance || "obsidian"}
+          onThemeToggle={handleToggleTheme}
+          simpleMode={prefs?.simple_mode ?? false}
+          onSimpleModeToggle={handleToggleSimpleMode}
+        />
+
+        <nav className="tabs-nav-bar" aria-label="Main Navigation">
+          <div className="tabs-nav-inner">
+            <div className="tabs tabs-segmented-track">
+              {visibleTabs.map((tab) => (
+                <button
+                  key={tab.id}
+                  className={`tabs-segmented-button ${activeTab === tab.id ? "active" : ""}`}
+                  onClick={() => setActiveTab(tab.id)}
+                >
+                  <span className="tab-icon">{tab.icon}</span>
+                  <span className="tab-label">{tab.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </nav>
+      </header>
 
       <main className="container">
-        <div className="tabs">
-          {visibleTabs.map((tab) => (
-            <button
-              key={tab.id}
-              className={activeTab === tab.id ? "active" : ""}
-              onClick={() => setActiveTab(tab.id)}
-            >
-              {tab.icon} {tab.label}
-            </button>
-          ))}
-        </div>
-
         <div className="tab-content">
           {activeTab === "enclave" && (
             <ProjectZero
@@ -516,7 +612,7 @@ function App() {
       {!isAppLocked && !showGateway && vaultExists && prefs && !prefs.seed_backup_confirmed && (
         <FirstRunSeedGate onConfirmed={handleSeedConfirmed} />
       )}
-    </>
+    </SimpleModeContext.Provider>
   );
 }
 

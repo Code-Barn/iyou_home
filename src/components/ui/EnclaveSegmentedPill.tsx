@@ -36,7 +36,8 @@ export interface EnclaveSegmentedPillProps<T extends string | number> {
 /**
  * Custom high-contrast segmented pill track matching OMNI-ENCLAVE-UI-V1 §2.1.
  *
- * Enforces crisp legibility across both Daylight and Obsidian Slate modes,
+ * Binds directly to authoritative CSS variables (--pill-track-bg, --pill-active-bg,
+ * --pill-active-fg) ensuring crisp legibility across both Daylight and Obsidian Slate modes,
  * banning washed-out platform default contrasts.
  */
 export default function EnclaveSegmentedPill<T extends string | number>({
@@ -45,11 +46,15 @@ export default function EnclaveSegmentedPill<T extends string | number>({
   onChange,
   size = "md",
   className = "",
-  darkMode = false,
+  darkMode,
   disabled = false,
   ariaLabel,
 }: EnclaveSegmentedPillProps<T>) {
   const isSmall = size === "sm";
+
+  // Use explicit darkMode override if specified; otherwise defer to theme CSS variables.
+  const trackBg = darkMode !== undefined ? (darkMode ? "#111827" : "#e2e8f0") : "var(--pill-track-bg, #111827)";
+  const trackBorder = darkMode !== undefined ? (darkMode ? "#334155" : "#cbd5e1") : "var(--pill-track-border, #334155)";
 
   return (
     <div
@@ -62,9 +67,9 @@ export default function EnclaveSegmentedPill<T extends string | number>({
         gap: "4px",
         padding: "3px",
         borderRadius: "9999px",
-        background: darkMode ? "#111827" : "#e2e8f0",
-        border: darkMode ? "1px solid #334155" : "1px solid #cbd5e1",
-        boxShadow: "inset 0 1px 2px rgba(0, 0, 0, 0.05)",
+        background: trackBg,
+        border: `1px solid ${trackBorder}`,
+        boxShadow: "inset 0 1px 2px rgba(0, 0, 0, 0.1)",
         userSelect: "none",
         opacity: disabled ? 0.6 : 1,
         pointerEvents: disabled ? "none" : "auto",
@@ -72,6 +77,16 @@ export default function EnclaveSegmentedPill<T extends string | number>({
     >
       {options.map((opt) => {
         const isSelected = opt.value === value;
+        const activeBg = darkMode !== undefined
+          ? (darkMode ? "#ffffff" : "#1e1b4b")
+          : "var(--pill-active-bg, #ffffff)";
+        const activeFg = darkMode !== undefined
+          ? (darkMode ? "#0b0f19" : "#ffffff")
+          : "var(--pill-active-fg, #0b0f19)";
+        const inactiveFg = darkMode !== undefined
+          ? (darkMode ? "#94a3b8" : "#475569")
+          : "var(--pill-inactive-fg, #e2e8f0)";
+
         return (
           <button
             key={String(opt.value)}
@@ -92,20 +107,10 @@ export default function EnclaveSegmentedPill<T extends string | number>({
               fontWeight: isSelected ? 700 : 500,
               cursor: disabled ? "not-allowed" : "pointer",
               transition: "all 0.15s ease",
-              background: isSelected
-                ? darkMode
-                  ? "#ffffff"
-                  : "#1e1b4b"
-                : "transparent",
-              color: isSelected
-                ? darkMode
-                  ? "#0b0f19"
-                  : "#ffffff"
-                : darkMode
-                  ? "#94a3b8"
-                  : "#475569",
+              background: isSelected ? activeBg : "transparent",
+              color: isSelected ? activeFg : inactiveFg,
               boxShadow: isSelected
-                ? "0 1px 3px rgba(0, 0, 0, 0.15), 0 1px 2px rgba(0, 0, 0, 0.1)"
+                ? "0 1px 3px rgba(0, 0, 0, 0.2), 0 1px 2px rgba(0, 0, 0, 0.12)"
                 : "none",
               whiteSpace: "nowrap",
             }}
@@ -119,12 +124,8 @@ export default function EnclaveSegmentedPill<T extends string | number>({
                   padding: "1px 6px",
                   borderRadius: "999px",
                   background: isSelected
-                    ? darkMode
-                      ? "rgba(11, 15, 25, 0.15)"
-                      : "rgba(255, 255, 255, 0.25)"
-                    : darkMode
-                      ? "rgba(255, 255, 255, 0.08)"
-                      : "rgba(0, 0, 0, 0.08)",
+                    ? "rgba(0, 0, 0, 0.15)"
+                    : "rgba(255, 255, 255, 0.12)",
                   fontWeight: 600,
                 }}
               >

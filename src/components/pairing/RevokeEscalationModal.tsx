@@ -123,16 +123,17 @@ export default function RevokeEscalationModal({
     >
       <div
         style={{
-          background: "#ffffff",
+          background: "var(--surface-card)",
           borderRadius: "16px",
           maxWidth: "580px",
           width: "100%",
-          boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.25)",
+          boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.4)",
           overflow: "hidden",
-          border: selectedPath === "compromise" ? "1px solid #fee2e2" : "1px solid #e2e8f0",
+          border: selectedPath === "compromise" ? "1px solid #fee2e2" : "1px solid var(--border-card)",
           display: "flex",
           flexDirection: "column",
           maxHeight: "90vh",
+          color: "var(--text-primary)",
         }}
       >
         {/* Header */}
@@ -183,8 +184,8 @@ export default function RevokeEscalationModal({
                     gap: "0.75rem",
                     padding: "1rem",
                     borderRadius: "10px",
-                    border: "1.5px solid #cbd5e1",
-                    background: "#f8fafc",
+                    border: "1.5px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
                     textAlign: "left",
                     cursor: "pointer",
                     transition: "all 0.15s ease",
@@ -192,10 +193,10 @@ export default function RevokeEscalationModal({
                 >
                   <span style={{ fontSize: "1.4rem" }}>📦</span>
                   <div>
-                    <div style={{ fontWeight: 700, fontSize: "0.9rem", color: "#1e293b" }}>
+                    <div style={{ fontWeight: 700, fontSize: "0.9rem", color: "var(--text-primary)" }}>
                       Uncompromised Device Retirement
                     </div>
-                    <div style={{ fontSize: "0.78rem", color: "#64748b", marginTop: "0.2rem", lineHeight: 1.4 }}>
+                    <div style={{ fontSize: "0.78rem", color: "var(--text-secondary)", marginTop: "0.2rem", lineHeight: 1.4 }}>
                       Upgrading handsets, sold/traded phone after factory reset, or unpairing an
                       intact device. Companion is detached from synchronization; no root rotation
                       required.
@@ -215,7 +216,7 @@ export default function RevokeEscalationModal({
                     padding: "1rem",
                     borderRadius: "10px",
                     border: "1.5px solid #f87171",
-                    background: "#fef2f2",
+                    background: "rgba(220, 38, 38, 0.1)",
                     textAlign: "left",
                     cursor: "pointer",
                     transition: "all 0.15s ease",
@@ -223,10 +224,10 @@ export default function RevokeEscalationModal({
                 >
                   <span style={{ fontSize: "1.4rem" }}>🚨</span>
                   <div>
-                    <div style={{ fontWeight: 700, fontSize: "0.9rem", color: "#991b1b" }}>
+                    <div style={{ fontWeight: 700, fontSize: "0.9rem", color: "#fca5a5" }}>
                       Suspected Compromise / Stolen / Lost Device
                     </div>
-                    <div style={{ fontSize: "0.78rem", color: "#7f1d1d", marginTop: "0.2rem", lineHeight: 1.4 }}>
+                    <div style={{ fontSize: "0.78rem", color: "#fca5a5", marginTop: "0.2rem", lineHeight: 1.4 }}>
                       Phone stolen, lost, seized, or infected with malware. Initiates the Sovereign
                       Break-Glass protocol: advances persona indices, revokes sessions, and
                       broadcasts attestation revocations to contacts.
@@ -239,16 +240,17 @@ export default function RevokeEscalationModal({
 
           {selectedPath === "retirement" && (
             <div>
-              <p style={{ fontSize: "0.85rem", color: "#334155", lineHeight: 1.5 }}>
+              <p style={{ fontSize: "0.85rem", color: "var(--text-secondary)", lineHeight: 1.5 }}>
                 Are you sure you want to retire <strong>"{device.device_name}"</strong>?
               </p>
               <div
                 style={{
-                  background: "#f1f5f9",
+                  background: "var(--surface-sunken)",
+                  border: "1px solid var(--border-card)",
                   padding: "0.85rem",
                   borderRadius: "8px",
                   fontSize: "0.78rem",
-                  color: "#475569",
+                  color: "var(--text-secondary)",
                   lineHeight: 1.4,
                   margin: "1rem 0",
                 }}
@@ -363,8 +365,8 @@ export default function RevokeEscalationModal({
         <div
           style={{
             padding: "0.85rem 1.5rem",
-            background: "#f8fafc",
-            borderTop: "1px solid #e2e8f0",
+            background: "var(--surface-subtle)",
+            borderTop: "1px solid var(--border-card)",
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
@@ -378,7 +380,7 @@ export default function RevokeEscalationModal({
               style={{
                 background: "none",
                 border: "none",
-                color: "#64748b",
+                color: "var(--text-secondary)",
                 fontSize: "0.8rem",
                 fontWeight: 600,
                 cursor: "pointer",
@@ -399,9 +401,9 @@ export default function RevokeEscalationModal({
                 fontSize: "0.82rem",
                 fontWeight: 600,
                 borderRadius: "8px",
-                border: "1px solid #cbd5e1",
-                background: "#ffffff",
-                color: "#475569",
+                border: "1px solid var(--border-card)",
+                background: "var(--surface-card)",
+                color: "var(--text-primary)",
                 cursor: "pointer",
               }}
             >

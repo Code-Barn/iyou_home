@@ -372,9 +372,9 @@ export default function GraduationWizard({
             </p>
             <div
               style={{
-                background: "#fff7ed",
-                border: "1px solid #fed7aa",
-                color: "#9a3412",
+                background: "rgba(245, 158, 11, 0.12)",
+                border: "1px solid rgba(245, 158, 11, 0.3)",
+                color: "var(--text-primary)",
                 borderRadius: "6px",
                 padding: "0.7rem 0.9rem",
                 fontSize: "0.82rem",
@@ -422,17 +422,17 @@ export default function GraduationWizard({
           <div>
             <div
               style={{
-                background: "#f9fafb",
-                border: "1px solid #e5e7eb",
+                background: "var(--surface-sunken)",
+                border: "1px solid var(--border-card)",
                 borderRadius: "8px",
                 padding: "1rem",
                 marginBottom: "1rem",
               }}
             >
-              <strong style={{ fontSize: "0.95rem" }}>
+              <strong style={{ fontSize: "0.95rem", color: "var(--text-primary)" }}>
                 {STEP_LABELS[step]}
               </strong>
-              <p style={{ margin: "0.5rem 0 0", fontSize: "0.85rem", color: "#4b5563" }}>
+              <p style={{ margin: "0.5rem 0 0", fontSize: "0.85rem", color: "var(--text-secondary)" }}>
                 {step === 2 &&
                   "Your platform authenticator is being challenged to derive the local PRF key encryption key. The raw seed stays inside the secure enclave pipeline."}
                 {step === 3 &&
@@ -451,9 +451,9 @@ export default function GraduationWizard({
                   onClick={reset}
                   style={{
                     padding: "0.5rem 1rem",
-                    background: "#f3f4f6",
-                    color: "#374151",
-                    border: "1px solid #d1d5db",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-card)",
                     borderRadius: "6px",
                   }}
                 >
@@ -505,8 +505,9 @@ export default function GraduationWizard({
                 fontFamily: "monospace",
                 fontSize: "0.8rem",
                 wordBreak: "break-all",
-                background: "#f9fafb",
-                border: "1px solid #e5e7eb",
+                background: "var(--surface-sunken)",
+                border: "1px solid var(--border-card)",
+                color: "var(--text-mono)",
                 borderRadius: "8px",
                 padding: "0.75rem",
                 marginBottom: "1.25rem",

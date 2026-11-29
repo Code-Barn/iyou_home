@@ -24,6 +24,12 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
   open: vi.fn().mockResolvedValue(undefined),
 }));
 
+vi.mock("@tauri-apps/api/app", () => ({
+  getVersion: vi.fn().mockResolvedValue("0.2.4"),
+  getName: vi.fn().mockResolvedValue("iyou_home"),
+  getTauriVersion: vi.fn().mockResolvedValue("2.0.0"),
+}));
+
 // vitest's jsdom environment does not surface window.localStorage; provide a
 // spec-compliant in-memory Storage so components using it can be tested.
 function installStorage() {

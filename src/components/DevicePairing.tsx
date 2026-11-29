@@ -22,8 +22,10 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import PairedDeviceList, { PairedDeviceRecord } from "./pairing/PairedDeviceList";
 import PairQrModal from "./pairing/PairQrModal";
 import RootCustodyWarningGate from "./pairing/RootCustodyWarningGate";
+import { useSimpleMode } from "../context/SimpleModeContext";
 
 export default function DevicePairing() {
+  const { simpleMode } = useSimpleMode();
   const [devices, setDevices] = useState<PairedDeviceRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -70,8 +72,8 @@ export default function DevicePairing() {
     <div
       className="section"
       style={{
-        border: "1px solid #bfdbfe",
-        background: "#eff6ff",
+        border: "1px solid var(--border-card)",
+        background: "var(--surface-card)",
       }}
     >
       <div
@@ -83,8 +85,8 @@ export default function DevicePairing() {
           flexWrap: "wrap",
         }}
       >
-        <h3 style={{ margin: 0 }}>
-          {"\uD83D\uDCF1"} Mobile Device Pairing{" "}
+        <h3 style={{ margin: 0, color: "var(--text-primary)" }}>
+          {"\uD83D\uDCF1"} {simpleMode ? "Connect Mobile Phone" : "Mobile Device Pairing"}{" "}
           <span
             style={{
               display: "inline-block",
@@ -92,8 +94,8 @@ export default function DevicePairing() {
               borderRadius: "999px",
               fontSize: "0.75rem",
               fontWeight: 700,
-              color: activeCount > 0 ? "#137333" : "#6b7280",
-              background: activeCount > 0 ? "#e7f6ec" : "#f3f4f6",
+              color: activeCount > 0 ? "var(--status-unlocked)" : "var(--text-muted)",
+              background: activeCount > 0 ? "rgba(16, 185, 129, 0.15)" : "var(--surface-sunken)",
               verticalAlign: "middle",
             }}
           >
@@ -103,28 +105,28 @@ export default function DevicePairing() {
         <button
           data-testid="pair-mobile-device-btn"
           onClick={() => setShowCustodyGate(true)}
-          className="btn-primary bg-violet-600 hover:bg-violet-700 text-white font-medium rounded-lg shadow-sm transition-colors"
+          className="btn-primary"
           style={{ padding: "0.45rem 0.95rem", fontSize: "0.85rem", cursor: "pointer" }}
         >
-          {"\uFF0B"} Pair Mobile Device
+          {"\uFF0B"} {simpleMode ? "Connect Mobile Phone" : "Pair Mobile Device"}
         </button>
       </div>
 
       <p
         style={{
           fontSize: "0.83rem",
-          color: "var(--color-text-secondary, #64748b)",
+          color: "var(--text-secondary)",
           margin: "0.5rem 0 0.75rem 0",
           lineHeight: "1.5",
         }}
       >
-        Bind a mobile companion to this vault via an offline QR handshake.
-        Paired devices can receive an encrypted seed frame at pairing time and
-        sync identity material in future increments.
+        {simpleMode
+          ? "Connect your mobile phone to this vault securely. Paired phones allow you to access your personal profile on the go."
+          : "Bind a mobile companion to this vault via an offline QR handshake. Paired devices can receive an encrypted seed frame at pairing time and sync identity material in future increments."}
       </p>
 
       {error && (
-        <p style={{ color: "#dc2626", fontSize: "0.82rem", margin: "0 0 0.5rem 0" }}>
+        <p style={{ color: "var(--status-danger)", fontSize: "0.82rem", margin: "0 0 0.5rem 0" }}>
           {error}
         </p>
       )}
