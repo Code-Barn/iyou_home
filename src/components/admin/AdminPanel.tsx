@@ -234,7 +234,7 @@ export default function AdminPanel() {
         </div>
       )}
 
-      <div style={{ display: "flex", gap: "0.5rem", marginBottom: "1rem", borderBottom: "2px solid #e5e7eb", paddingBottom: "0.5rem" }}>
+      <div style={{ display: "flex", gap: "0.5rem", marginBottom: "1rem", borderBottom: "1px solid var(--border-card)", paddingBottom: "0.5rem" }}>
         <button type="button" data-testid="admin-tab-members" style={TAB_STYLE(tab === "members")} onClick={() => setTab("members")}>
           {"\uD83D\uDCC7"} Members
         </button>
@@ -250,7 +250,7 @@ export default function AdminPanel() {
         <div style={{ overflowX: "auto" }}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.84rem" }}>
             <thead>
-              <tr style={{ textAlign: "left", color: "#6b7280", borderBottom: "2px solid #e5e7eb" }}>
+              <tr style={{ textAlign: "left", color: "var(--text-muted)", borderBottom: "1px solid var(--border-card)" }}>
                 <th style={{ padding: "0.4rem 0.6rem" }}>DID</th>
                 <th style={{ padding: "0.4rem 0.6rem" }}>Joined</th>
                 <th style={{ padding: "0.4rem 0.6rem" }}>Referrer</th>
@@ -262,13 +262,13 @@ export default function AdminPanel() {
             <tbody>
               {members.length === 0 && (
                 <tr>
-                  <td colSpan={6} style={{ padding: "1rem 0.6rem", color: "#9ca3af" }}>
+                  <td colSpan={6} style={{ padding: "1rem 0.6rem", color: "var(--text-muted)" }}>
                     No members yet.
                   </td>
                 </tr>
               )}
               {members.map((m) => (
-                <tr key={m.did} data-testid={`member-row-${m.did}`} style={{ borderBottom: "1px solid #f3f4f6" }}>
+                <tr key={m.did} data-testid={`member-row-${m.did}`} style={{ borderBottom: "1px solid var(--border-subtle)" }}>
                   <td style={{ padding: "0.5rem 0.6rem", fontFamily: "monospace", fontSize: "0.75rem" }}>{shortDid(m.did)}</td>
                   <td style={{ padding: "0.5rem 0.6rem" }}>{formatDate(m.joined_at)}</td>
                   <td style={{ padding: "0.5rem 0.6rem", fontFamily: "monospace", fontSize: "0.72rem" }}>
@@ -295,7 +295,7 @@ export default function AdminPanel() {
                       data-testid={`admin-sever-${m.did}`}
                       onClick={() => handleSever(m.did)}
                       disabled={severBusy === m.did}
-                      style={{ fontSize: "0.75rem", marginRight: "0.4rem", color: "#374151" }}
+                      style={{ fontSize: "0.75rem", marginRight: "0.4rem", color: "var(--text-primary)" }}
                     >
                       {severBusy === m.did ? "…" : "\u26A0\uFE0F Disconnect"}
                     </button>
@@ -320,7 +320,7 @@ export default function AdminPanel() {
           <div style={{ overflowX: "auto" }}>
             <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.84rem" }}>
               <thead>
-                <tr style={{ textAlign: "left", color: "#6b7280", borderBottom: "2px solid #e5e7eb" }}>
+                <tr style={{ textAlign: "left", color: "var(--text-muted)", borderBottom: "1px solid var(--border-card)" }}>
                   <th style={{ padding: "0.4rem 0.6rem" }}>DID</th>
                   <th style={{ padding: "0.4rem 0.6rem" }}>Reason</th>
                   <th style={{ padding: "0.4rem 0.6rem" }}>Scope</th>
@@ -332,13 +332,13 @@ export default function AdminPanel() {
               <tbody>
                 {bans.length === 0 && (
                   <tr>
-                    <td colSpan={6} style={{ padding: "1rem 0.6rem", color: "#9ca3af" }}>
+                    <td colSpan={6} style={{ padding: "1rem 0.6rem", color: "var(--text-muted)" }}>
                       No active bans.
                     </td>
                   </tr>
                 )}
                 {bans.map((b) => (
-                  <tr key={`${b.event_id}`} data-testid={`admin-ban-row-${b.did}`} style={{ borderBottom: "1px solid #f3f4f6" }}>
+                  <tr key={`${b.event_id}`} data-testid={`admin-ban-row-${b.did}`} style={{ borderBottom: "1px solid var(--border-subtle)" }}>
                     <td style={{ padding: "0.5rem 0.6rem", fontFamily: "monospace", fontSize: "0.75rem" }}>{shortDid(b.did)}</td>
                     <td style={{ padding: "0.5rem 0.6rem" }}>
                       {b.ban_reason}
@@ -373,23 +373,23 @@ export default function AdminPanel() {
             </table>
           </div>
 
-          <h4 style={{ margin: "1.25rem 0 0.5rem", fontSize: "0.9rem", color: "#0f172a" }}>
+          <h4 style={{ margin: "1.25rem 0 0.5rem", fontSize: "0.9rem", color: "var(--text-primary)" }}>
             {"\uD83D\uDD52"} Audit trail (append-only)
           </h4>
-          <div style={{ maxHeight: 300, overflowY: "auto", border: "1px solid #e5e7eb", borderRadius: 6 }}>
+          <div style={{ maxHeight: 300, overflowY: "auto", border: "1px solid var(--border-card)", borderRadius: 6 }}>
             {actions.length === 0 && (
-              <div style={{ padding: "0.75rem", fontSize: "0.8rem", color: "#9ca3af" }}>No moderation actions yet.</div>
+              <div style={{ padding: "0.75rem", fontSize: "0.8rem", color: "var(--text-muted)" }}>No moderation actions yet.</div>
             )}
             {actions.map((a) => (
               <div
                 key={a.action_id}
                 data-testid={`admin-audit-row-${a.action_id}`}
-                style={{ padding: "0.4rem 0.7rem", borderBottom: "1px solid #f3f4f6", fontSize: "0.78rem", display: "flex", gap: "0.75rem", alignItems: "center" }}
+                style={{ padding: "0.4rem 0.7rem", borderBottom: "1px solid var(--border-subtle)", fontSize: "0.78rem", display: "flex", gap: "0.75rem", alignItems: "center" }}
               >
-                <span style={PILL("#f3f4f6", "#374151", "#d1d5db")}>{a.kind}</span>
+                <span style={PILL("var(--surface-subtle)", "var(--text-primary)", "var(--border-card)")}>{a.kind}</span>
                 <span style={{ fontFamily: "monospace" }}>{shortDid(a.subject_did)}</span>
-                <span style={{ color: "#9ca3af" }}>by {shortDid(a.actor_did)}</span>
-                <span style={{ color: "#9ca3af", marginLeft: "auto" }}>{formatDate(a.created_at)}</span>
+                <span style={{ color: "var(--text-muted)" }}>by {shortDid(a.actor_did)}</span>
+                <span style={{ color: "var(--text-muted)", marginLeft: "auto" }}>{formatDate(a.created_at)}</span>
               </div>
             ))}
           </div>
@@ -400,7 +400,7 @@ export default function AdminPanel() {
         <div style={{ overflowX: "auto" }}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.84rem" }}>
             <thead>
-              <tr style={{ textAlign: "left", color: "#6b7280", borderBottom: "2px solid #e5e7eb" }}>
+              <tr style={{ textAlign: "left", color: "var(--text-muted)", borderBottom: "1px solid var(--border-card)" }}>
                 <th style={{ padding: "0.4rem 0.6rem" }}>Issuer</th>
                 <th style={{ padding: "0.4rem 0.6rem" }}>Recipient</th>
                 <th style={{ padding: "0.4rem 0.6rem" }}>Tier</th>
@@ -411,13 +411,13 @@ export default function AdminPanel() {
             <tbody>
               {invites.length === 0 && (
                 <tr>
-                  <td colSpan={5} style={{ padding: "1rem 0.6rem", color: "#9ca3af" }}>
+                  <td colSpan={5} style={{ padding: "1rem 0.6rem", color: "var(--text-muted)" }}>
                     No invite edges yet.
                   </td>
                 </tr>
               )}
               {invites.map((inv) => (
-                <tr key={inv.nonce} data-testid={`admin-graph-row-${inv.nonce}`} style={{ borderBottom: "1px solid #f3f4f6" }}>
+                <tr key={inv.nonce} data-testid={`admin-graph-row-${inv.nonce}`} style={{ borderBottom: "1px solid var(--border-subtle)" }}>
                   <td style={{ padding: "0.5rem 0.6rem", fontFamily: "monospace", fontSize: "0.75rem" }}>{shortDid(inv.issuer_did)}</td>
                   <td style={{ padding: "0.5rem 0.6rem", fontFamily: "monospace", fontSize: "0.75rem" }}>
                     {inv.child_did ? shortDid(inv.child_did) : "unclaimed"}

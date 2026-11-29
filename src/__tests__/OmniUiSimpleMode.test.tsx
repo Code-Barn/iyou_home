@@ -22,16 +22,24 @@ import ProjectZero from "../components/enclave/ProjectZero";
 import PersonaMatrix from "../components/enclave/PersonaMatrix";
 import ContactList from "../components/enclave/ContactList";
 import DevicePairing from "../components/DevicePairing";
+import KeysManager from "../components/KeysManager";
 import { SimpleModeContext } from "../context/SimpleModeContext";
-import { Profile, PeerContact } from "../lib/types";
+import { Profile, PeerContact, DEFAULT_USER_PREFERENCES } from "../lib/types";
 
 // Mock Tauri invoke
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async (cmd: string) => {
     if (cmd === "pair_list_devices") return [];
-    if (cmd === "get_profiles") return [];
+    if (cmd === "get_profiles" || cmd === "list_profiles") return [];
     if (cmd === "get_active_profile") return null;
-    return {};
+    if (cmd === "get_active_did") return "did:key:z6MkuRoot";
+    if (cmd === "get_user_preferences") return null;
+    if (cmd === "save_user_preferences") return {};
+    if (cmd === "list_all_sessions") return [];
+    if (cmd === "list_dependents" || cmd === "dep_list_dependents") return [];
+    if (cmd === "get_update_policy") return "manual";
+    if (cmd === "get_update_preferences") return { policy: "manual", release_channel: "stable" };
+    return null;
   }),
 }));
 
@@ -231,6 +239,55 @@ describe("OMNI-ENCLAVE-UI-V1 and Simple Mode Audit Tests", () => {
       expect(
         screen.getByText(/Connect your mobile phone to this vault securely/)
       ).toBeInTheDocument();
+    });
+  });
+
+  describe("SimpleMode and Preferences Bidirectional Synchronization", () => {
+    it("triggers onSimpleModeToggle when top status bar pill is clicked", () => {
+      const onSimpleModeToggle = vi.fn();
+      render(
+        <GlobalStatusBar
+          onNavigateEnclave={vi.fn()}
+          activeProfile={mockProfiles[1]}
+          simpleMode={false}
+          onSimpleModeToggle={onSimpleModeToggle}
+        />
+      );
+
+      const toggleBtn = screen.getByTestId("simple-mode-toggle-btn");
+      expect(toggleBtn).toBeInTheDocument();
+      expect(screen.getByText("⚙️ Tech")).toBeInTheDocument();
+
+      fireEvent.click(toggleBtn);
+      expect(onSimpleModeToggle).toHaveBeenCalledTimes(1);
+    });
+
+    it("synchronizes KeysManager Accessible Simple Mode checkbox with SimpleModeContext", async () => {
+      const setSimpleMode = vi.fn();
+      render(
+        <SimpleModeContext.Provider value={{ simpleMode: false, setSimpleMode }}>
+          <KeysManager prefs={DEFAULT_USER_PREFERENCES} />
+        </SimpleModeContext.Provider>
+      );
+
+      const checkbox = await screen.findByRole("checkbox", {
+        name: /Accessible Simple Mode/i,
+      });
+      expect(checkbox).not.toBeChecked();
+
+      fireEvent.click(checkbox);
+      expect(setSimpleMode).toHaveBeenCalledWith(true);
+    });
+
+    it("renders canonical Workstation Appearance options with Daylight and Obsidian labels", async () => {
+      render(
+        <SimpleModeContext.Provider value={{ simpleMode: false, setSimpleMode: vi.fn() }}>
+          <KeysManager prefs={DEFAULT_USER_PREFERENCES} />
+        </SimpleModeContext.Provider>
+      );
+
+      expect(await screen.findByText("☀️ Daylight")).toBeInTheDocument();
+      expect(screen.getByText("🌙 Obsidian Dark (Default)")).toBeInTheDocument();
     });
   });
 });

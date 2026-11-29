@@ -60,9 +60,9 @@ body.obsidian-theme {
     /* 4. High-Contrast Segmented Controls */
     --pill-track-bg: #111827;
     --pill-track-border: #334155;
-    --pill-active-bg: #FFFFFF;
-    --pill-active-fg: #0B0F19;
-    --pill-inactive-fg: #E2E8F0;
+    --pill-active-bg: var(--accent-violet);
+    --pill-active-fg: #FFFFFF;
+    --pill-inactive-fg: #CBD5E1;
     --pill-inactive-hover: #1E293B;
 
     /* Legacy Token Mappings */
@@ -153,9 +153,9 @@ body.daylight-theme {
     /* 4. High-Contrast Segmented Controls */
     --pill-track-bg: #E2E8F0;
     --pill-track-border: #CBD5E1;
-    --pill-active-bg: #1E1B4B;
+    --pill-active-bg: var(--accent-violet);
     --pill-active-fg: #FFFFFF;
-    --pill-inactive-fg: #475569;
+    --pill-inactive-fg: #334155;
     --pill-inactive-hover: #CBD5E1;
 
     /* Legacy Token Mappings */
@@ -543,6 +543,7 @@ body.daylight-theme .error-message {
     color: var(--accent-violet-light);
     border: 1px solid rgba(124, 58, 237, 0.3);
     letter-spacing: 0.02em;
+    white-space: nowrap;
 }
 
 .status-bar-persona {

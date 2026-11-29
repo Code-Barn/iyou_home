@@ -58,7 +58,7 @@ export default function EnclaveSegmentedPill<T extends string | number>({
 
   return (
     <div
-      role="radiogroup"
+      role="group"
       aria-label={ariaLabel}
       className={`enclave-segmented-track ${className}`}
       style={{
@@ -78,21 +78,18 @@ export default function EnclaveSegmentedPill<T extends string | number>({
       {options.map((opt) => {
         const isSelected = opt.value === value;
         const activeBg = darkMode !== undefined
-          ? (darkMode ? "#ffffff" : "#1e1b4b")
-          : "var(--pill-active-bg, #ffffff)";
-        const activeFg = darkMode !== undefined
-          ? (darkMode ? "#0b0f19" : "#ffffff")
-          : "var(--pill-active-fg, #0b0f19)";
+          ? (darkMode ? "var(--accent-violet, #7c3aed)" : "var(--accent-violet, #4f46e5)")
+          : "var(--pill-active-bg, var(--accent-violet))";
+        const activeFg = "var(--pill-active-fg, #ffffff)";
         const inactiveFg = darkMode !== undefined
           ? (darkMode ? "#94a3b8" : "#475569")
-          : "var(--pill-inactive-fg, #e2e8f0)";
+          : "var(--pill-inactive-fg, var(--text-secondary))";
 
         return (
           <button
             key={String(opt.value)}
             type="button"
-            role="radio"
-            aria-checked={isSelected}
+            aria-pressed={isSelected}
             disabled={disabled}
             onClick={() => onChange(opt.value)}
             style={{

@@ -34,6 +34,7 @@ import UpdateVettingModal from "./updater/UpdateVettingModal";
 import FamilyEnclave from "./family/FamilyEnclave";
 import DependentsManager from "./DependentsManager";
 import EnclaveSegmentedPill from "./ui/EnclaveSegmentedPill";
+import { useSimpleMode } from "../context/SimpleModeContext";
 
 export interface KeysManagerProps {
   prefs?: UserPreferences | null;
@@ -48,6 +49,7 @@ export default function KeysManager({
   activeProfile: _propActiveProfile,
   setActiveProfile: propSetActiveProfile,
 }: KeysManagerProps = {}) {
+  const { simpleMode, setSimpleMode } = useSimpleMode();
   const [error, setError] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
@@ -121,9 +123,9 @@ export default function KeysManager({
   }, []);
 
   useEffect(() => {
-    if (propPrefs !== undefined) {
+    if (propPrefs) {
       setAppPrefs(propPrefs);
-    } else {
+    } else if (propPrefs === undefined) {
       loadUserPreferences().then(setAppPrefs);
     }
   }, [propPrefs]);
@@ -486,11 +488,11 @@ export default function KeysManager({
     }
   };
 
-  const handleToggleSimpleMode = async () => {
+  const handleToggleSimpleMode = async (enabled: boolean) => {
     const current = appPrefs || DEFAULT_USER_PREFERENCES;
     const updated: UserPreferences = {
       ...current,
-      simple_mode: !current.simple_mode,
+      simple_mode: enabled,
     };
     try {
       await saveUserPreferences(updated);
@@ -722,7 +724,7 @@ export default function KeysManager({
         </p>
 
         {/* App Lock & Inactivity Guard */}
-        <div className="section" style={{ background: "var(--color-bg-secondary, #ffffff)", border: "1px solid var(--color-border, #e2e8f0)", borderRadius: "8px", padding: "1.15rem", marginBottom: "1rem" }}>
+        <div className="section" style={{ background: "var(--surface-card)", border: "1px solid var(--border-card)", borderRadius: "8px", padding: "1.15rem", marginBottom: "1rem" }}>
           <h3 style={{ margin: "0 0 0.4rem 0" }}>{"\uD83D\uDD12"} App Lock &amp; Inactivity Guard</h3>
           <p className="muted" style={{ fontSize: "0.82rem", margin: "0 0 0.85rem 0" }}>
             Require authentication to access iyou_home and automatically lock when inactive.
@@ -763,8 +765,9 @@ export default function KeysManager({
                   style={{
                     padding: "0.35rem 0.6rem",
                     borderRadius: "6px",
-                    border: "1px solid #d1d5db",
-                    background: "#fff",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-primary)",
                     fontSize: "0.85rem",
                   }}
                 >
@@ -785,8 +788,9 @@ export default function KeysManager({
                   style={{
                     padding: "0.35rem 0.6rem",
                     borderRadius: "6px",
-                    border: "1px solid #d1d5db",
-                    background: "#fff",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-primary)",
                     fontSize: "0.85rem",
                   }}
                 >
@@ -835,35 +839,6 @@ export default function KeysManager({
                 />
               </div>
 
-              {/* Simple Mode Toggle */}
-              <div style={{ marginTop: "0.75rem", paddingTop: "0.75rem", borderTop: "1px solid #e2e8f0" }}>
-                <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", cursor: "pointer", fontWeight: 600, fontSize: "0.85rem" }}>
-                  <input
-                    type="checkbox"
-                    checked={appPrefs.simple_mode ?? false}
-                    onChange={handleToggleSimpleMode}
-                  />
-                  Accessible Simple Mode (hide raw hex &amp; complex derivation paths)
-                </label>
-              </div>
-
-              {/* Workstation Appearance */}
-              <div style={{ marginTop: "0.5rem" }}>
-                <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "block", marginBottom: "0.4rem" }}>
-                  Workstation Appearance:
-                </label>
-                <EnclaveSegmentedPill
-                  ariaLabel="Workstation Appearance"
-                  options={[
-                    { value: "daylight", label: "☀️ Daylight (Default)" },
-                    { value: "obsidian", label: "🌙 Obsidian Dark" },
-                  ]}
-                  value={(appPrefs.appearance as any) || "daylight"}
-                  onChange={(v) => handleChangeAppearance(v as any)}
-                  size="sm"
-                />
-              </div>
-
               <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginTop: "0.25rem", flexWrap: "wrap" }}>
                 {appPrefs.app_lock_prf_hash ? (
                   <>
@@ -894,6 +869,39 @@ export default function KeysManager({
             </div>
           )}
 
+          {/* Simple Mode Toggle & Workstation Appearance */}
+          <div style={{ marginTop: "1rem", paddingTop: "0.75rem", borderTop: "1px solid var(--border-card)" }}>
+            <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", cursor: "pointer", fontWeight: 600, fontSize: "0.85rem", color: "var(--text-primary)" }}>
+              <input
+                type="checkbox"
+                checked={simpleMode}
+                onChange={(e) => {
+                  const val = e.target.checked;
+                  setSimpleMode(val);
+                  void handleToggleSimpleMode(val);
+                }}
+              />
+              Accessible Simple Mode (hide raw hex &amp; complex derivation paths)
+            </label>
+
+            {/* Workstation Appearance */}
+            <div style={{ marginTop: "0.75rem" }}>
+              <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "block", marginBottom: "0.4rem", color: "var(--text-primary)" }}>
+                Workstation Appearance:
+              </label>
+              <EnclaveSegmentedPill
+                ariaLabel="Workstation Appearance"
+                options={[
+                  { value: "daylight", label: "☀️ Daylight" },
+                  { value: "obsidian", label: "🌙 Obsidian Dark (Default)" },
+                ]}
+                value={(appPrefs?.appearance as any) || "daylight"}
+                onChange={(v) => handleChangeAppearance(v as any)}
+                size="sm"
+              />
+            </div>
+          </div>
+
           {lockStatusMessage && (
             <p style={{ fontSize: "0.82rem", color: "#16a34a", marginTop: "0.5rem", marginBottom: 0 }}>
               {lockStatusMessage}
@@ -907,7 +915,7 @@ export default function KeysManager({
         </div>
 
         {/* Master Seed Reveal (Hardened) */}
-        <div className="section" style={{ background: "var(--color-bg-secondary, #ffffff)", border: "1px solid var(--color-border, #e2e8f0)", borderRadius: "8px", padding: "1.15rem", marginBottom: "1rem" }}>
+        <div className="section" style={{ background: "var(--surface-card)", border: "1px solid var(--border-card)", borderRadius: "8px", padding: "1.15rem", marginBottom: "1rem" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
             <div>
               <h3 style={{ margin: "0 0 0.35rem 0" }}>{"\uD83D\uDD11"} Master Root Seed</h3>
@@ -931,16 +939,16 @@ export default function KeysManager({
         <div
           className="section"
           style={{
-            border: "1px solid #fed7aa",
-            background: "#fffbeb",
+            border: "1px solid rgba(245, 158, 11, 0.35)",
+            background: "rgba(245, 158, 11, 0.08)",
             borderRadius: "8px",
             padding: "1.15rem",
           }}
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
             <div>
-              <h3 style={{ color: "#9a3412", margin: "0 0 0.35rem 0" }}>{"\uD83D\uDED1"} Active Web Sessions</h3>
-              <p style={{ color: "#7c2d12", margin: 0, fontSize: "0.82rem", lineHeight: "1.4" }}>
+              <h3 style={{ color: "var(--status-locked)", margin: "0 0 0.35rem 0" }}>{"\uD83D\uDED1"} Active Web Sessions</h3>
+              <p style={{ color: "var(--text-secondary)", margin: 0, fontSize: "0.82rem", lineHeight: "1.4" }}>
                 Kill all active logins across satellite web apps (iyou_wun, iyou_poly) immediately.
               </p>
             </div>
@@ -975,7 +983,7 @@ export default function KeysManager({
         </p>
 
         {/* Unified Sovereign Backup Card */}
-        <div className="section" style={{ background: "var(--color-bg-secondary, #ffffff)", border: "1px solid var(--color-border, #e2e8f0)", borderRadius: "8px", padding: "1.25rem", marginBottom: "1rem" }}>
+        <div className="section" style={{ background: "var(--surface-card)", border: "1px solid var(--border-card)", borderRadius: "8px", padding: "1.25rem", marginBottom: "1rem" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginBottom: "0.85rem" }}>
             <div>
               <h3 style={{ margin: "0 0 0.35rem 0" }}>{"\uD83D\uDEE1\uFE0F"} Sovereign Data Redundancy &amp; Backup</h3>
@@ -1010,13 +1018,13 @@ export default function KeysManager({
             data-testid="redundancy-guarantees-details"
             style={{
               marginTop: "0.75rem",
-              background: "var(--color-bg-tertiary, #f8fafc)",
-              border: "1px solid var(--color-border, #e2e8f0)",
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border-card)",
               borderRadius: "6px",
               padding: "0.6rem 0.85rem",
             }}
           >
-            <summary style={{ cursor: "pointer", fontSize: "0.82rem", fontWeight: 600, color: "var(--color-text-secondary, #475569)", userSelect: "none" }}>
+            <summary style={{ cursor: "pointer", fontSize: "0.82rem", fontWeight: 600, color: "var(--text-secondary)", userSelect: "none" }}>
               {"\uD83D\uDEE1\uFE0F"} View 3-Path Sovereign Redundancy Guarantees
             </summary>
             <ul
@@ -1024,7 +1032,7 @@ export default function KeysManager({
                 margin: "0.6rem 0 0.2rem 0",
                 paddingLeft: "1.25rem",
                 fontSize: "0.8rem",
-                color: "var(--color-text-secondary, #475569)",
+                color: "var(--text-secondary)",
                 lineHeight: "1.6",
               }}
             >
@@ -1042,7 +1050,7 @@ export default function KeysManager({
         </div>
 
         {/* Software Updates & Verification */}
-        <div className="section" style={{ background: "var(--color-bg-secondary, #ffffff)", border: "1px solid var(--color-border, #e2e8f0)", borderRadius: "8px", padding: "1.25rem", marginBottom: "1rem" }}>
+        <div className="section" style={{ background: "var(--surface-card)", border: "1px solid var(--border-card)", borderRadius: "8px", padding: "1.25rem", marginBottom: "1rem" }}>
           <h3 style={{ margin: "0 0 0.35rem 0" }}>Software Updates &amp; Verification</h3>
           <p className="muted" style={{ marginBottom: "0.85rem", fontSize: "0.82rem" }}>
             Control remote update polling and cryptographically inspect release binaries before execution.
@@ -1059,10 +1067,10 @@ export default function KeysManager({
                 style={{ marginTop: "0.2rem" }}
               />
               <div>
-                <div style={{ fontWeight: 600, fontSize: "0.88rem", color: "#1e293b" }}>
+                <div style={{ fontWeight: 600, fontSize: "0.88rem", color: "var(--text-primary)" }}>
                   🔒 Air-Gapped / Locked
                 </div>
-                <div style={{ fontSize: "0.78rem", color: "#64748b" }}>
+                <div style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
                   Zero network polling. Disables all remote version checks and auto-update triggers.
                 </div>
               </div>
@@ -1078,10 +1086,10 @@ export default function KeysManager({
                 style={{ marginTop: "0.2rem" }}
               />
               <div>
-                <div style={{ fontWeight: 600, fontSize: "0.88rem", color: "#1e293b" }}>
+                <div style={{ fontWeight: 600, fontSize: "0.88rem", color: "var(--text-primary)" }}>
                   👁️ Manual Review (Recommended)
                 </div>
-                <div style={{ fontSize: "0.78rem", color: "#64748b" }}>
+                <div style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
                   Poll on demand or surface subtle notifications; require manual cryptographic signature inspection before applying.
                 </div>
               </div>
@@ -1097,10 +1105,10 @@ export default function KeysManager({
                 style={{ marginTop: "0.2rem" }}
               />
               <div>
-                <div style={{ fontWeight: 600, fontSize: "0.88rem", color: "#1e293b" }}>
+                <div style={{ fontWeight: 600, fontSize: "0.88rem", color: "var(--text-primary)" }}>
                   ⚡ Automatic
                 </div>
-                <div style={{ fontSize: "0.78rem", color: "#64748b" }}>
+                <div style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
                   Download verified updates in background and prompt to restart.
                 </div>
               </div>
@@ -1109,7 +1117,7 @@ export default function KeysManager({
 
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "0.75rem" }}>
             <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-              <span style={{ fontSize: "0.82rem", color: "#475569", fontWeight: 600 }}>Release Channel:</span>
+              <span style={{ fontSize: "0.82rem", color: "var(--text-secondary)", fontWeight: 600 }}>Release Channel:</span>
               <select
                 value={updatePrefs.release_channel}
                 onChange={(e) => handleReleaseChannelChange(e.target.value)}
@@ -1117,8 +1125,9 @@ export default function KeysManager({
                   fontSize: "0.82rem",
                   padding: "0.25rem 0.6rem",
                   borderRadius: "6px",
-                  border: "1px solid #cbd5e1",
-                  background: "#ffffff",
+                  border: "1px solid var(--border-card)",
+                  background: "var(--surface-sunken)",
+                  color: "var(--text-primary)",
                 }}
               >
                 <option value="stable">Stable (Verified)</option>
@@ -1373,7 +1382,9 @@ export default function KeysManager({
                       width: "100%",
                       padding: "0.55rem 0.75rem",
                       borderRadius: "6px",
-                      border: "1px solid #cbd5e1",
+                      border: "1px solid var(--border-card)",
+                      background: "var(--surface-sunken)",
+                      color: "var(--text-primary)",
                       fontSize: "1.1rem",
                       letterSpacing: "0.2em",
                       textAlign: "center",
@@ -1450,7 +1461,9 @@ export default function KeysManager({
                       width: "100%",
                       padding: "0.55rem 0.75rem",
                       borderRadius: "6px",
-                      border: "1px solid #cbd5e1",
+                      border: "1px solid var(--border-card)",
+                      background: "var(--surface-sunken)",
+                      color: "var(--text-primary)",
                       fontSize: "0.88rem",
                       boxSizing: "border-box",
                     }}
