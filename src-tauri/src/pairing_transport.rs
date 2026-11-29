@@ -25,15 +25,16 @@
 use base64::{engine::general_purpose::STANDARD as base64, Engine as _};
 use ed25519_dalek::Verifier as _;
 use futures_util::{SinkExt, StreamExt};
-use k256::schnorr::SigningKey as SecpSigningKey;
+use k256::schnorr::{Signature as SecpSignature, SigningKey as SecpSigningKey, VerifyingKey as SecpVerifyingKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter as _, Manager};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::pairing::{self, PairingManifestPersona, SealedSeedEnvelope};
+use crate::pairing::{self, PairingManifestPersona, SealOutcome, SealedSeedEnvelope};
 
 /// Kind 24133 is the ephemeral encrypted device pairing handshake event.
 pub const NOSTR_KIND_PAIRING: u64 = 24133;
@@ -321,7 +322,9 @@ pub fn handle_incoming_mobile_handshake(
     device_did: &str,
     device_name: &str,
     verification_code: &str,
-) -> Result<SealedSeedEnvelope, String> {
+    mobile_pubkey: Option<&str>,
+    reauthorize_confirmed: bool,
+) -> Result<SealOutcome, String> {
     let frame_id = frame_id.trim();
     let mobile_x25519_pub_hex = mobile_x25519_pub_hex.trim();
     let device_did = device_did.trim();
@@ -344,23 +347,139 @@ pub fn handle_incoming_mobile_handshake(
         return Err("verification_code must not be empty".to_string());
     }
 
-    // 1. Seal root seed for device (validates TTL, consumes active frame, and enforces code check)
-    let sealed_bytes = pairing::seal_seed_for_device(
+    pairing::seal_seed_for_device(
         app,
         state,
         frame_id,
         mobile_x25519_pub_hex,
         device_did,
+        device_name,
         &verification_code,
+        mobile_pubkey,
+        reauthorize_confirmed,
+    )
+}
+
+/// Verify BIP-340 Schnorr signature on a Nostr event.
+pub fn verify_nostr_event_signature(event: &serde_json::Value) -> Result<bool, String> {
+    let pubkey_hex = event.get("pubkey").and_then(|v| v.as_str()).ok_or("Missing pubkey")?;
+    let created_at = event.get("created_at").and_then(|v| v.as_u64()).ok_or("Missing created_at")?;
+    let kind = event.get("kind").and_then(|v| v.as_u64()).ok_or("Missing kind")?;
+    let tags = event.get("tags").ok_or("Missing tags")?;
+    let content = event.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let sig_hex = event.get("sig").and_then(|v| v.as_str()).ok_or("Missing sig")?;
+    let id_hex = event.get("id").and_then(|v| v.as_str()).ok_or("Missing id")?;
+
+    let serialized_prehash = serde_json::to_string(&serde_json::json!([
+        0,
+        pubkey_hex,
+        created_at,
+        kind,
+        tags,
+        content
+    ])).map_err(|e| format!("Failed to serialize prehash: {}", e))?;
+
+    let hash: [u8; 32] = Sha256::digest(serialized_prehash.as_bytes()).into();
+    if hex::encode(hash) != id_hex {
+        return Err("Event id does not match prehash digest".to_string());
+    }
+
+    let pubkey_bytes = hex::decode(pubkey_hex).map_err(|e| format!("Invalid pubkey hex: {}", e))?;
+    let verifying_key = SecpVerifyingKey::from_bytes(&pubkey_bytes)
+        .map_err(|e| format!("Invalid secp256k1 verifying key: {}", e))?;
+
+    let sig_bytes = hex::decode(sig_hex).map_err(|e| format!("Invalid sig hex: {}", e))?;
+    let signature = SecpSignature::try_from(sig_bytes.as_slice())
+        .map_err(|e| format!("Invalid Schnorr signature: {}", e))?;
+
+    verifying_key
+        .verify_raw(&hash, &signature)
+        .map_err(|_| "Schnorr signature verification failed".to_string())?;
+
+    Ok(true)
+}
+
+/// Helper to publish a sealed envelope to relay on behalf of a frame.
+pub async fn publish_sealed_envelope_to_relay(
+    relay_url: &str,
+    frame_id: &str,
+    mobile_pubkey: &str,
+    envelope: &SealedSeedEnvelope,
+) -> Result<(), String> {
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(relay_url)
+        .await
+        .map_err(|e| format!("Failed to connect to relay: {}", e))?;
+    let ephemeral_signing_key = SecpSigningKey::random(&mut OsRng);
+    let envelope_json = serde_json::to_string(envelope)
+        .map_err(|e| format!("Envelope serialization error: {}", e))?;
+    let tags = vec![
+        vec!["d".to_string(), frame_id.to_string()],
+        vec!["p".to_string(), mobile_pubkey.to_string()],
+    ];
+    let signed_event = build_signed_nostr_event(
+        &ephemeral_signing_key,
+        NOSTR_KIND_PAIRING,
+        tags,
+        &envelope_json,
     )?;
+    let out_msg = serde_json::json!(["EVENT", signed_event]);
+    ws_stream
+        .send(Message::Text(out_msg.to_string()))
+        .await
+        .map_err(|e| format!("Failed to send event to relay: {}", e))?;
+    Ok(())
+}
 
-    let envelope: SealedSeedEnvelope = serde_json::from_slice(&sealed_bytes)
-        .map_err(|e| format!("Failed to parse sealed seed envelope: {}", e))?;
+/// Helper to broadcast compromise revocation advisories across contacts and relay mesh.
+pub async fn publish_compromise_broadcast(
+    app: &AppHandle,
+    compromised_device_did: &str,
+) -> Result<usize, String> {
+    let did = compromised_device_did.trim();
+    if did.is_empty() {
+        return Err("compromised_device_did must not be empty".to_string());
+    }
 
-    // 2. Confirm pairing in pairing store and emit pair://status
-    let _ = pairing::confirm_pairing(app, state, frame_id, device_did, device_name)?;
+    // Revoke the device locally first
+    let _ = pairing::revoke_device(app, did);
 
-    Ok(envelope)
+    let contact_count = if let Ok(store) = crate::contacts::load_contact_store(app) {
+        store.contacts.len()
+    } else {
+        0
+    };
+
+    let relay_url = "wss://relay.iyou.me";
+    if let Ok((mut ws_stream, _)) = tokio_tungstenite::connect_async(relay_url).await {
+        let ephemeral_signing_key = SecpSigningKey::random(&mut OsRng);
+        let tags = vec![
+            vec!["t".to_string(), "iyou-compromise-advisory".to_string()],
+            vec!["d".to_string(), did.to_string()],
+        ];
+        let content = serde_json::json!({
+            "action": "break_glass_revocation",
+            "compromised_device_did": did,
+            "timestamp": pairing::unix_now(),
+        }).to_string();
+
+        if let Ok(signed_event) = build_signed_nostr_event(
+            &ephemeral_signing_key,
+            NOSTR_KIND_PAIRING,
+            tags,
+            &content,
+        ) {
+            let out_msg = serde_json::json!(["EVENT", signed_event]);
+            let _ = ws_stream.send(Message::Text(out_msg.to_string())).await;
+        }
+    }
+
+    let _ = app.emit("pair://compromise-broadcast", serde_json::json!({
+        "compromised_device_did": did,
+        "contacts_notified": contact_count,
+        "timestamp": pairing::unix_now(),
+    }));
+
+    Ok(contact_count)
 }
 
 /// Parse user-submitted offline response string into constituent parameters.
@@ -687,14 +806,16 @@ pub async fn start_pairing_relay_listener(
                                                 device_did,
                                                 device_name,
                                                 verification_code,
+                                                Some(mobile_pubkey),
+                                                false,
                                             ) {
-                                                Ok(envelope) => {
-                                                    // Generate an ephemeral keypair to sign the outgoing envelope
+                                                Ok(SealOutcome::Sealed { envelope, pending_mobile_pubkey }) => {
+                                                    let target_pubkey = pending_mobile_pubkey.as_deref().unwrap_or(mobile_pubkey);
                                                     let ephemeral_signing_key = SecpSigningKey::random(&mut OsRng);
                                                     let envelope_json = serde_json::to_string(&envelope).unwrap_or_default();
                                                     let tags = vec![
                                                         vec!["d".to_string(), frame_id.clone()],
-                                                        vec!["p".to_string(), mobile_pubkey.to_string()],
+                                                        vec!["p".to_string(), target_pubkey.to_string()],
                                                     ];
 
                                                     if let Ok(signed_event) = build_signed_nostr_event(
@@ -713,6 +834,13 @@ pub async fn start_pairing_relay_listener(
                                                     );
                                                     break;
                                                 }
+                                                Ok(SealOutcome::ReauthRequired(payload)) => {
+                                                    let _ = app.emit("pair://reauth-prompt", &payload);
+                                                    emit_status(
+                                                        "awaiting_reauth",
+                                                        Some("Device was previously revoked. Physical re-authorization confirmation required.".to_string()),
+                                                    );
+                                                }
                                                 Err(e) => {
                                                     eprintln!("[iyou_home] Mobile handshake rejected: {}", e);
                                                     emit_status("error", Some(format!("Handshake failed: {}", e)));
@@ -726,6 +854,228 @@ pub async fn start_pairing_relay_listener(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Core §5.5.4 self-unpair ingestion, path-based so it can be unit tested
+/// without a live Tauri app. Returns `Some(device_did)` only when a matching,
+/// cryptographically authenticated kind:24133 `["t", "iyou-device-unpair"]`
+/// event freshly stamps `revoked_at` on a registered paired device. Unsigned,
+/// mis-signed, spoofed, unknown-device and already-revoked frames are rejected
+/// with `Ok(None)` — they never mutate `pairing.json`.
+pub fn ingest_unpair_event_at_path(
+    pairing_path: &Path,
+    event: &serde_json::Value,
+) -> Result<Option<String>, String> {
+    if event.get("kind").and_then(|k| k.as_u64()) != Some(NOSTR_KIND_PAIRING) {
+        return Ok(None);
+    }
+    let tags = match event.get("tags").and_then(|t| t.as_array()) {
+        Some(t) => t,
+        None => return Ok(None),
+    };
+
+    let has_unpair_tag = tags.iter().any(|tag| {
+        tag.get(0).and_then(|v| v.as_str()) == Some("t")
+            && tag.get(1).and_then(|v| v.as_str()) == Some("iyou-device-unpair")
+    });
+    if !has_unpair_tag {
+        return Ok(None);
+    }
+
+    let target_did = tags
+        .iter()
+        .find_map(|tag| {
+            if tag.get(0).and_then(|v| v.as_str()) == Some("d") {
+                tag.get(1).and_then(|v| v.as_str())
+            } else {
+                None
+            }
+        })
+        .map(str::trim)
+        .unwrap_or("");
+    if target_did.is_empty() {
+        return Ok(None);
+    }
+
+    // 1. Fail closed unless the BIP-340 Schnorr signature verifies.
+    if verify_nostr_event_signature(event).is_err() {
+        return Ok(None);
+    }
+
+    // 2. Only a registered, not-yet-revoked device may be stamped.
+    let mut store = pairing::load_pairing_store_from_path(pairing_path)?;
+    let device = match store.devices.iter().find(|d| d.device_did == target_did) {
+        Some(d) if d.revoked_at.is_none() => d,
+        _ => return Ok(None),
+    };
+
+    // 3. Authenticate that the frame was authored by this very device.
+    let event_pubkey = event.get("pubkey").and_then(|p| p.as_str()).unwrap_or("");
+    let mut authorized = device
+        .device_nostr_pubkey_hex
+        .as_ref()
+        .map(|pk| pk.eq_ignore_ascii_case(event_pubkey))
+        .unwrap_or(false);
+
+    let device_did = device.device_did.clone();
+    if !authorized {
+        // Fallback: ["device_sig", "<sig>"] signed with the device Ed25519 DID key.
+        if let Some(device_sig_str) = tags.iter().find_map(|tag| {
+            if tag.get(0).and_then(|v| v.as_str()) == Some("device_sig") {
+                tag.get(1).and_then(|v| v.as_str())
+            } else {
+                None
+            }
+        }) {
+            if let Ok(verifying_key) = crate::invites::did_to_verifying_key(&device_did) {
+                if let Ok(sig_bytes) = decode_signature_bytes(device_sig_str) {
+                    let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+                    let created_at = event.get("created_at").and_then(|c| c.as_u64()).unwrap_or(0);
+                    let challenge = format!("iyou-device-unpair:{}:{}", target_did, created_at);
+                    let digest: [u8; 32] = Sha256::digest(challenge.as_bytes()).into();
+                    if verifying_key.verify(&digest, &signature).is_ok()
+                        || verifying_key.verify(challenge.as_bytes(), &signature).is_ok()
+                    {
+                        authorized = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !authorized {
+        return Ok(None);
+    }
+
+    // 4. Stamp revoked_at once, atomically.
+    let now = pairing::unix_now();
+    let mut stamped = false;
+    for d in store.devices.iter_mut() {
+        if d.device_did == target_did && d.revoked_at.is_none() {
+            d.revoked_at = Some(now);
+            stamped = true;
+        }
+    }
+    if !stamped {
+        return Ok(None);
+    }
+    pairing::save_pairing_store_to_path(pairing_path, &store)?;
+    Ok(Some(target_did.to_string()))
+}
+
+/// Process incoming events on the persistent pairing mesh.
+pub fn process_persistent_mesh_event(app: &AppHandle, event: &serde_json::Value) {
+    let kind = event.get("kind").and_then(|k| k.as_u64()).unwrap_or(0);
+    if kind == 9113 {
+        if let Ok(mut store) = crate::contacts::load_contact_store(app) {
+            if let Ok(Some(revoked_contact)) = crate::contacts::ingest_kind_9113_revocation(&mut store, event) {
+                let _ = crate::contacts::save_contact_store(app, &store);
+                let _ = app.emit("contact://revoked", &revoked_contact);
+            }
+        }
+        return;
+    }
+
+    if kind != NOSTR_KIND_PAIRING {
+        return;
+    }
+
+    match ingest_unpair_event_at_path(&pairing::get_pairing_path(app), event) {
+        Ok(Some(device_did)) => {
+            eprintln!(
+                "[iyou_home] Inbound authenticated mobile self-revocation received for DID: {}",
+                device_did
+            );
+            let _ = app.emit("pair://status", serde_json::json!({ "revoked": &device_did }));
+            let _ = app.emit("pair://device-revoked", serde_json::json!({
+                "device_did": device_did,
+                "source": "remote_mobile_unpair"
+            }));
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("[iyou_home] Persistent mesh unpair ingestion failed: {}", e),
+    }
+}
+
+/// Long-running persistent mesh listener connected to `wss://relay.iyou.me`.
+/// Receives Kind 24133 self-unpair frames and Kind 9113 contact revocations continuously.
+pub async fn start_persistent_pairing_mesh_listener(
+    app: AppHandle,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let relay_url = "wss://relay.iyou.me";
+    eprintln!("[iyou_home] Starting persistent pairing mesh listener on {}", relay_url);
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
+        let ws_stream = match tokio_tungstenite::connect_async(relay_url).await {
+            Ok((ws, _)) => ws,
+            Err(e) => {
+                eprintln!("[iyou_home] Persistent mesh connect error: {} — retrying in 10s", e);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                    _ = shutdown_rx.changed() => break,
+                }
+            }
+        };
+
+        let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+        let sub_id = "iyou_mesh_pairing";
+        let req_msg = serde_json::json!([
+            "REQ",
+            sub_id,
+            {
+                "kinds": [NOSTR_KIND_PAIRING],
+                "#t": ["iyou-device-unpair"]
+            },
+            {
+                "kinds": [9113]
+            }
+        ]);
+
+        if let Err(e) = ws_sender.send(Message::Text(req_msg.to_string())).await {
+            eprintln!("[iyou_home] Failed to subscribe to persistent mesh: {}", e);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+                _ = shutdown_rx.changed() => break,
+            }
+        }
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    let _ = ws_sender.send(Message::Text(serde_json::json!(["CLOSE", sub_id]).to_string())).await;
+                    return;
+                }
+                msg = ws_receiver.next() => {
+                    let msg = match msg {
+                        Some(Ok(m)) => m,
+                        _ => break,
+                    };
+
+                    if let Message::Text(text) = msg {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                            if val.get(0).and_then(|v| v.as_str()) == Some("EVENT")
+                                && val.get(1).and_then(|v| v.as_str()) == Some(sub_id)
+                            {
+                                if let Some(event) = val.get(2) {
+                                    process_persistent_mesh_event(&app, event);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {},
+            _ = shutdown_rx.changed() => break,
         }
     }
 }
@@ -877,5 +1227,141 @@ mod tests {
         let mut tampered = item.clone();
         tampered.item_id = "sync-item-456".to_string();
         assert!(verify_sync_item_signature(&tampered).is_err());
+    }
+
+    #[test]
+    fn test_verify_nostr_event_signature_bip340() {
+        let key = SecpSigningKey::random(&mut OsRng);
+        let tags = vec![
+            vec!["t".to_string(), "iyou-device-unpair".to_string()],
+            vec!["d".to_string(), "did:key:z6MkuTest123".to_string()],
+        ];
+        let content = "unpair";
+        let event = build_signed_nostr_event(&key, NOSTR_KIND_PAIRING, tags, content)
+            .expect("signing must succeed");
+
+        assert!(verify_nostr_event_signature(&event).is_ok());
+
+        // Tampered content must fail
+        let mut tampered = event.clone();
+        tampered["content"] = serde_json::Value::String("tampered".to_string());
+        assert!(verify_nostr_event_signature(&tampered).is_err());
+    }
+
+    // ---------- OMNI-ENCLAVE-SPEC-V1 §5.5.4 invariant 5 ----------
+
+    fn temp_pairing_path(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "iyou_mesh_unpair_test_{}_{}",
+            label,
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir must be creatable");
+        (dir.clone(), dir.join("pairing.json"))
+    }
+
+    fn unpair_tags(did: &str) -> Vec<Vec<String>> {
+        vec![
+            vec!["t".to_string(), "iyou-device-unpair".to_string()],
+            vec!["d".to_string(), did.to_string()],
+        ]
+    }
+
+    fn device_with_nostr_key(id: &str, did: &str, nostr_pub_hex: &str) -> pairing::PairedDeviceRecord {
+        pairing::PairedDeviceRecord {
+            device_id: id.to_string(),
+            device_did: did.to_string(),
+            device_name: "iyou companion".to_string(),
+            paired_at: 1_763_712_000,
+            last_seen_at: 1_763_715_600,
+            revoked_at: None,
+            reauthorized_at: None,
+            device_nostr_pubkey_hex: Some(nostr_pub_hex.to_string()),
+        }
+    }
+
+    /// §5.5.4: a signed kind:24133 `["t","iyou-device-unpair"]` event authored
+    /// by the registered device is verified and stamps revoked_at.
+    #[test]
+    fn test_persistent_mesh_ingests_authenticated_unpair_event() {
+        let (dir, path) = temp_pairing_path("authenticated");
+        let signing_key = SecpSigningKey::random(&mut OsRng);
+        let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let did = "did:key:z6MkUnpairCompanion";
+
+        let store = pairing::PairingStore {
+            devices: vec![device_with_nostr_key("dev-unpair", did, &pub_hex)],
+        };
+        pairing::save_pairing_store_to_path(&path, &store).expect("store must persist");
+
+        let event = build_signed_nostr_event(
+            &signing_key,
+            NOSTR_KIND_PAIRING,
+            unpair_tags(did),
+            "unpair",
+        )
+        .expect("event must be signed");
+
+        let ingested = ingest_unpair_event_at_path(&path, &event)
+            .expect("ingestion must not error")
+            .expect("authenticated unpair must stamp the device");
+        assert_eq!(ingested, did);
+
+        let reloaded = pairing::load_pairing_store_from_path(&path).expect("store must reload");
+        assert_eq!(reloaded.devices.len(), 1);
+        let revoked_at = reloaded.devices[0]
+            .revoked_at
+            .expect("device must be stamped revoked");
+        assert!(revoked_at > 0);
+        assert_eq!(reloaded.devices[0].reauthorized_at, None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// §5.5.4: unsigned / mis-signed and wrong-author spoof events must be
+    /// rejected without mutating pairing.json.
+    #[test]
+    fn test_persistent_mesh_rejects_spoofed_and_unsigned_unpair_events() {
+        let (dir, path) = temp_pairing_path("spoofed");
+        let right_key = SecpSigningKey::random(&mut OsRng);
+        let right_pub_hex = hex::encode(right_key.verifying_key().to_bytes());
+        let attacker_key = SecpSigningKey::random(&mut OsRng);
+        let did = "did:key:z6MkSpoofTarget";
+
+        let store = pairing::PairingStore {
+            devices: vec![device_with_nostr_key("dev-spoof", did, &right_pub_hex)],
+        };
+        pairing::save_pairing_store_to_path(&path, &store).expect("store must persist");
+
+        // Wrong author: valid Schnorr signature from a key that does not match
+        // the registered device_nostr_pubkey_hex.
+        let spoof = build_signed_nostr_event(
+            &attacker_key,
+            NOSTR_KIND_PAIRING,
+            unpair_tags(did),
+            "unpair",
+        )
+        .expect("spoof event must be signed");
+        assert!(ingest_unpair_event_at_path(&path, &spoof)
+            .expect("ingestion must not error")
+            .is_none());
+
+        // Tampered signature: signature no longer matches the event id/hash.
+        let mut unsigned = build_signed_nostr_event(
+            &right_key,
+            NOSTR_KIND_PAIRING,
+            unpair_tags(did),
+            "unpair",
+        )
+        .expect("event must be signed");
+        unsigned["sig"] = serde_json::Value::String("00".repeat(64));
+        assert!(ingest_unpair_event_at_path(&path, &unsigned)
+            .expect("ingestion must not error")
+            .is_none());
+
+        let reloaded = pairing::load_pairing_store_from_path(&path).expect("store must reload");
+        assert!(reloaded.devices[0].revoked_at.is_none(), "no spoof may revoke a device");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

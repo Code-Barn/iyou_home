@@ -759,6 +759,16 @@ async fn start_ready_services(
         }
     }
 
+    // Pairing mesh listener connects to relay.iyou.me to handle continuous mobile unpair
+    if !state.shutdown_signals.lock().unwrap().contains_key("PairingMesh") {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        state.shutdown_signals.lock().unwrap().insert("PairingMesh".to_string(), tx);
+        let mesh_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            pairing_transport::start_persistent_pairing_mesh_listener(mesh_app, rx).await;
+        });
+    }
+
     Ok(())
 }
 
@@ -3368,10 +3378,13 @@ fn pair_process_offline_response(
     state: State<'_, pairing::PairFrameState>,
     response_uri_or_json: String,
 ) -> Result<pairing_transport::OfflineSealedResponse, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
     let (frame_id, mobile_x25519, device_did, device_name, verification_code) =
         pairing_transport::parse_offline_response_input(&response_uri_or_json)?;
 
-    let envelope = pairing_transport::handle_incoming_mobile_handshake(
+    let outcome = pairing_transport::handle_incoming_mobile_handshake(
         &app,
         &state,
         &frame_id,
@@ -3379,16 +3392,26 @@ fn pair_process_offline_response(
         &device_did,
         &device_name,
         &verification_code,
+        None,
+        false,
     )?;
 
-    let sealed_uri = pairing::export_sealed_envelope_uri(&envelope);
-    let sealed_qr_png_b64 = pairing::export_sealed_envelope_qr(&envelope)?;
+    match outcome {
+        pairing::SealOutcome::Sealed { envelope, .. } => {
+            let sealed_uri = pairing::export_sealed_envelope_uri(&envelope);
+            let sealed_qr_png_b64 = pairing::export_sealed_envelope_qr(&envelope)?;
 
-    Ok(pairing_transport::OfflineSealedResponse {
-        envelope,
-        sealed_qr_png_b64,
-        sealed_uri,
-    })
+            Ok(pairing_transport::OfflineSealedResponse {
+                envelope,
+                sealed_qr_png_b64,
+                sealed_uri,
+            })
+        }
+        pairing::SealOutcome::ReauthRequired(payload) => {
+            let payload_json = serde_json::to_string(&payload).unwrap_or_default();
+            Err(format!("ERR_REVOKED_REAUTH_REQUIRED:{}", payload_json))
+        }
+    }
 }
 
 #[tauri::command]
@@ -3406,8 +3429,9 @@ fn pair_seal_seed_for_device(
     frame_id: String,
     mobile_x25519_pub_hex: String,
     device_did: String,
+    device_name: String,
     verification_code: String,
-) -> Result<Vec<u8>, String> {
+) -> Result<pairing::SealOutcome, String> {
     if enclave_is_locked(&app) {
         return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
     }
@@ -3417,8 +3441,67 @@ fn pair_seal_seed_for_device(
         &frame_id,
         &mobile_x25519_pub_hex,
         &device_did,
+        &device_name,
         &verification_code,
+        None,
+        false,
     )
+}
+
+#[tauri::command]
+fn pair_reauthorize_device(
+    app: AppHandle,
+    state: State<'_, pairing::PairFrameState>,
+    frame_id: String,
+    mobile_x25519_pub_hex: String,
+    device_did: String,
+    device_name: String,
+    verification_code: String,
+) -> Result<pairing_transport::OfflineSealedResponse, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
+
+    let outcome = pairing::seal_seed_for_device(
+        &app,
+        &state,
+        &frame_id,
+        &mobile_x25519_pub_hex,
+        &device_did,
+        &device_name,
+        &verification_code,
+        None,
+        true,
+    )?;
+
+    match outcome {
+        pairing::SealOutcome::Sealed { envelope, pending_mobile_pubkey } => {
+            if let Some(target_pubkey) = pending_mobile_pubkey {
+                let env_clone = envelope.clone();
+                let f_id = frame_id.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = pairing_transport::publish_sealed_envelope_to_relay(
+                        "wss://relay.iyou.me",
+                        &f_id,
+                        &target_pubkey,
+                        &env_clone,
+                    ).await;
+                });
+            }
+
+            let sealed_uri = pairing::export_sealed_envelope_uri(&envelope);
+            let sealed_qr_png_b64 = pairing::export_sealed_envelope_qr(&envelope)?;
+
+            Ok(pairing_transport::OfflineSealedResponse {
+                envelope,
+                sealed_qr_png_b64,
+                sealed_uri,
+            })
+        }
+        pairing::SealOutcome::ReauthRequired(_) => {
+            Err("Failed to re-authorize device".to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -3429,7 +3512,10 @@ fn pair_confirm(
     device_did: String,
     device_name: String,
 ) -> Result<pairing::PairedDeviceRecord, String> {
-    pairing::confirm_pairing(&app, &state, &frame_id, &device_did, &device_name)
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
+    pairing::confirm_pairing(&app, &state, &frame_id, &device_did, &device_name, None, false)
 }
 
 #[tauri::command]
@@ -3439,7 +3525,92 @@ fn pair_list_devices(app: AppHandle) -> Result<Vec<pairing::PairedDeviceRecord>,
 
 #[tauri::command]
 fn pair_revoke_device(app: AppHandle, device_id: String) -> Result<bool, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
     pairing::revoke_device(&app, &device_id)
+}
+
+#[tauri::command]
+fn pair_remove_device(app: AppHandle, device_id: String) -> Result<bool, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
+    pairing::remove_device(&app, &device_id)
+}
+
+#[tauri::command]
+fn verify_fresh_credentials(
+    app: AppHandle,
+    _state: State<'_, ServiceState>,
+    credential: Option<String>,
+    biometric_verified: bool,
+) -> Result<bool, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
+    let prefs = load_preferences(&app);
+    let lock_mode = prefs.enclave_lock_mode.as_str();
+
+    match lock_mode {
+        "passphrase_only" => {
+            if biometric_verified && credential.is_none() {
+                return Err("Passphrase required: biometrics disabled in anti-coercion mode".to_string());
+            }
+            let cred = credential.ok_or_else(|| "PIN / Passphrase required".to_string())?;
+            let mut hasher = Sha256::new();
+            hasher.update(cred.as_bytes());
+            let cred_hash = hex::encode(hasher.finalize());
+            if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
+                if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
+                    return Err("Incorrect PIN / Passphrase".to_string());
+                }
+            }
+        }
+        "biometric_plus_passphrase" => {
+            if !biometric_verified {
+                return Err("Biometric verification required".to_string());
+            }
+            let cred = credential.ok_or_else(|| "PIN / Passphrase required".to_string())?;
+            let mut hasher = Sha256::new();
+            hasher.update(cred.as_bytes());
+            let cred_hash = hex::encode(hasher.finalize());
+            if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
+                if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
+                    return Err("Incorrect PIN / Passphrase".to_string());
+                }
+            }
+        }
+        _ => {
+            // "biometric_only" (default)
+            if !biometric_verified {
+                if let Some(ref cred) = credential {
+                    let mut hasher = Sha256::new();
+                    hasher.update(cred.as_bytes());
+                    let cred_hash = hex::encode(hasher.finalize());
+                    if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
+                        if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
+                            return Err("Biometric or valid PIN required".to_string());
+                        }
+                    }
+                } else if prefs.app_lock_enabled {
+                    return Err("Biometric verification required".to_string());
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+async fn broadcast_compromise_revocation(
+    app: AppHandle,
+    compromised_device_did: String,
+) -> Result<usize, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
+    pairing_transport::publish_compromise_broadcast(&app, &compromised_device_did).await
 }
 
 // ---------------------------------------------------------------------------
@@ -4439,6 +4610,17 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     bridge::start_ws_server(ws_handle).await;
                 });
+
+                // Spawn persistent pairing mesh listener on relay.iyou.me
+                let state = app_handle.state::<ServiceState>();
+                if !state.shutdown_signals.lock().unwrap().contains_key("PairingMesh") {
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    state.shutdown_signals.lock().unwrap().insert("PairingMesh".to_string(), tx);
+                    let mesh_app = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        pairing_transport::start_persistent_pairing_mesh_listener(mesh_app, rx).await;
+                    });
+                }
             }
 
             // Native System Tray
@@ -4545,9 +4727,13 @@ pub fn run() {
             pair_process_offline_response,
             pair_import_mobile_delta,
             pair_seal_seed_for_device,
+            pair_reauthorize_device,
             pair_confirm,
             pair_list_devices,
             pair_revoke_device,
+            pair_remove_device,
+            verify_fresh_credentials,
+            broadcast_compromise_revocation,
             get_chat_session_credentials,
             omemo_publish_bundle,
             omemo_fetch_peer_bundle,
