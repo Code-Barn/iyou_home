@@ -34,6 +34,9 @@ interface GlobalStatusBarProps {
   onThemeToggle?: () => void;
   simpleMode?: boolean;
   onSimpleModeToggle?: () => void;
+  isLocked?: boolean;
+  onLock?: () => void;
+  onUnlockRequest?: () => void;
 }
 
 function truncateDid(did: string, lead = 16): string {
@@ -49,6 +52,9 @@ export default function GlobalStatusBar({
   onThemeToggle,
   simpleMode = false,
   onSimpleModeToggle,
+  isLocked: propIsLocked,
+  onLock,
+  onUnlockRequest,
 }: GlobalStatusBarProps) {
   const [localActiveProfile, setLocalActiveProfile] = useState<Profile | null>(null);
   const activeProfile = propActiveProfile !== undefined ? propActiveProfile : localActiveProfile;
@@ -60,6 +66,14 @@ export default function GlobalStatusBar({
   const [availableUpdate, setAvailableUpdate] = useState<UpdateMetadata | null>(null);
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
   const [enclaveStatus, setEnclaveStatus] = useState<EnclaveStatusPayload | null>(null);
+
+  const isEffectiveLocked = Boolean(propIsLocked ?? enclaveStatus?.locked);
+
+  useEffect(() => {
+    if (isEffectiveLocked && isDispatchOpen) {
+      setIsDispatchOpen(false);
+    }
+  }, [isEffectiveLocked, isDispatchOpen]);
 
   useEffect(() => {
     let mounted = true;
@@ -117,6 +131,7 @@ export default function GlobalStatusBar({
   }, [propActiveProfile]);
 
   const handleLockEnclave = async () => {
+    onLock?.();
     try {
       await invoke("enclave_lock");
       await loadEnclaveStatus();
@@ -219,47 +234,85 @@ export default function GlobalStatusBar({
         >
           <img src={appIcon} alt="iyou Triskelion Logo" className="status-bar-logo" />
           <span className="wordmark-text">iyou_home</span>
-          <span className="wordmark-badge">v{appVersion} · Enclave Active</span>
+          <span className="wordmark-badge">
+            v{appVersion} · {isEffectiveLocked ? (simpleMode ? "Safe Locked" : "Enclave Locked") : (simpleMode ? "Safe Active" : "Enclave Active")}
+          </span>
         </button>
 
         {/* Center cluster: Lock Posture Pulse + Instant Lock Button */}
         <div className="status-bar-lock-posture" style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-          <div
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "0.45rem",
-              padding: "0.3rem 0.75rem",
-              borderRadius: "999px",
-              background: enclaveStatus?.locked ? "rgba(245, 158, 11, 0.12)" : "rgba(16, 185, 129, 0.12)",
-              border: enclaveStatus?.locked ? "1px solid rgba(245, 158, 11, 0.35)" : "1px solid rgba(16, 185, 129, 0.35)",
-              fontSize: "0.78rem",
-              fontWeight: 600,
-              color: enclaveStatus?.locked ? "var(--status-locked)" : "var(--status-unlocked)",
-              minHeight: "36px",
-              boxSizing: "border-box",
-            }}
-            title={enclaveStatus?.locked ? "Enclave Locked: signing keys sealed" : "Enclave Active: keys unsealed in memory"}
-          >
-            <span
+          {isEffectiveLocked ? (
+            <button
+              type="button"
+              data-testid="enclave-locked-pill"
+              className="status-pill status-pill-locked status-pill-clickable"
+              onClick={onUnlockRequest}
               style={{
-                width: "8px",
-                height: "8px",
-                borderRadius: "50%",
-                background: enclaveStatus?.locked ? "var(--status-locked)" : "var(--status-unlocked)",
-                boxShadow: enclaveStatus?.locked ? "0 0 6px var(--status-locked)" : "0 0 6px var(--status-unlocked)",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "0.45rem",
+                padding: "0.3rem 0.75rem",
+                borderRadius: "999px",
+                background: "rgba(245, 158, 11, 0.12)",
+                border: "1px solid rgba(245, 158, 11, 0.35)",
+                fontSize: "0.78rem",
+                fontWeight: 600,
+                color: "var(--status-locked)",
+                cursor: "pointer",
+                minHeight: "36px",
+                boxSizing: "border-box",
               }}
-            />
-            <span style={{ whiteSpace: "nowrap" }}>
-              {enclaveStatus?.locked
-                ? (simpleMode ? "Safe Locked" : "Enclave Locked")
-                : enclaveStatus?.grace_remaining_secs && enclaveStatus.grace_remaining_secs > 0
+              title={simpleMode ? "Safe is locked. Click to authenticate and unlock." : "Enclave is locked. Click to enter PIN/biometrics."}
+            >
+              <span
+                style={{
+                  width: "8px",
+                  height: "8px",
+                  borderRadius: "50%",
+                  background: "var(--status-locked)",
+                  boxShadow: "0 0 6px var(--status-locked)",
+                }}
+              />
+              <span style={{ whiteSpace: "nowrap" }}>
+                🔒 {simpleMode ? "Safe Locked · Unlock" : "Enclave Locked · Unlock"}
+              </span>
+            </button>
+          ) : (
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "0.45rem",
+                padding: "0.3rem 0.75rem",
+                borderRadius: "999px",
+                background: "rgba(16, 185, 129, 0.12)",
+                border: "1px solid rgba(16, 185, 129, 0.35)",
+                fontSize: "0.78rem",
+                fontWeight: 600,
+                color: "var(--status-unlocked)",
+                minHeight: "36px",
+                boxSizing: "border-box",
+              }}
+              title="Enclave Active: keys unsealed in memory"
+            >
+              <span
+                style={{
+                  width: "8px",
+                  height: "8px",
+                  borderRadius: "50%",
+                  background: "var(--status-unlocked)",
+                  boxShadow: "0 0 6px var(--status-unlocked)",
+                }}
+              />
+              <span style={{ whiteSpace: "nowrap" }}>
+                {enclaveStatus?.grace_remaining_secs && enclaveStatus.grace_remaining_secs > 0
                   ? `Enclave Active (${Math.ceil(enclaveStatus.grace_remaining_secs / 60)}m grace)`
                   : (simpleMode ? "Safe Active" : "Enclave Active")}
-            </span>
-          </div>
+              </span>
+            </div>
+          )}
 
-          {!enclaveStatus?.locked && (
+          {!isEffectiveLocked && (
             <button
               type="button"
               onClick={handleLockEnclave}

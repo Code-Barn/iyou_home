@@ -63,6 +63,7 @@ export default function EnclaveSegmentedPill<T extends string | number>({
       className={`enclave-segmented-track ${className}`}
       style={{
         display: "inline-flex",
+        flexWrap: "wrap",
         alignItems: "center",
         gap: "4px",
         padding: "3px",

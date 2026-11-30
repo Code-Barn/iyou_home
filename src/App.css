@@ -38,6 +38,7 @@ body.obsidian-theme {
     --canvas-bg: #0B0F19;           /* Obsidian Slate: root window & scroll canvas */
     --surface-card: #111827;        /* Slate-900: primary elevated card & container */
     --surface-subtle: #1E293B;      /* Slate-800: inset wells, button tracks, panels */
+    --surface-well: var(--surface-subtle);
     --surface-sunken: #070A10;      /* Darkest recesses, code wells */
     --border-card: #334155;         /* Slate-700/60: 1px hairline border */
     --border-subtle: #1E293B;       /* Low-contrast separator */
@@ -67,6 +68,7 @@ body.obsidian-theme {
 
     /* Legacy Token Mappings */
     --color-bg: var(--canvas-bg);
+    --color-bg-secondary: var(--surface-subtle);
     --color-surface: var(--surface-card);
     --color-surface-border: var(--border-card);
     --color-border: var(--border-card);
@@ -131,6 +133,7 @@ body.daylight-theme {
     --canvas-bg: #F8FAFC;
     --surface-card: #FFFFFF;
     --surface-subtle: #F1F5F9;
+    --surface-well: var(--surface-subtle);
     --surface-sunken: #E2E8F0;
     --border-card: #CBD5E1;
     --border-subtle: #E2E8F0;
@@ -160,6 +163,7 @@ body.daylight-theme {
 
     /* Legacy Token Mappings */
     --color-bg: var(--canvas-bg);
+    --color-bg-secondary: var(--surface-subtle);
     --color-surface: var(--surface-card);
     --color-surface-border: var(--border-card);
     --color-border: var(--border-card);

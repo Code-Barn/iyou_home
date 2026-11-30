@@ -223,9 +223,9 @@ export default function AdminPanel() {
           style={{
             padding: "0.6rem 0.9rem",
             borderRadius: "6px",
-            background: "#fef2f2",
-            border: "1px solid #fecaca",
-            color: "#b91c1c",
+            background: "rgba(239, 68, 68, 0.12)",
+            border: "1px solid rgba(239, 68, 68, 0.35)",
+            color: "var(--status-danger)",
             fontSize: "0.82rem",
             marginBottom: "0.75rem",
           }}
@@ -276,15 +276,15 @@ export default function AdminPanel() {
                   </td>
                   <td style={{ padding: "0.5rem 0.6rem" }}>
                     {m.flags > 0 ? (
-                      <span style={PILL("#fef2f2", "#b91c1c", "#fecaca")}>{m.flags}</span>
+                      <span style={PILL("rgba(239, 68, 68, 0.15)", "var(--status-danger)", "rgba(239, 68, 68, 0.35)")}>{m.flags}</span>
                     ) : (
-                      <span style={PILL("#ecfdf5", "#047857", "#a7f3d0")}>0</span>
+                      <span style={PILL("rgba(16, 185, 129, 0.15)", "var(--status-unlocked)", "rgba(16, 185, 129, 0.35)")}>0</span>
                     )}
                   </td>
                   <td style={{ padding: "0.5rem 0.6rem" }}>
                     <span
                       data-testid={`member-status-${m.did}`}
-                      style={m.status === "banned" ? PILL("#fef2f2", "#b91c1c", "#fecaca") : PILL("#ecfdf5", "#047857", "#a7f3d0")}
+                      style={m.status === "banned" ? PILL("rgba(239, 68, 68, 0.15)", "var(--status-danger)", "rgba(239, 68, 68, 0.35)") : PILL("rgba(16, 185, 129, 0.15)", "var(--status-unlocked)", "rgba(16, 185, 129, 0.35)")}
                     >
                       {m.status}
                     </span>
@@ -303,7 +303,7 @@ export default function AdminPanel() {
                       type="button"
                       data-testid={`admin-ban-${m.did}`}
                       onClick={() => setBanTarget(m)}
-                      style={{ fontSize: "0.75rem", color: "#b91c1c" }}
+                      style={{ fontSize: "0.75rem", color: "var(--status-danger)" }}
                     >
                       {"\u2691"} Ban
                     </button>
@@ -352,7 +352,7 @@ export default function AdminPanel() {
                       )}
                     </td>
                     <td style={{ padding: "0.5rem 0.6rem" }}>
-                      <span style={PILL("#eff6ff", "#1d4ed8", "#bfdbfe")}>{b.scope}</span>
+                      <span style={PILL("rgba(59, 130, 246, 0.15)", "var(--accent-peer-blue)", "rgba(59, 130, 246, 0.35)")}>{b.scope}</span>
                     </td>
                     <td style={{ padding: "0.5rem 0.6rem" }}>{formatDate(b.expires_at)}</td>
                     <td style={{ padding: "0.5rem 0.6rem" }}>{b.severed_conns}</td>
@@ -362,7 +362,7 @@ export default function AdminPanel() {
                         data-testid={`admin-unban-${b.did}`}
                         onClick={() => handleUnban(b.did)}
                         disabled={unbanBusy === b.did}
-                        style={{ fontSize: "0.75rem", color: "#047857" }}
+                        style={{ fontSize: "0.75rem", color: "var(--status-unlocked)" }}
                       >
                         {unbanBusy === b.did ? "…" : "Unban"}
                       </button>

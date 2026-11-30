@@ -217,6 +217,9 @@ export default function ServiceSwitchPanel() {
           marginBottom: "1.25rem",
           borderBottom: "1px solid var(--border-card)",
           paddingBottom: "0.75rem",
+          display: "flex",
+          flexWrap: "wrap",
+          gap: "0.35rem",
         }}
       >
         <EnclaveSegmentedPill<SubView>

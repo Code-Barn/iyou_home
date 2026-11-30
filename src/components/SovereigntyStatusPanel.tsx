@@ -307,26 +307,26 @@ export default function SovereigntyStatusPanel({
     if (fulfilledCount === 5) {
       return {
         label: "5/5 Sovereign Enclave",
-        color: "#059669",
-        bg: "#ecfdf5",
-        border: "#a7f3d0",
+        color: "var(--status-unlocked)",
+        bg: "rgba(16, 185, 129, 0.15)",
+        border: "rgba(16, 185, 129, 0.35)",
         icon: "🛡️",
       };
     }
     if (fulfilledCount >= 3) {
       return {
         label: `${fulfilledCount}/5 Partial Autonomy`,
-        color: "#d97706",
-        bg: "#fffbeb",
-        border: "#fde68a",
+        color: "var(--status-locked)",
+        bg: "rgba(245, 158, 11, 0.15)",
+        border: "rgba(245, 158, 11, 0.35)",
         icon: "⚠️",
       };
     }
     return {
       label: `${fulfilledCount}/5 Custodial Exposure`,
-      color: "#dc2626",
-      bg: "#fef2f2",
-      border: "#fecaca",
+      color: "var(--status-danger)",
+      bg: "rgba(239, 68, 68, 0.15)",
+      border: "rgba(239, 68, 68, 0.35)",
       icon: "🚨",
     };
   };
@@ -338,11 +338,11 @@ export default function SovereigntyStatusPanel({
       <div
         style={{
           marginBottom: "1.25rem",
-          background: "#ffffff",
-          border: "1px solid #e2e8f0",
+          background: "var(--surface-card)",
+          border: "1px solid var(--border-card)",
           borderRadius: "10px",
           padding: "0.55rem 1rem",
-          boxShadow: "0 1px 3px 0 rgba(0, 0, 0, 0.05)",
+          boxShadow: "0 1px 3px 0 rgba(0, 0, 0, 0.15)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
@@ -355,7 +355,7 @@ export default function SovereigntyStatusPanel({
           <span style={{ fontSize: "1rem" }}>
             {fulfilledCount === 5 ? "🟢" : "🟡"}
           </span>
-          <span style={{ fontWeight: 600, fontSize: "0.88rem", color: "#0f172a" }}>
+          <span style={{ fontWeight: 600, fontSize: "0.88rem", color: "var(--text-primary)" }}>
             Sovereignty Health: {fulfilledCount}/{totalChecks} Checks Operational
           </span>
         </div>
@@ -390,9 +390,9 @@ export default function SovereigntyStatusPanel({
               fontSize: "0.78rem",
               fontWeight: 600,
               borderRadius: "6px",
-              border: "1px solid #cbd5e1",
-              background: "#f8fafc",
-              color: "#334155",
+              border: "1px solid var(--border-card)",
+              background: "var(--surface-well)",
+              color: "var(--text-secondary)",
               cursor: "pointer",
             }}
           >
@@ -407,11 +407,12 @@ export default function SovereigntyStatusPanel({
     <div
       style={{
         marginBottom: "1.75rem",
-        background: "#ffffff",
-        border: "1px solid #e2e8f0",
+        background: "var(--surface-card)",
+        border: "1px solid var(--border-card)",
         borderRadius: "12px",
         padding: "1.25rem",
-        boxShadow: "0 4px 6px -1px rgba(0, 0, 0, 0.05)",
+        boxShadow: "0 4px 6px -1px rgba(0, 0, 0, 0.15)",
+        color: "var(--text-primary)",
       }}
     >
       {/* Panel Header */}
@@ -466,9 +467,9 @@ export default function SovereigntyStatusPanel({
               padding: "0.35rem 0.75rem",
               fontSize: "0.8rem",
               borderRadius: "6px",
-              border: "1px solid #cbd5e1",
-              background: "#f8fafc",
-              color: "#475569",
+              border: "1px solid var(--border-card)",
+              background: "var(--surface-well)",
+              color: "var(--text-secondary)",
               cursor: "pointer",
             }}
           >
@@ -483,9 +484,9 @@ export default function SovereigntyStatusPanel({
               fontSize: "0.8rem",
               fontWeight: 600,
               borderRadius: "6px",
-              border: "1px solid #cbd5e1",
-              background: "#f8fafc",
-              color: "#334155",
+              border: "1px solid var(--border-card)",
+              background: "var(--surface-well)",
+              color: "var(--text-secondary)",
               cursor: "pointer",
             }}
           >
@@ -499,9 +500,9 @@ export default function SovereigntyStatusPanel({
           style={{
             marginBottom: "1rem",
             padding: "0.65rem 0.85rem",
-            background: "#fef2f2",
-            border: "1px solid #fecaca",
-            color: "#991b1b",
+            background: "rgba(239, 68, 68, 0.12)",
+            border: "1px solid rgba(239, 68, 68, 0.35)",
+            color: "var(--status-danger)",
             borderRadius: "6px",
             fontSize: "0.85rem",
           }}
@@ -520,8 +521,8 @@ export default function SovereigntyStatusPanel({
             justifyContent: "space-between",
             padding: "0.85rem 1rem",
             borderRadius: "8px",
-            background: isKeyCustodyFulfilled ? "#f0fdf4" : "#f8fafc",
-            border: `1px solid ${isKeyCustodyFulfilled ? "#bbf7d0" : "#e2e8f0"}`,
+            background: isKeyCustodyFulfilled ? "rgba(16, 185, 129, 0.08)" : "var(--surface-well)",
+            border: `1px solid ${isKeyCustodyFulfilled ? "rgba(16, 185, 129, 0.28)" : "var(--border-card)"}`,
             flexWrap: "wrap",
             gap: "0.5rem",
           }}
@@ -531,13 +532,13 @@ export default function SovereigntyStatusPanel({
               {isKeyCustodyFulfilled ? "🟢" : "⚪"}
             </span>
             <div>
-              <div style={{ fontWeight: 600, fontSize: "0.92rem", color: "#1e293b" }}>
+              <div style={{ fontWeight: 600, fontSize: "0.92rem", color: "var(--text-primary)" }}>
                 Key Custody & Hardware Air-Gap
               </div>
-              <div style={{ fontSize: "0.78rem", color: "#64748b", marginTop: "0.15rem" }}>
+              <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.15rem" }}>
                 {isKeyCustodyFulfilled ? (
                   <>
-                    Active: <code style={{ color: "#047857" }}>{truncateDid(diagnostics?.key_custody?.active_did || "")}</code> · Level 0 Anchor immutable
+                    Active: <code style={{ color: "var(--status-unlocked)" }}>{truncateDid(diagnostics?.key_custody?.active_did || "")}</code> · Level 0 Anchor immutable
                   </>
                 ) : (
                   "No sovereign identity generated yet · Root seed uninitialized"
@@ -552,8 +553,9 @@ export default function SovereigntyStatusPanel({
                 style={{
                   fontSize: "0.78rem",
                   fontWeight: 600,
-                  color: "#047857",
-                  background: "#dcfce7",
+                  color: "var(--status-unlocked)",
+                  background: "rgba(16, 185, 129, 0.18)",
+                  border: "1px solid rgba(16, 185, 129, 0.35)",
                   padding: "0.2rem 0.55rem",
                   borderRadius: "4px",
                 }}
@@ -589,8 +591,8 @@ export default function SovereigntyStatusPanel({
             justifyContent: "space-between",
             padding: "0.85rem 1rem",
             borderRadius: "8px",
-            background: isNostrFulfilled ? "#f0fdf4" : "#f8fafc",
-            border: `1px solid ${isNostrFulfilled ? "#bbf7d0" : "#e2e8f0"}`,
+            background: isNostrFulfilled ? "rgba(16, 185, 129, 0.08)" : "var(--surface-well)",
+            border: `1px solid ${isNostrFulfilled ? "rgba(16, 185, 129, 0.28)" : "var(--border-card)"}`,
             flexWrap: "wrap",
             gap: "0.5rem",
           }}
@@ -600,13 +602,13 @@ export default function SovereigntyStatusPanel({
               {isNostrFulfilled ? "🟢" : "⚪"}
             </span>
             <div>
-              <div style={{ fontWeight: 600, fontSize: "0.92rem", color: "#1e293b" }}>
+              <div style={{ fontWeight: 600, fontSize: "0.92rem", color: "var(--text-primary)" }}>
                 Local Ingress Relay (Nostr NIP-01)
               </div>
-              <div style={{ fontSize: "0.78rem", color: "#64748b", marginTop: "0.15rem" }}>
+              <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.15rem" }}>
                 {isNostrFulfilled ? (
                   <>
-                    Listening on <code style={{ color: "#047857" }}>127.0.0.1:9003</code> · SQLite Event Cache: {diagnostics?.local_ingress_relay?.events_count ?? 0} events
+                    Listening on <code style={{ color: "var(--status-unlocked)" }}>127.0.0.1:9003</code> · SQLite Event Cache: {diagnostics?.local_ingress_relay?.events_count ?? 0} events
                   </>
                 ) : (
                   "Offline · Timeline events and articles require loopback relay daemon"
@@ -621,8 +623,9 @@ export default function SovereigntyStatusPanel({
                 style={{
                   fontSize: "0.78rem",
                   fontWeight: 600,
-                  color: "#047857",
-                  background: "#dcfce7",
+                  color: "var(--status-unlocked)",
+                  background: "rgba(16, 185, 129, 0.18)",
+                  border: "1px solid rgba(16, 185, 129, 0.35)",
                   padding: "0.2rem 0.55rem",
                   borderRadius: "4px",
                 }}
@@ -658,8 +661,8 @@ export default function SovereigntyStatusPanel({
             justifyContent: "space-between",
             padding: "0.85rem 1rem",
             borderRadius: "8px",
-            background: isBlossomFulfilled ? "#f0fdf4" : "#f8fafc",
-            border: `1px solid ${isBlossomFulfilled ? "#bbf7d0" : "#e2e8f0"}`,
+            background: isBlossomFulfilled ? "rgba(16, 185, 129, 0.08)" : "var(--surface-well)",
+            border: `1px solid ${isBlossomFulfilled ? "rgba(16, 185, 129, 0.28)" : "var(--border-card)"}`,
             flexWrap: "wrap",
             gap: "0.5rem",
           }}
@@ -669,13 +672,13 @@ export default function SovereigntyStatusPanel({
               {isBlossomFulfilled ? "🟢" : "⚪"}
             </span>
             <div>
-              <div style={{ fontWeight: 600, fontSize: "0.92rem", color: "#1e293b" }}>
+              <div style={{ fontWeight: 600, fontSize: "0.92rem", color: "var(--text-primary)" }}>
                 Local Media Server (Blossom BUD-01 PDS)
               </div>
-              <div style={{ fontSize: "0.78rem", color: "#64748b", marginTop: "0.15rem" }}>
+              <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.15rem" }}>
                 {isBlossomFulfilled ? (
                   <>
-                    Listening on <code style={{ color: "#047857" }}>http://127.0.0.1:9002</code> · Stored Blobs: {diagnostics?.local_media_server?.blobs_count ?? 0}
+                    Listening on <code style={{ color: "var(--status-unlocked)" }}>http://127.0.0.1:9002</code> · Stored Blobs: {diagnostics?.local_media_server?.blobs_count ?? 0}
                   </>
                 ) : (
                   "Offline · Personal Data Store blob storage not bound to loopback"
@@ -690,8 +693,9 @@ export default function SovereigntyStatusPanel({
                 style={{
                   fontSize: "0.78rem",
                   fontWeight: 600,
-                  color: "#047857",
-                  background: "#dcfce7",
+                  color: "var(--status-unlocked)",
+                  background: "rgba(16, 185, 129, 0.18)",
+                  border: "1px solid rgba(16, 185, 129, 0.35)",
                   padding: "0.2rem 0.55rem",
                   borderRadius: "4px",
                 }}
@@ -724,8 +728,8 @@ export default function SovereigntyStatusPanel({
           style={{
             padding: "0.85rem 1rem",
             borderRadius: "8px",
-            background: isRelayMeshFulfilled ? "#f0fdf4" : "#f8fafc",
-            border: `1px solid ${isRelayMeshFulfilled ? "#bbf7d0" : "#e2e8f0"}`,
+            background: isRelayMeshFulfilled ? "rgba(16, 185, 129, 0.08)" : "var(--surface-well)",
+            border: `1px solid ${isRelayMeshFulfilled ? "rgba(16, 185, 129, 0.28)" : "var(--border-card)"}`,
           }}
         >
           <div
@@ -742,10 +746,10 @@ export default function SovereigntyStatusPanel({
                 {isRelayMeshFulfilled ? "🟢" : "⚪"}
               </span>
               <div>
-                <div style={{ fontWeight: 600, fontSize: "0.92rem", color: "#1e293b" }}>
+                <div style={{ fontWeight: 600, fontSize: "0.92rem", color: "var(--text-primary)" }}>
                   Relay Gossip Mesh (≥ 3 Independent Relays)
                 </div>
-                <div style={{ fontSize: "0.78rem", color: "#64748b", marginTop: "0.15rem" }}>
+                <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.15rem" }}>
                   {probingRelays
                     ? "Probing relay latencies…"
                     : `${connectedRelaysCount} of ${configuredRelays.length} configured relays active and responding`}
@@ -760,11 +764,11 @@ export default function SovereigntyStatusPanel({
                 style={{
                   fontSize: "0.78rem",
                   padding: "0.3rem 0.65rem",
-                  background: "#f1f5f9",
-                  border: "1px solid #cbd5e1",
+                  background: "var(--surface-well)",
+                  border: "1px solid var(--border-card)",
                   borderRadius: "6px",
                   cursor: "pointer",
-                  color: "#334155",
+                  color: "var(--text-secondary)",
                 }}
               >
                 {showAddRelay ? "Cancel" : "+ Add Relay"}
@@ -777,11 +781,11 @@ export default function SovereigntyStatusPanel({
                 style={{
                   fontSize: "0.78rem",
                   padding: "0.3rem 0.65rem",
-                  background: "#f1f5f9",
-                  border: "1px solid #cbd5e1",
+                  background: "var(--surface-well)",
+                  border: "1px solid var(--border-card)",
                   borderRadius: "6px",
                   cursor: "pointer",
-                  color: "#334155",
+                  color: "var(--text-secondary)",
                 }}
               >
                 {probingRelays ? "Testing…" : "⚡ Ping Mesh"}
@@ -795,9 +799,9 @@ export default function SovereigntyStatusPanel({
               style={{
                 marginTop: "0.75rem",
                 padding: "0.65rem",
-                background: "#ffffff",
+                background: "var(--surface-sunken)",
                 borderRadius: "6px",
-                border: "1px solid #cbd5e1",
+                border: "1px solid var(--border-card)",
                 display: "flex",
                 gap: "0.5rem",
               }}
@@ -812,7 +816,9 @@ export default function SovereigntyStatusPanel({
                   padding: "0.4rem 0.6rem",
                   fontSize: "0.82rem",
                   borderRadius: "4px",
-                  border: "1px solid #cbd5e1",
+                  border: "1px solid var(--border-card)",
+                  background: "var(--surface-card)",
+                  color: "var(--text-primary)",
                 }}
               />
               <button
@@ -822,7 +828,7 @@ export default function SovereigntyStatusPanel({
                 style={{
                   padding: "0.4rem 0.8rem",
                   fontSize: "0.8rem",
-                  background: "#2563eb",
+                  background: "var(--accent-peer-blue)",
                   color: "#ffffff",
                   border: "none",
                   borderRadius: "4px",
@@ -859,24 +865,24 @@ export default function SovereigntyStatusPanel({
                     padding: "0.25rem 0.55rem",
                     borderRadius: "6px",
                     background: isConnected
-                      ? "#dcfce7"
+                      ? "rgba(16, 185, 129, 0.15)"
                       : isConnecting
-                        ? "#fef3c7"
-                        : "#fee2e2",
+                        ? "rgba(245, 158, 11, 0.15)"
+                        : "rgba(239, 68, 68, 0.15)",
                     border: `1px solid ${
                       isConnected
-                        ? "#86efac"
+                        ? "rgba(16, 185, 129, 0.35)"
                         : isConnecting
-                          ? "#fde047"
-                          : "#fca5a5"
+                          ? "rgba(245, 158, 11, 0.35)"
+                          : "rgba(239, 68, 68, 0.35)"
                     }`,
                     fontSize: "0.75rem",
                     fontFamily: "monospace",
                     color: isConnected
-                      ? "#166534"
+                      ? "var(--status-unlocked)"
                       : isConnecting
-                        ? "#854d0e"
-                        : "#991b1b",
+                        ? "var(--status-locked)"
+                        : "var(--status-danger)",
                   }}
                 >
                   <span>{isConnected ? "●" : isConnecting ? "○" : "✕"}</span>
@@ -914,9 +920,9 @@ export default function SovereigntyStatusPanel({
                 style={{
                   fontSize: "0.75rem",
                   padding: "0.2rem 0.5rem",
-                  background: "#eff6ff",
-                  border: "1px solid #bfdbfe",
-                  color: "#1d4ed8",
+                  background: "rgba(37, 99, 235, 0.15)",
+                  border: "1px solid rgba(37, 99, 235, 0.35)",
+                  color: "var(--accent-peer-blue)",
                   borderRadius: "6px",
                   cursor: "pointer",
                 }}
@@ -935,8 +941,8 @@ export default function SovereigntyStatusPanel({
             justifyContent: "space-between",
             padding: "0.85rem 1rem",
             borderRadius: "8px",
-            background: isBackupFulfilled ? "#f0fdf4" : "#f8fafc",
-            border: `1px solid ${isBackupFulfilled ? "#bbf7d0" : "#e2e8f0"}`,
+            background: isBackupFulfilled ? "rgba(16, 185, 129, 0.08)" : "var(--surface-well)",
+            border: `1px solid ${isBackupFulfilled ? "rgba(16, 185, 129, 0.28)" : "var(--border-card)"}`,
             flexWrap: "wrap",
             gap: "0.5rem",
           }}
@@ -946,10 +952,10 @@ export default function SovereigntyStatusPanel({
               {isBackupFulfilled ? "🟢" : "⚪"}
             </span>
             <div>
-              <div style={{ fontWeight: 600, fontSize: "0.92rem", color: "#1e293b" }}>
+              <div style={{ fontWeight: 600, fontSize: "0.92rem", color: "var(--text-primary)" }}>
                 Encrypted Vault Backups (Freshness &lt; 30 Days)
               </div>
-              <div style={{ fontSize: "0.78rem", color: "#64748b", marginTop: "0.15rem" }}>
+              <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.15rem" }}>
                 {isBackupFulfilled ? (
                   diagnostics?.encrypted_backups?.days_since_backup === 0 ? (
                     "Backup exported today · Password-encrypted .iyoubackup archive"
@@ -972,9 +978,9 @@ export default function SovereigntyStatusPanel({
               style={{
                 fontSize: "0.8rem",
                 padding: "0.35rem 0.8rem",
-                background: isBackupFulfilled ? "#f1f5f9" : "#059669",
-                color: isBackupFulfilled ? "#334155" : "#ffffff",
-                border: isBackupFulfilled ? "1px solid #cbd5e1" : "none",
+                background: isBackupFulfilled ? "var(--surface-well)" : "var(--status-unlocked)",
+                color: isBackupFulfilled ? "var(--text-secondary)" : "#ffffff",
+                border: isBackupFulfilled ? "1px solid var(--border-card)" : "none",
                 borderRadius: "6px",
                 fontWeight: 600,
                 cursor: "pointer",
@@ -991,12 +997,12 @@ export default function SovereigntyStatusPanel({
         style={{
           marginTop: "1rem",
           paddingTop: "0.75rem",
-          borderTop: "1px solid #f1f5f9",
+          borderTop: "1px solid var(--border-subtle)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
           fontSize: "0.75rem",
-          color: "#94a3b8",
+          color: "var(--text-muted)",
           flexWrap: "wrap",
           gap: "0.5rem",
         }}
@@ -1015,7 +1021,7 @@ export default function SovereigntyStatusPanel({
           style={{
             position: "fixed",
             inset: 0,
-            backgroundColor: "rgba(15, 23, 42, 0.75)",
+            backgroundColor: "rgba(11, 15, 25, 0.75)",
             backdropFilter: "blur(4px)",
             display: "flex",
             alignItems: "center",
@@ -1026,13 +1032,14 @@ export default function SovereigntyStatusPanel({
         >
           <div
             style={{
-              background: "#ffffff",
+              background: "var(--surface-card)",
               borderRadius: "12px",
               width: "100%",
               maxWidth: "460px",
-              boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.2)",
-              border: "1px solid #e2e8f0",
+              boxShadow: "0 20px 25px -5px rgba(0, 0, 0, 0.4)",
+              border: "1px solid var(--border-card)",
               padding: "1.25rem",
+              color: "var(--text-primary)",
             }}
           >
             <div
@@ -1043,7 +1050,7 @@ export default function SovereigntyStatusPanel({
                 marginBottom: "0.85rem",
               }}
             >
-              <div style={{ fontWeight: 700, fontSize: "1.05rem", color: "#0f172a" }}>
+              <div style={{ fontWeight: 700, fontSize: "1.05rem", color: "var(--text-primary)" }}>
                 🔒 Export Sovereign Vault Backup
               </div>
               <button
@@ -1052,7 +1059,7 @@ export default function SovereigntyStatusPanel({
                 style={{
                   background: "transparent",
                   border: "none",
-                  color: "#64748b",
+                  color: "var(--text-muted)",
                   fontSize: "1.1rem",
                   cursor: "pointer",
                   boxShadow: "none",
@@ -1063,7 +1070,7 @@ export default function SovereigntyStatusPanel({
               </button>
             </div>
 
-            <div style={{ fontSize: "0.82rem", color: "#64748b", marginBottom: "1rem" }}>
+            <div style={{ fontSize: "0.82rem", color: "var(--text-muted)", marginBottom: "1rem" }}>
               Generates a password-encrypted <code>.iyoubackup</code> snapshot of all your local personas, contacts, and sovereign settings.
             </div>
 
@@ -1072,8 +1079,9 @@ export default function SovereigntyStatusPanel({
                 style={{
                   marginBottom: "0.85rem",
                   padding: "0.6rem 0.75rem",
-                  background: "#ecfdf5",
-                  color: "#065f46",
+                  background: "rgba(16, 185, 129, 0.12)",
+                  color: "var(--status-unlocked)",
+                  border: "1px solid rgba(16, 185, 129, 0.35)",
                   borderRadius: "6px",
                   fontSize: "0.82rem",
                   fontWeight: 600,
@@ -1088,8 +1096,9 @@ export default function SovereigntyStatusPanel({
                 style={{
                   marginBottom: "0.85rem",
                   padding: "0.6rem 0.75rem",
-                  background: "#fef2f2",
-                  color: "#991b1b",
+                  background: "rgba(239, 68, 68, 0.12)",
+                  color: "var(--status-danger)",
+                  border: "1px solid rgba(239, 68, 68, 0.35)",
                   borderRadius: "6px",
                   fontSize: "0.82rem",
                 }}
@@ -1104,7 +1113,7 @@ export default function SovereigntyStatusPanel({
                   display: "block",
                   fontSize: "0.8rem",
                   fontWeight: 600,
-                  color: "#334155",
+                  color: "var(--text-secondary)",
                   marginBottom: "0.25rem",
                 }}
               >
@@ -1119,7 +1128,9 @@ export default function SovereigntyStatusPanel({
                   width: "100%",
                   padding: "0.55rem 0.7rem",
                   borderRadius: "6px",
-                  border: "1px solid #cbd5e1",
+                  border: "1px solid var(--border-card)",
+                  background: "var(--surface-sunken)",
+                  color: "var(--text-primary)",
                   fontSize: "0.88rem",
                   boxSizing: "border-box",
                 }}
@@ -1132,7 +1143,7 @@ export default function SovereigntyStatusPanel({
                   display: "block",
                   fontSize: "0.8rem",
                   fontWeight: 600,
-                  color: "#334155",
+                  color: "var(--text-secondary)",
                   marginBottom: "0.25rem",
                 }}
               >
@@ -1147,7 +1158,9 @@ export default function SovereigntyStatusPanel({
                   width: "100%",
                   padding: "0.55rem 0.7rem",
                   borderRadius: "6px",
-                  border: "1px solid #cbd5e1",
+                  border: "1px solid var(--border-card)",
+                  background: "var(--surface-sunken)",
+                  color: "var(--text-primary)",
                   fontSize: "0.88rem",
                   boxSizing: "border-box",
                 }}
@@ -1162,9 +1175,9 @@ export default function SovereigntyStatusPanel({
                 style={{
                   padding: "0.45rem 0.9rem",
                   borderRadius: "6px",
-                  border: "1px solid #cbd5e1",
-                  background: "#f8fafc",
-                  color: "#475569",
+                  border: "1px solid var(--border-card)",
+                  background: "var(--surface-well)",
+                  color: "var(--text-secondary)",
                   cursor: "pointer",
                   fontSize: "0.85rem",
                 }}

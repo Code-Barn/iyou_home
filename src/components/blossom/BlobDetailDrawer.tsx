@@ -102,13 +102,14 @@ export default function BlobDetailDrawer({
         right: 0,
         bottom: 0,
         width: "min(460px, 92vw)",
-        background: "#ffffff",
-        borderLeft: "1px solid #e5e7eb",
-        boxShadow: "-8px 0 24px rgba(0,0,0,0.12)",
+        background: "var(--surface-card)",
+        borderLeft: "1px solid var(--border-card)",
+        boxShadow: "-8px 0 24px rgba(0,0,0,0.35)",
         zIndex: 150,
         display: "flex",
         flexDirection: "column",
         animation: "slide-in-right 0.18s ease-out",
+        color: "var(--text-primary)",
       }}
     >
       <div
@@ -117,12 +118,12 @@ export default function BlobDetailDrawer({
           alignItems: "center",
           justifyContent: "space-between",
           padding: "1rem 1.25rem",
-          borderBottom: "1px solid #e5e7eb",
+          borderBottom: "1px solid var(--border-card)",
         }}
       >
         <div>
-          <div style={{ fontWeight: 700, fontSize: "1rem" }}>Blob Details</div>
-          <div style={{ fontSize: "0.75rem", color: "#6b7280" }}>
+          <div style={{ fontWeight: 700, fontSize: "1rem", color: "var(--text-primary)" }}>Blob Details</div>
+          <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
             {categoryLabel(category)} · {formatFileSize(blob.size_bytes)} ·{" "}
             {formatTimestamp(blob.created_at)}
           </div>
@@ -144,12 +145,12 @@ export default function BlobDetailDrawer({
           style={{
             height: "220px",
             borderRadius: "8px",
-            border: "1px solid #e5e7eb",
+            border: "1px solid var(--border-card)",
             overflow: "hidden",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            background: "#f9fafb",
+            background: "var(--surface-sunken)",
             marginBottom: "1rem",
           }}
         >
@@ -179,11 +180,11 @@ export default function BlobDetailDrawer({
                   fontFamily: "monospace",
                   fontSize: "0.72rem",
                   wordBreak: "break-all",
-                  background: "#f9fafb",
-                  border: "1px solid #e5e7eb",
+                  background: "var(--surface-sunken)",
+                  border: "1px solid var(--border-card)",
                   borderRadius: "6px",
                   padding: "0.4rem 0.5rem",
-                  color: "#374151",
+                  color: "var(--text-mono)",
                 }}
               >
                 {blob.sha256}
@@ -192,7 +193,7 @@ export default function BlobDetailDrawer({
                 {copied === "sha" ? "✓ Copied" : "📋"}
               </button>
             </div>
-            <div style={{ fontSize: "0.68rem", color: "#9ca3af", marginTop: "0.2rem" }}>
+            <div style={{ fontSize: "0.68rem", color: "var(--text-muted)", marginTop: "0.2rem" }}>
               {truncateHash(blob.sha256, 24, 12)}
             </div>
           </div>
@@ -206,11 +207,11 @@ export default function BlobDetailDrawer({
                   fontFamily: "monospace",
                   fontSize: "0.72rem",
                   wordBreak: "break-all",
-                  background: "#f9fafb",
-                  border: "1px solid #e5e7eb",
+                  background: "var(--surface-sunken)",
+                  border: "1px solid var(--border-card)",
                   borderRadius: "6px",
                   padding: "0.4rem 0.5rem",
-                  color: "#374151",
+                  color: "var(--text-mono)",
                 }}
               >
                 {loopbackUrl}
@@ -252,7 +253,7 @@ export default function BlobDetailDrawer({
         }}
       >
         {confirmDelete && (
-          <span style={{ fontSize: "0.75rem", color: "#b91c1c" }}>
+          <span style={{ fontSize: "0.75rem", color: "var(--status-danger)" }}>
             Permanently delete this blob from disk?
           </span>
         )}
@@ -261,12 +262,15 @@ export default function BlobDetailDrawer({
           onClick={handleDelete}
           disabled={deleting}
           style={{
-            background: confirmDelete ? "#dc2626" : "#fff1f2",
-            border: "1px solid #fecaca",
-            color: confirmDelete ? "white" : "#b91c1c",
+            background: confirmDelete ? "var(--status-danger)" : "rgba(239, 68, 68, 0.12)",
+            border: "1px solid rgba(239, 68, 68, 0.35)",
+            color: confirmDelete ? "white" : "var(--status-danger)",
             fontWeight: 600,
             fontSize: "0.8rem",
             opacity: deleting ? 0.6 : 1,
+            borderRadius: "6px",
+            padding: "0.4rem 0.8rem",
+            cursor: deleting ? "not-allowed" : "pointer",
           }}
         >
           {deleting
@@ -285,14 +289,15 @@ const labelStyle: React.CSSProperties = {
   fontWeight: 600,
   textTransform: "uppercase",
   letterSpacing: "0.5px",
-  color: "#6b7280",
+  color: "var(--text-muted)",
 };
 
 const copyBtnStyle: React.CSSProperties = {
   padding: "0.3rem 0.6rem",
   fontSize: "0.75rem",
-  background: "#f3f4f6",
-  border: "1px solid #d1d5db",
+  background: "var(--surface-subtle)",
+  border: "1px solid var(--border-card)",
+  color: "var(--text-secondary)",
   borderRadius: "6px",
   cursor: "pointer",
   whiteSpace: "nowrap",
@@ -303,5 +308,5 @@ const metaRowStyle: React.CSSProperties = {
   alignItems: "center",
   justifyContent: "space-between",
   padding: "0.35rem 0",
-  borderBottom: "1px solid #f3f4f6",
+  borderBottom: "1px solid var(--border-subtle)",
 };
