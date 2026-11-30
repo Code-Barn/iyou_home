@@ -303,14 +303,14 @@ export default function DependentsManager() {
             marginTop: "1rem",
             padding: "1.5rem",
             textAlign: "center",
-            background: "var(--color-bg-secondary, #f8fafc)",
-            border: "1px dashed var(--color-border, #cbd5e1)",
+            background: "var(--surface-well)",
+            border: "1px dashed var(--border-card)",
             borderRadius: "8px",
-            color: "var(--color-text-secondary, #64748b)",
+            color: "var(--text-muted)",
           }}
         >
           <div style={{ fontSize: "1.75rem", marginBottom: "0.5rem" }}>{"\uD83D\uDC6A"}</div>
-          <div style={{ fontWeight: 600, fontSize: "0.95rem", color: "var(--color-text, #0f172a)" }}>
+          <div style={{ fontWeight: 600, fontSize: "0.95rem", color: "var(--text-primary)" }}>
             No saved dependent accounts found
           </div>
           <p style={{ margin: "0.35rem auto 0 auto", maxWidth: 450, fontSize: "0.82rem" }}>

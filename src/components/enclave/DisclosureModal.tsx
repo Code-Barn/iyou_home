@@ -19,6 +19,7 @@ import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Profile, PeerContact } from "../../lib/types";
+import { useSimpleMode } from "../../context/SimpleModeContext";
 
 interface DisclosureModalProps {
   isOpen: boolean;
@@ -132,12 +133,19 @@ export default function DisclosureModal({
   contacts,
   onRefresh,
 }: DisclosureModalProps) {
+  const { simpleMode } = useSimpleMode();
   const [activeTab, setActiveTab] = useState<"generate" | "import">("generate");
+
+  // Guard: Level 0 Master Root Anchor must NEVER be exposed or used for signing
+  const signableProfiles = profiles.filter(
+    (p) => p.level >= 1 && p.derivation_index >= 1,
+  );
 
   // Tab 1 (Generate) State
   const defaultProfile =
-    profiles.find((p) => p.level === 1 || p.derivation_index === 1) ||
-    profiles[0];
+    signableProfiles.find((p) => p.level === 1 || p.derivation_index === 1) ||
+    signableProfiles[0] ||
+    null;
   const [signingProfileId, setSigningProfileId] = useState<string>(
     defaultProfile?.profile_id || "",
   );
@@ -240,15 +248,15 @@ export default function DisclosureModal({
   const [importSuccess, setImportSuccess] = useState<PeerContact | null>(null);
 
   useEffect(() => {
-    if (!signingProfileId && profiles.length > 0) {
+    if (!signingProfileId && signableProfiles.length > 0) {
       const preferred =
-        profiles.find((p) => p.level === 1 || p.derivation_index === 1) ||
-        profiles[0];
+        signableProfiles.find((p) => p.level === 1 || p.derivation_index === 1) ||
+        signableProfiles[0];
       if (preferred) {
         setSigningProfileId(preferred.profile_id);
       }
     }
-  }, [profiles, signingProfileId]);
+  }, [signableProfiles, signingProfileId]);
 
   if (!isOpen) return null;
 
@@ -310,9 +318,18 @@ export default function DisclosureModal({
       }));
 
     const selectedProfile =
-      profiles.find((p) => p.profile_id === signingProfileId) ||
-      profiles.find((p) => p.level === 1 || p.derivation_index === 1) ||
-      profiles[0];
+      signableProfiles.find((p) => p.profile_id === signingProfileId) ||
+      signableProfiles.find((p) => p.level === 1 || p.derivation_index === 1) ||
+      signableProfiles[0] ||
+      null;
+
+    if (!selectedProfile) {
+      setGenerateError(
+        "Cannot issue card: a Level 1+ persona is required. Master Root Anchor (Level 0) cannot sign peer disclosures."
+      );
+      setIsGenerating(false);
+      return;
+    }
     const name =
       displayName.trim() || selectedProfile?.profile_name || "Sovereign Peer";
 
@@ -380,7 +397,14 @@ export default function DisclosureModal({
       <div
         className="modal-content"
         onClick={(e) => e.stopPropagation()}
-        style={{ maxWidth: "720px", width: "95%" }}
+        style={{
+          maxWidth: "720px",
+          width: "95%",
+          background: "var(--surface-card)",
+          border: "1px solid var(--border-card)",
+          borderRadius: "12px",
+          color: "var(--text-primary)",
+        }}
       >
         <div
           style={{
@@ -388,13 +412,13 @@ export default function DisclosureModal({
             justifyContent: "space-between",
             alignItems: "center",
             marginBottom: "1rem",
-            borderBottom: "1px solid #e5e7eb",
+            borderBottom: "1px solid var(--border-card)",
             paddingBottom: "0.75rem",
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
             <span style={{ fontSize: "1.4rem" }}>🪪</span>
-            <h3 style={{ margin: 0 }}>Selective Disclosure Cards</h3>
+            <h3 style={{ margin: 0, color: "var(--text-primary)" }}>Selective Disclosure Cards</h3>
           </div>
           <button
             type="button"
@@ -405,6 +429,7 @@ export default function DisclosureModal({
               boxShadow: "none",
               fontSize: "1.2rem",
               cursor: "pointer",
+              color: "var(--text-muted)",
               padding: "0.2rem 0.5rem",
             }}
           >
@@ -418,7 +443,7 @@ export default function DisclosureModal({
             display: "flex",
             gap: "0.5rem",
             marginBottom: "1.25rem",
-            borderBottom: "2px solid #e5e7eb",
+            borderBottom: "1px solid var(--border-card)",
             paddingBottom: "0.5rem",
           }}
         >
@@ -430,12 +455,13 @@ export default function DisclosureModal({
             }}
             style={{
               padding: "0.5rem 1rem",
-              background: activeTab === "generate" ? "#7c3aed" : "#f3f4f6",
-              color: activeTab === "generate" ? "white" : "#374151",
-              border: "none",
+              background: activeTab === "generate" ? "var(--pill-active-bg)" : "var(--surface-subtle)",
+              color: activeTab === "generate" ? "var(--pill-active-fg)" : "var(--text-secondary)",
+              border: "1px solid " + (activeTab === "generate" ? "var(--accent-violet)" : "var(--border-card)"),
               borderRadius: "6px",
               fontWeight: 600,
               fontSize: "0.85rem",
+              cursor: "pointer",
             }}
           >
             Generate Disclosure Card
@@ -448,12 +474,13 @@ export default function DisclosureModal({
             }}
             style={{
               padding: "0.5rem 1rem",
-              background: activeTab === "import" ? "#7c3aed" : "#f3f4f6",
-              color: activeTab === "import" ? "white" : "#374151",
-              border: "none",
+              background: activeTab === "import" ? "var(--pill-active-bg)" : "var(--surface-subtle)",
+              color: activeTab === "import" ? "var(--pill-active-fg)" : "var(--text-secondary)",
+              border: "1px solid " + (activeTab === "import" ? "var(--accent-violet)" : "var(--border-card)"),
               borderRadius: "6px",
               fontWeight: 600,
               fontSize: "0.85rem",
+              cursor: "pointer",
             }}
           >
             Import Peer Card
@@ -463,7 +490,7 @@ export default function DisclosureModal({
         {/* TAB 1: GENERATE */}
         {activeTab === "generate" && (
           <div>
-            <p style={{ fontSize: "0.85rem", color: "#4b5563", marginTop: 0 }}>
+            <p style={{ fontSize: "0.85rem", color: "var(--text-muted)", marginTop: 0 }}>
               Issue a cryptographically signed Verifiable Attestation Card to
               introduce yourself to a peer and selectively disclose aliases and
               burner keys.
@@ -471,297 +498,352 @@ export default function DisclosureModal({
 
             {generateError && <div className="error-message">{generateError}</div>}
 
-            <form onSubmit={handleGenerateCard}>
+            {signableProfiles.length === 0 ? (
               <div
                 style={{
-                  display: "grid",
-                  gridTemplateColumns: "1fr 1fr",
-                  gap: "1rem",
-                  marginBottom: "1rem",
+                  padding: "1.25rem",
+                  background: "var(--surface-subtle)",
+                  borderRadius: "8px",
+                  border: "1px dashed var(--border-card)",
+                  color: "var(--text-muted)",
+                  textAlign: "center",
                 }}
               >
-                <div className="form-group" style={{ margin: 0 }}>
-                  <label>Signing Profile</label>
-                  <select
-                    value={signingProfileId}
-                    onChange={(e) => {
-                      setSigningProfileId(e.target.value);
-                      const p = profiles.find(
-                        (prof) => prof.profile_id === e.target.value,
-                      );
-                      if (p && !displayName) {
-                        setDisplayName(p.profile_name);
-                      }
-                    }}
-                    style={{
-                      padding: "0.6rem",
-                      borderRadius: "4px",
-                      border: "1px solid #ccc",
-                      fontSize: "0.9rem",
-                    }}
-                  >
-                    {profiles.map((p) => (
-                      <option key={p.profile_id} value={p.profile_id}>
-                        {p.profile_name} (Level {p.level}, Index #{p.derivation_index})
-                      </option>
-                    ))}
-                  </select>
+                <div style={{ fontSize: "1.5rem", marginBottom: "0.4rem" }}>🛡️</div>
+                <div style={{ color: "var(--text-primary)", fontWeight: 600 }}>
+                  No Signable Personas Available
                 </div>
-
-                <div className="form-group" style={{ margin: 0 }}>
-                  <label>Disclosure Tier</label>
-                  <select
-                    value={selectedTier}
-                    onChange={(e) => setSelectedTier(e.target.value)}
-                    style={{
-                      padding: "0.6rem",
-                      borderRadius: "4px",
-                      border: "1px solid #ccc",
-                      fontSize: "0.9rem",
-                    }}
-                  >
-                    <option value="Tier 0 Inner Circle">
-                      Tier 0: Inner Circle (Sanctum)
-                    </option>
-                    <option value="Tier 0.5 Trusted Alliance">
-                      Tier 0.5: Trusted Alliance
-                    </option>
-                  </select>
-                </div>
+                <p style={{ fontSize: "0.82rem", margin: "0.4rem 0 0 0" }}>
+                  The Master Root Anchor (Level 0) cannot be used to sign peer disclosures.
+                  Create a Primary Persona (Level 1) or Disposable Profile to issue attestation cards.
+                </p>
               </div>
-
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "1fr 1fr",
-                  gap: "1rem",
-                  marginBottom: "1rem",
-                }}
-              >
-                <div className="form-group" style={{ margin: 0 }}>
-                  <label>Display Name to Disclose</label>
-                  <input
-                    type="text"
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    placeholder="e.g. Alice (Lead Anon)"
-                  />
-                </div>
-
-                <div className="form-group" style={{ margin: 0 }}>
-                  <label>Target Peer DID (Optional)</label>
-                  <input
-                    type="text"
-                    value={targetPeerDid}
-                    onChange={(e) => setTargetPeerDid(e.target.value)}
-                    placeholder="did:key:z6MkTargetPeer... or blank"
-                    list="contacts-list"
-                  />
-                  <datalist id="contacts-list">
-                    {contacts.map((c) => (
-                      <option key={c.peer_id} value={c.peer_id}>
-                        {c.display_name}
-                      </option>
-                    ))}
-                  </datalist>
-                </div>
-              </div>
-
-              {/* Personas & Aliases Checkboxes */}
-              <div className="form-group" style={{ marginBottom: "1rem" }}>
-                <label>
-                  Select Identities & Aliases to Include in this Disclosure:
-                </label>
+            ) : (
+              <form onSubmit={handleGenerateCard}>
                 <div
                   style={{
-                    background: "#f9fafb",
-                    padding: "0.75rem",
-                    borderRadius: "6px",
-                    border: "1px solid #e5e7eb",
-                    maxHeight: "180px",
-                    overflowY: "auto",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "0.5rem",
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: "1rem",
+                    marginBottom: "1rem",
                   }}
                 >
-                  {profiles.map((p) => {
-                    const isChecked = selectedPersonaAliases.includes(p.did);
-                    return (
-                      <label
-                        key={p.profile_id}
-                        style={{
-                          display: "flex",
-                          alignItems: "flex-start",
-                          gap: "0.5rem",
-                          fontSize: "0.85rem",
-                          cursor: "pointer",
-                          padding: "0.3rem",
-                          borderRadius: "4px",
-                          background: isChecked ? "#ede9fe" : "transparent",
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => handleTogglePersonaAlias(p.did)}
-                          style={{ marginTop: "0.2rem" }}
-                        />
-                        <div>
-                          <strong>{p.profile_name}</strong>{" "}
-                          <span style={{ color: "#6b7280", fontSize: "0.75rem" }}>
-                            (Level {p.level}, #{p.derivation_index})
-                          </span>
-                          <div
-                            style={{
-                              fontFamily: "monospace",
-                              fontSize: "0.75rem",
-                              color: "#4b5563",
-                              wordBreak: "break-all",
-                            }}
-                          >
-                            DID: {p.did}
-                          </div>
-                          {p.nostr_pubkey_hex && (
-                            <div
-                              style={{
-                                fontFamily: "monospace",
-                                fontSize: "0.7rem",
-                                color: "#6b7280",
-                              }}
-                            >
-                              Nostr Hex: {p.nostr_pubkey_hex.slice(0, 24)}...
-                            </div>
-                          )}
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
+                  <div className="form-group" style={{ margin: 0 }}>
+                    <label style={{ color: "var(--text-secondary)" }}>Signing Profile</label>
+                    <select
+                      value={signingProfileId}
+                      onChange={(e) => {
+                        setSigningProfileId(e.target.value);
+                        const p = signableProfiles.find(
+                          (prof) => prof.profile_id === e.target.value,
+                        );
+                        if (p && !displayName) {
+                          setDisplayName(p.profile_name);
+                        }
+                      }}
+                      style={{
+                        padding: "0.6rem",
+                        borderRadius: "6px",
+                        background: "var(--surface-sunken)",
+                        border: "1px solid var(--border-card)",
+                        color: "var(--text-primary)",
+                        fontSize: "0.88rem",
+                      }}
+                    >
+                      {signableProfiles.map((p) => (
+                        <option key={p.profile_id} value={p.profile_id}>
+                          {p.profile_name}{" "}
+                          {simpleMode
+                            ? p.level === 1
+                              ? "(Main Profile)"
+                              : "(Disposable Profile)"
+                            : `(Level ${p.level}, Index #${p.derivation_index})`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-              <div className="form-group" style={{ marginBottom: "1.25rem" }}>
-                <label>
-                  Email Ownership Claims to Disclose (optional)
-                </label>
+                  <div className="form-group" style={{ margin: 0 }}>
+                    <label style={{ color: "var(--text-secondary)" }}>Disclosure Tier</label>
+                    <select
+                      value={selectedTier}
+                      onChange={(e) => setSelectedTier(e.target.value)}
+                      style={{
+                        padding: "0.6rem",
+                        borderRadius: "6px",
+                        background: "var(--surface-sunken)",
+                        border: "1px solid var(--border-card)",
+                        color: "var(--text-primary)",
+                        fontSize: "0.88rem",
+                      }}
+                    >
+                      <option value="Tier 0 Inner Circle">
+                        Tier 0: Inner Circle (Sanctum)
+                      </option>
+                      <option value="Tier 0.5 Trusted Alliance">
+                        Tier 0.5: Trusted Alliance
+                      </option>
+                    </select>
+                  </div>
+                </div>
+
                 <div
-                  className="email-ownership-selector"
                   style={{
-                    background: "#f9fafb",
-                    padding: "0.75rem",
-                    borderRadius: "6px",
-                    border: "1px solid #e5e7eb",
-                    maxHeight: "180px",
-                    overflowY: "auto",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "0.5rem",
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: "1rem",
+                    marginBottom: "1rem",
                   }}
                 >
-                  {emailOptions.length === 0 ? (
-                    <span style={{ fontSize: "0.8rem", color: "#6b7280" }}>
-                      No EmailOwnershipCredentials stored for this persona.
-                    </span>
-                  ) : (
-                    emailOptions.map((opt) => {
-                      const isChecked = selectedEmailVcIds.includes(opt.vc_id);
+                  <div className="form-group" style={{ margin: 0 }}>
+                    <label style={{ color: "var(--text-secondary)" }}>Display Name to Disclose</label>
+                    <input
+                      type="text"
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      placeholder="e.g. Alice (Lead Anon)"
+                      style={{
+                        background: "var(--surface-sunken)",
+                        border: "1px solid var(--border-card)",
+                        color: "var(--text-primary)",
+                      }}
+                    />
+                  </div>
+
+                  <div className="form-group" style={{ margin: 0 }}>
+                    <label style={{ color: "var(--text-secondary)" }}>Target Peer DID (Optional)</label>
+                    <input
+                      type="text"
+                      value={targetPeerDid}
+                      onChange={(e) => setTargetPeerDid(e.target.value)}
+                      placeholder="did:key:z6MkTargetPeer... or blank"
+                      list="contacts-list"
+                      style={{
+                        background: "var(--surface-sunken)",
+                        border: "1px solid var(--border-card)",
+                        color: "var(--text-primary)",
+                      }}
+                    />
+                    <datalist id="contacts-list">
+                      {contacts.map((c) => (
+                        <option key={c.peer_id} value={c.peer_id}>
+                          {c.display_name}
+                        </option>
+                      ))}
+                    </datalist>
+                  </div>
+                </div>
+
+                {/* Personas & Aliases Checkboxes (Level 0 Strictly Excluded) */}
+                <div className="form-group" style={{ marginBottom: "1rem" }}>
+                  <label style={{ color: "var(--text-secondary)" }}>
+                    Select Identities & Aliases to Include in this Disclosure:
+                  </label>
+                  <div
+                    style={{
+                      background: "var(--surface-sunken)",
+                      padding: "0.75rem",
+                      borderRadius: "6px",
+                      border: "1px solid var(--border-card)",
+                      maxHeight: "180px",
+                      overflowY: "auto",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "0.5rem",
+                    }}
+                  >
+                    {signableProfiles.map((p) => {
+                      const isChecked = selectedPersonaAliases.includes(p.did);
                       return (
                         <label
-                          key={opt.vc_id}
-                          data-testid="email-credential-option"
+                          key={p.profile_id}
                           style={{
                             display: "flex",
                             alignItems: "flex-start",
                             gap: "0.5rem",
                             fontSize: "0.85rem",
                             cursor: "pointer",
-                            padding: "0.3rem",
+                            padding: "0.35rem 0.5rem",
                             borderRadius: "4px",
-                            background: isChecked ? "#ede9fe" : "transparent",
+                            background: isChecked ? "rgba(124, 58, 237, 0.18)" : "transparent",
+                            color: "var(--text-primary)",
                           }}
                         >
                           <input
                             type="checkbox"
                             checked={isChecked}
-                            onChange={() => handleToggleEmailCredential(opt.vc_id)}
+                            onChange={() => handleTogglePersonaAlias(p.did)}
                             style={{ marginTop: "0.2rem" }}
                           />
                           <div>
-                            <strong data-testid={`disclosure-email-option-${opt.vc_id}`}>
-                              {opt.email ?? "— email not disclosed —"}
-                            </strong>{" "}
-                            <span style={{ color: "#6b7280", fontSize: "0.75rem" }}>
-                              ({opt.email_type})
+                            <strong>{p.profile_name}</strong>{" "}
+                            <span style={{ color: "var(--text-muted)", fontSize: "0.75rem" }}>
+                              {simpleMode
+                                ? p.level === 1
+                                  ? "(Main Profile)"
+                                  : "(Disposable Profile)"
+                                : `(Level ${p.level}, #${p.derivation_index})`}
                             </span>
-                            {opt.verified_at && (
+                            {!simpleMode && (
                               <div
                                 style={{
-                                  fontSize: "0.7rem",
-                                  color: "#6b7280",
+                                  fontFamily: "monospace",
+                                  fontSize: "0.75rem",
+                                  color: "var(--text-mono)",
+                                  wordBreak: "break-all",
                                 }}
                               >
-                                Verified: {opt.verified_at}
+                                DID: {p.did}
+                              </div>
+                            )}
+                            {!simpleMode && p.nostr_pubkey_hex && (
+                              <div
+                                style={{
+                                  fontFamily: "monospace",
+                                  fontSize: "0.7rem",
+                                  color: "var(--text-muted)",
+                                }}
+                              >
+                                Nostr Hex: {p.nostr_pubkey_hex.slice(0, 24)}...
                               </div>
                             )}
                           </div>
                         </label>
                       );
-                    })
+                    })}
+                  </div>
+                </div>
+
+                <div className="form-group" style={{ marginBottom: "1.25rem" }}>
+                  <label style={{ color: "var(--text-secondary)" }}>
+                    Email Ownership Claims to Disclose (optional)
+                  </label>
+                  <div
+                    className="email-ownership-selector"
+                    style={{
+                      background: "var(--surface-sunken)",
+                      padding: "0.75rem",
+                      borderRadius: "6px",
+                      border: "1px solid var(--border-card)",
+                      maxHeight: "180px",
+                      overflowY: "auto",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "0.5rem",
+                    }}
+                  >
+                    {emailOptions.length === 0 ? (
+                      <span style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                        No EmailOwnershipCredentials stored for this persona.
+                      </span>
+                    ) : (
+                      emailOptions.map((opt) => {
+                        const isChecked = selectedEmailVcIds.includes(opt.vc_id);
+                        return (
+                          <label
+                            key={opt.vc_id}
+                            data-testid="email-credential-option"
+                            style={{
+                              display: "flex",
+                              alignItems: "flex-start",
+                              gap: "0.5rem",
+                              fontSize: "0.85rem",
+                              cursor: "pointer",
+                              padding: "0.35rem 0.5rem",
+                              borderRadius: "4px",
+                              background: isChecked ? "rgba(124, 58, 237, 0.18)" : "transparent",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => handleToggleEmailCredential(opt.vc_id)}
+                              style={{ marginTop: "0.2rem" }}
+                            />
+                            <div>
+                              <strong data-testid={`disclosure-email-option-${opt.vc_id}`}>
+                                {opt.email ?? "— email not disclosed —"}
+                              </strong>{" "}
+                              <span style={{ color: "var(--text-muted)", fontSize: "0.75rem" }}>
+                                ({opt.email_type})
+                              </span>
+                              {opt.verified_at && (
+                                <div
+                                  style={{
+                                    fontSize: "0.7rem",
+                                    color: "var(--text-muted)",
+                                  }}
+                                >
+                                  Verified: {opt.verified_at}
+                                </div>
+                              )}
+                            </div>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                  {targetTrustLevel ? (
+                    <p
+                      className="muted"
+                      style={{ fontSize: "0.75rem", marginTop: "0.35rem", color: "var(--text-muted)" }}
+                    >
+                      Defaults applied for {String(targetTrustLevel)}. You can toggle
+                      any claim before signing.
+                    </p>
+                  ) : (
+                    <p
+                      className="muted"
+                      style={{ fontSize: "0.75rem", marginTop: "0.35rem", color: "var(--text-muted)" }}
+                    >
+                      Select a known contact to apply trust-tier defaults, or
+                      toggle claims manually.
+                    </p>
                   )}
                 </div>
-                {targetTrustLevel ? (
-                  <p
-                    className="muted"
-                    style={{ fontSize: "0.75rem", marginTop: "0.35rem" }}
-                  >
-                    Defaults applied for {String(targetTrustLevel)}. You can toggle
-                    any claim before signing.
-                  </p>
-                ) : (
-                  <p
-                    className="muted"
-                    style={{ fontSize: "0.75rem", marginTop: "0.35rem" }}
-                  >
-                    Select a known contact to apply trust-tier defaults, or
-                    toggle claims manually.
-                  </p>
-                )}
-              </div>
 
-              <div className="form-group" style={{ marginBottom: "1.25rem" }}>
-                <label>Additional Custom Aliases / Nostr Pubkeys (optional)</label>
-                <textarea
-                  value={additionalAliases}
-                  onChange={(e) => setAdditionalAliases(e.target.value)}
-                  placeholder="one_alias_per_line or comma separated"
-                  rows={2}
-                />
-              </div>
+                <div className="form-group" style={{ marginBottom: "1.25rem" }}>
+                  <label style={{ color: "var(--text-secondary)" }}>Additional Custom Aliases / Nostr Pubkeys (optional)</label>
+                  <textarea
+                    value={additionalAliases}
+                    onChange={(e) => setAdditionalAliases(e.target.value)}
+                    placeholder="one_alias_per_line or comma separated"
+                    rows={2}
+                    style={{
+                      background: "var(--surface-sunken)",
+                      border: "1px solid var(--border-card)",
+                      color: "var(--text-mono)",
+                    }}
+                  />
+                </div>
 
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "flex-end",
-                  gap: "0.75rem",
-                }}
-              >
-                <button
-                  type="submit"
-                  disabled={isGenerating}
+                <div
                   style={{
-                    padding: "0.6rem 1.25rem",
-                    background: "#7c3aed",
-                    color: "white",
-                    border: "none",
-                    borderRadius: "6px",
-                    fontWeight: 600,
-                    cursor: "pointer",
+                    display: "flex",
+                    justifyContent: "flex-end",
+                    gap: "0.75rem",
                   }}
                 >
-                  {isGenerating ? "Signing Attestation..." : "Generate Signed Card"}
-                </button>
-              </div>
-            </form>
+                  <button
+                    type="submit"
+                    disabled={isGenerating}
+                    style={{
+                      padding: "0.6rem 1.25rem",
+                      background: "var(--accent-violet)",
+                      color: "white",
+                      border: "none",
+                      borderRadius: "6px",
+                      fontWeight: 600,
+                      cursor: isGenerating ? "not-allowed" : "pointer",
+                      opacity: isGenerating ? 0.6 : 1,
+                    }}
+                  >
+                    {isGenerating ? "Signing Attestation..." : "Generate Signed Card"}
+                  </button>
+                </div>
+              </form>
+            )}
 
             {/* Generated Output */}
             {generatedCardJson && (
@@ -784,7 +866,7 @@ export default function DisclosureModal({
                     gap: "0.5rem",
                   }}
                 >
-                  <strong style={{ color: "#065f46" }}>
+                  <strong style={{ color: "var(--status-unlocked)" }}>
                     ✓ Signed Attestation Card Payload Ready
                   </strong>
                   <div style={{ display: "flex", gap: "0.5rem" }}>
@@ -794,8 +876,11 @@ export default function DisclosureModal({
                       style={{
                         padding: "0.3rem 0.75rem",
                         fontSize: "0.8rem",
-                        background: "#f3f4f6",
-                        border: "1px solid #d1d5db",
+                        background: "var(--surface-subtle)",
+                        border: "1px solid var(--border-card)",
+                        color: "var(--text-primary)",
+                        borderRadius: "4px",
+                        cursor: "pointer",
                       }}
                     >
                       💾 Download JSON
@@ -806,9 +891,12 @@ export default function DisclosureModal({
                       style={{
                         padding: "0.3rem 0.75rem",
                         fontSize: "0.8rem",
-                        background: "#059669",
+                        background: "var(--status-unlocked)",
                         color: "white",
                         border: "none",
+                        borderRadius: "4px",
+                        cursor: "pointer",
+                        fontWeight: 600,
                       }}
                     >
                       {copySuccess ? "✓ Copied!" : "📋 Copy Payload"}
@@ -818,7 +906,13 @@ export default function DisclosureModal({
 
                 <pre
                   className="json-display"
-                  style={{ maxHeight: "250px", fontSize: "0.8rem" }}
+                  style={{
+                    maxHeight: "250px",
+                    fontSize: "0.8rem",
+                    background: "var(--surface-sunken)",
+                    border: "1px solid var(--border-card)",
+                    color: "var(--text-mono)",
+                  }}
                 >
                   {generatedCardJson}
                 </pre>
@@ -830,7 +924,7 @@ export default function DisclosureModal({
         {/* TAB 2: IMPORT */}
         {activeTab === "import" && (
           <div>
-            <p style={{ fontSize: "0.85rem", color: "#4b5563", marginTop: 0 }}>
+            <p style={{ fontSize: "0.85rem", color: "var(--text-muted)", marginTop: 0 }}>
               Import and cryptographically verify a Selective Disclosure Card
               payload received from a trusted peer to bind their identities and
               aliases in your Contact Enclave.
@@ -841,12 +935,12 @@ export default function DisclosureModal({
             {importSuccess && (
               <div
                 style={{
-                  background: "#e6f4ea",
-                  color: "#137333",
+                  background: "rgba(16, 185, 129, 0.12)",
+                  color: "var(--status-unlocked)",
                   padding: "0.85rem 1rem",
                   borderRadius: "6px",
                   marginBottom: "1rem",
-                  border: "1px solid #ceead6",
+                  border: "1px solid rgba(16, 185, 129, 0.35)",
                   fontSize: "0.9rem",
                 }}
               >
@@ -862,14 +956,20 @@ export default function DisclosureModal({
 
             <form onSubmit={handleImportCard}>
               <div className="form-group">
-                <label>Peer's JSON Disclosure Card Payload</label>
+                <label style={{ color: "var(--text-secondary)" }}>Peer's JSON Disclosure Card Payload</label>
                 <textarea
                   value={importJsonText}
                   onChange={(e) => setImportJsonText(e.target.value)}
                   placeholder='Paste {"@context": [...], "type": ["VerifiableCredential", ...], "proof": {...}} here...'
                   rows={8}
                   required
-                  style={{ fontFamily: "monospace", fontSize: "0.85rem" }}
+                  style={{
+                    fontFamily: "monospace",
+                    fontSize: "0.85rem",
+                    background: "var(--surface-sunken)",
+                    border: "1px solid var(--border-card)",
+                    color: "var(--text-mono)",
+                  }}
                 />
               </div>
 
@@ -886,10 +986,11 @@ export default function DisclosureModal({
                   onClick={() => setImportJsonText("")}
                   style={{
                     padding: "0.5rem 1rem",
-                    background: "#f3f4f6",
-                    color: "#374151",
-                    border: "1px solid #d1d5db",
+                    background: "var(--surface-subtle)",
+                    color: "var(--text-secondary)",
+                    border: "1px solid var(--border-card)",
                     borderRadius: "6px",
+                    cursor: "pointer",
                   }}
                 >
                   Clear
@@ -899,11 +1000,13 @@ export default function DisclosureModal({
                   disabled={isImporting}
                   style={{
                     padding: "0.5rem 1.25rem",
-                    background: "#7c3aed",
+                    background: "var(--accent-violet)",
                     color: "white",
                     border: "none",
                     borderRadius: "6px",
                     fontWeight: 600,
+                    cursor: isImporting ? "not-allowed" : "pointer",
+                    opacity: isImporting ? 0.6 : 1,
                   }}
                 >
                   {isImporting ? "Verifying Signature..." : "Validate & Import Card"}

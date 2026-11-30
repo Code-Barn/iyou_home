@@ -21,6 +21,8 @@ import { Profile, PeerContact, ChatPeerTarget } from "../../lib/types";
 import PersonaMatrix from "./PersonaMatrix";
 import ContactList from "./ContactList";
 import DisclosureModal from "./DisclosureModal";
+import MyContactQrModal from "./MyContactQrModal";
+import ScanQrModal from "./ScanQrModal";
 import GraduationWizard from "./GraduationWizard";
 import TrustAssets from "../TrustAssets";
 import PairQrModal from "../pairing/PairQrModal";
@@ -32,11 +34,13 @@ interface ProjectZeroProps {
   onRequestChat?: (target: ChatPeerTarget) => void;
   activeProfile?: Profile | null;
   setActiveProfile?: (profile: Profile | null) => void;
+  isLocked?: boolean;
 }
 
 export default function ProjectZero({
   onRequestChat,
   setActiveProfile,
+  isLocked = false,
 }: ProjectZeroProps) {
   const { simpleMode } = useSimpleMode();
   const [profiles, setProfiles] = useState<Profile[]>([]);
@@ -44,11 +48,25 @@ export default function ProjectZero({
   const [activeDid, setActiveDid] = useState<string | null>(null);
   const [subTab, setSubTab] = useState<"matrix" | "contacts" | "credentials">("matrix");
   const [showDisclosureModal, setShowDisclosureModal] = useState(false);
+  const [showContactQrModal, setShowContactQrModal] = useState(false);
+  const [showScanQrModal, setShowScanQrModal] = useState(false);
   const [showGraduationWizard, setShowGraduationWizard] = useState(false);
   const [showPairModal, setShowPairModal] = useState(false);
   const [showCustodyGate, setShowCustodyGate] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Fail-closed guard: dismiss all open modals when locked
+  useEffect(() => {
+    if (isLocked) {
+      setShowDisclosureModal(false);
+      setShowContactQrModal(false);
+      setShowScanQrModal(false);
+      setShowGraduationWizard(false);
+      setShowPairModal(false);
+      setShowCustodyGate(false);
+    }
+  }, [isLocked]);
 
   const fetchData = async () => {
     setError(null);
@@ -157,7 +175,8 @@ export default function ProjectZero({
         >
           <button
             type="button"
-            onClick={() => setShowDisclosureModal(true)}
+            data-testid="scan-qr-btn"
+            onClick={() => !isLocked && setShowScanQrModal(true)}
             style={{
               padding: "0.6rem 0.9rem",
               background: "rgba(255, 255, 255, 0.15)",
@@ -166,7 +185,7 @@ export default function ProjectZero({
               borderRadius: "8px",
               fontWeight: 600,
               fontSize: "0.85rem",
-              cursor: "pointer",
+              cursor: isLocked ? "not-allowed" : "pointer",
               display: "inline-flex",
               alignItems: "center",
               justifyContent: "center",
@@ -180,7 +199,8 @@ export default function ProjectZero({
           </button>
           <button
             type="button"
-            onClick={() => setShowDisclosureModal(true)}
+            data-testid="my-contact-qr-btn"
+            onClick={() => !isLocked && setShowContactQrModal(true)}
             style={{
               padding: "0.6rem 0.9rem",
               background: "rgba(255, 255, 255, 0.15)",
@@ -189,7 +209,7 @@ export default function ProjectZero({
               borderRadius: "8px",
               fontWeight: 600,
               fontSize: "0.85rem",
-              cursor: "pointer",
+              cursor: isLocked ? "not-allowed" : "pointer",
               display: "inline-flex",
               alignItems: "center",
               justifyContent: "center",
@@ -355,6 +375,23 @@ export default function ProjectZero({
           {subTab === "credentials" && <TrustAssets />}
         </>
       )}
+
+      {/* Dedicated Sovereign Contact QR Modal (Level 0 excluded) */}
+      <MyContactQrModal
+        isOpen={showContactQrModal}
+        onClose={() => setShowContactQrModal(false)}
+        profiles={profiles}
+      />
+
+      {/* Dedicated QR Scanner & Contact Ingest Modal */}
+      <ScanQrModal
+        isOpen={showScanQrModal}
+        onClose={() => setShowScanQrModal(false)}
+        onRefresh={fetchData}
+        onPairRequest={() => {
+          setShowCustodyGate(true);
+        }}
+      />
 
       {/* Selective Disclosure Modal */}
       <DisclosureModal

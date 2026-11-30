@@ -265,11 +265,12 @@ function App() {
   useEffect(() => {
     let mounted = true;
     (async () => {
-      const [loadedPrefs, status] = await Promise.all([
+      const [loadedPrefs, status, enclaveStatus] = await Promise.all([
         loadUserPreferences(),
         invoke<VaultStatus>("get_vault_status").catch(
           () => "Uninitialized" as VaultStatus,
         ),
+        invoke<{ locked?: boolean }>("get_enclave_status").catch(() => null),
       ]);
       if (!mounted) return;
       setPrefs(loadedPrefs);
@@ -277,9 +278,10 @@ function App() {
       setGatewayActive(status === "Uninitialized");
       const hasVault = status === "Ready";
       const shouldLock =
-        hasVault &&
-        loadedPrefs.app_lock_enabled &&
-        (!!loadedPrefs.app_lock_pin_hash || !!loadedPrefs.app_lock_prf_hash);
+        hasVault && (
+          (loadedPrefs.app_lock_enabled && (!!loadedPrefs.app_lock_pin_hash || !!loadedPrefs.app_lock_prf_hash)) ||
+          enclaveStatus?.locked === true
+        );
       setIsAppLocked(shouldLock);
       if (!shouldLock) {
         const graceMinutes = loadedPrefs.signing_grace_period_minutes ?? 0;
@@ -323,21 +325,45 @@ function App() {
     };
   }, [prefs?.app_lock_enabled, prefs?.inactivity_timeout_minutes]);
 
-  // Listen for the native system tray "Lock Enclave" event.
+  // Listen for native system tray and backend enclave lock/unlock events.
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    listen("app://lock", () => {
+    let unlistenLock: (() => void) | undefined;
+    let unlistenEnclaveLocked: (() => void) | undefined;
+    let unlistenEnclaveUnlocked: (() => void) | undefined;
+
+    const handleLock = () => {
       setIsAppLocked(true);
       setAuthSessionValidUntil(0);
-    }).then((fn) => {
-      unlisten = fn;
-    }).catch(() => {
-      // In web/test environments where Tauri event system is not active
-    });
-    return () => {
-      unlisten?.();
     };
-  }, []);
+
+    const handleUnlock = () => {
+      setIsAppLocked(false);
+      const graceMinutes = prefs?.signing_grace_period_minutes ?? 0;
+      if (graceMinutes > 0) {
+        setAuthSessionValidUntil(Date.now() + graceMinutes * 60 * 1000);
+      } else {
+        setAuthSessionValidUntil(0);
+      }
+    };
+
+    listen("app://lock", handleLock).then((fn) => {
+      unlistenLock = fn;
+    }).catch(() => {});
+
+    listen("enclave-locked", handleLock).then((fn) => {
+      unlistenEnclaveLocked = fn;
+    }).catch(() => {});
+
+    listen("enclave-unlocked", handleUnlock).then((fn) => {
+      unlistenEnclaveUnlocked = fn;
+    }).catch(() => {});
+
+    return () => {
+      unlistenLock?.();
+      unlistenEnclaveLocked?.();
+      unlistenEnclaveUnlocked?.();
+    };
+  }, [prefs?.signing_grace_period_minutes]);
 
   // Prevent default browser right-click context menu in production.
   useEffect(() => {
@@ -505,6 +531,9 @@ function App() {
           onThemeToggle={handleToggleTheme}
           simpleMode={prefs?.simple_mode ?? false}
           onSimpleModeToggle={handleToggleSimpleMode}
+          isLocked={isAppLocked}
+          onLock={() => setIsAppLocked(true)}
+          onUnlockRequest={() => setIsAppLocked(true)}
         />
 
         <nav className="tabs-nav-bar" aria-label="Main Navigation">
@@ -532,6 +561,7 @@ function App() {
               onRequestChat={openChat}
               activeProfile={activeProfile}
               setActiveProfile={setActiveProfile}
+              isLocked={isAppLocked}
             />
           )}
           {activeTab === "assets" && <TrustAssets />}

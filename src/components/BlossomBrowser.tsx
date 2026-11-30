@@ -89,8 +89,9 @@ export default function BlossomBrowser() {
         marginTop: "1.25rem",
         padding: "1rem 1.25rem",
         borderRadius: "8px",
-        background: "#ffffff",
-        border: "1px solid #e5e7eb",
+        background: "var(--surface-card)",
+        border: "1px solid var(--border-card)",
+        color: "var(--text-primary)",
       }}
     >
       {/* Header */}
@@ -105,13 +106,13 @@ export default function BlossomBrowser() {
         }}
       >
         <div>
-          <div style={{ fontWeight: 600, fontSize: "0.95rem" }}>
+          <div style={{ fontWeight: 600, fontSize: "0.95rem", color: "var(--text-primary)" }}>
             {"\uD83D\uDDBC\uFE0F"} Offline Media Vault
           </div>
           <div
             style={{
               fontSize: "0.8rem",
-              color: "#6b7280",
+              color: "var(--text-muted)",
               marginTop: "0.15rem",
             }}
           >
@@ -150,12 +151,12 @@ export default function BlossomBrowser() {
                   padding: "0.3rem 0.8rem",
                   fontSize: "0.78rem",
                   borderRadius: "6px",
-                  border: `1px solid ${active ? "#2563eb" : "#d1d5db"}`,
-                  background: active ? "#2563eb" : "#f9fafb",
-                  color: active ? "white" : "#4b5563",
+                  border: `1px solid ${active ? "var(--accent-violet)" : "var(--border-card)"}`,
+                  background: active ? "var(--pill-active-bg)" : "var(--surface-subtle)",
+                  color: active ? "var(--pill-active-fg)" : "var(--text-secondary)",
                   fontWeight: 600,
                   cursor: "pointer",
-                  boxShadow: active ? "0 1px 3px rgba(37,99,235,0.3)" : "none",
+                  boxShadow: active ? "0 1px 3px rgba(124,58,237,0.3)" : "none",
                 }}
               >
                 {f.label}
@@ -171,16 +172,16 @@ export default function BlossomBrowser() {
           style={{
             padding: "2rem 1.5rem",
             textAlign: "center",
-            background: "#f9fafb",
+            background: "var(--surface-subtle)",
             borderRadius: "8px",
-            border: "1px dashed #d1d5db",
-            color: "#6b7280",
+            border: "1px dashed var(--border-card)",
+            color: "var(--text-muted)",
           }}
         >
           <span style={{ fontSize: "1.75rem", display: "block", marginBottom: "0.4rem" }}>
             {"\uD83D\uDDBC\uFE0F"}
           </span>
-          <div style={{ fontWeight: 600, color: "#374151" }}>
+          <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>
             No local media blobs yet
           </div>
           <p style={{ fontSize: "0.85rem", margin: "0.35rem 0 0" }}>

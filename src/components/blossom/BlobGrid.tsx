@@ -80,8 +80,8 @@ export function LoopbackMedia({ sha }: { sha: string }) {
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
-          background: "#f1f5f9",
-          color: "#94a3b8",
+          background: "var(--surface-sunken)",
+          color: "var(--text-muted)",
           fontSize: "0.75rem",
           textAlign: "center",
           padding: "0.5rem",
@@ -136,15 +136,15 @@ export default function BlobGrid({ blobs, onSelect }: BlobGridProps) {
             title={blob.sha256}
             style={{
               padding: 0,
-              border: "1px solid #e5e7eb",
+              border: "1px solid var(--border-card)",
               borderRadius: "8px",
-              background: "white",
+              background: "var(--surface-card)",
               overflow: "hidden",
               cursor: "pointer",
               textAlign: "left",
               display: "flex",
               flexDirection: "column",
-              boxShadow: "0 1px 3px rgba(0,0,0,0.05)",
+              boxShadow: "0 1px 3px rgba(0,0,0,0.15)",
             }}
           >
             <div
@@ -153,7 +153,7 @@ export default function BlobGrid({ blobs, onSelect }: BlobGridProps) {
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                background: "#f9fafb",
+                background: "var(--surface-sunken)",
                 overflow: "hidden",
               }}
             >
@@ -185,9 +185,9 @@ export default function BlobGrid({ blobs, onSelect }: BlobGridProps) {
                     borderRadius: "10px",
                     fontSize: "0.65rem",
                     fontWeight: 600,
-                    background: "#ede9fe",
-                    color: "#6d28d9",
-                    border: "1px solid #ddd6fe",
+                    background: "rgba(124, 58, 237, 0.18)",
+                    color: "var(--accent-violet)",
+                    border: "1px solid rgba(124, 58, 237, 0.35)",
                     whiteSpace: "nowrap",
                   }}
                 >
@@ -197,7 +197,7 @@ export default function BlobGrid({ blobs, onSelect }: BlobGridProps) {
                   style={{
                     fontSize: "0.7rem",
                     fontWeight: 600,
-                    color: "#4b5563",
+                    color: "var(--text-secondary)",
                     marginLeft: "auto",
                     whiteSpace: "nowrap",
                   }}
@@ -209,7 +209,7 @@ export default function BlobGrid({ blobs, onSelect }: BlobGridProps) {
                 style={{
                   fontFamily: "monospace",
                   fontSize: "0.68rem",
-                  color: "#6b7280",
+                  color: "var(--text-muted)",
                   wordBreak: "break-all",
                 }}
               >
