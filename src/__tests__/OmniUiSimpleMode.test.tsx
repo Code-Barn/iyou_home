@@ -270,6 +270,9 @@ describe("OMNI-ENCLAVE-UI-V1 and Simple Mode Audit Tests", () => {
         </SimpleModeContext.Provider>
       );
 
+      const pillar2 = await screen.findByTestId("pillar-enclave-security");
+      fireEvent.click(pillar2);
+
       const checkbox = await screen.findByRole("checkbox", {
         name: /Accessible Simple Mode/i,
       });
@@ -285,6 +288,9 @@ describe("OMNI-ENCLAVE-UI-V1 and Simple Mode Audit Tests", () => {
           <KeysManager prefs={DEFAULT_USER_PREFERENCES} />
         </SimpleModeContext.Provider>
       );
+
+      const pillar2 = await screen.findByTestId("pillar-enclave-security");
+      fireEvent.click(pillar2);
 
       expect(await screen.findByText("☀️ Daylight")).toBeInTheDocument();
       expect(screen.getByText("🌙 Obsidian Dark (Default)")).toBeInTheDocument();

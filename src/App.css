@@ -830,6 +830,171 @@ body.daylight-theme .btn-destructive {
     border: 1px solid rgba(124, 58, 237, 0.3);
 }
 
+/* --- 3-Column Pillar Deck Layout --- */
+.vault-pillar-deck {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1.15rem;
+    margin-bottom: 1.5rem;
+}
+
+@media (max-width: 860px) {
+    .vault-pillar-deck {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* Pillar Overview Card */
+.pillar-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 225px;
+    background: var(--surface-card);
+    border: 1px solid var(--border-card);
+    border-radius: 12px;
+    padding: 1.2rem;
+    cursor: pointer;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
+    user-select: none;
+    box-sizing: border-box;
+}
+
+.pillar-card:hover {
+    border-color: var(--accent-violet);
+    transform: translateY(-2px);
+    box-shadow: 0 6px 16px rgba(124, 58, 237, 0.12);
+}
+
+.pillar-card:focus-visible {
+    outline: none;
+    border-color: var(--accent-violet);
+    box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.3);
+}
+
+.pillar-card.is-expanded {
+    border: 2px solid var(--accent-violet);
+    background: var(--surface-card);
+    box-shadow: 0 8px 24px rgba(124, 58, 237, 0.16);
+}
+
+/* Card Header Cluster */
+.pillar-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0.75rem;
+}
+
+.pillar-card-badge {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 0.15rem 0.55rem;
+    border-radius: 9999px;
+    background: var(--surface-subtle);
+    color: var(--accent-violet);
+    border: 1px solid rgba(124, 58, 237, 0.25);
+}
+
+.pillar-card-status-pill {
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 0.15rem 0.5rem;
+    border-radius: 999px;
+    background: var(--surface-sunken);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-card);
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+}
+
+/* Card Content */
+.pillar-card-title {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin: 0 0 0.4rem 0;
+}
+
+.pillar-card-summary {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    line-height: 1.4;
+    margin: 0 0 0.75rem 0;
+}
+
+.pillar-card-bullets {
+    margin: 0 0 1rem 0;
+    padding-left: 1.1rem;
+    font-size: 0.76rem;
+    color: var(--text-muted);
+    line-height: 1.5;
+}
+
+/* Card Footer Indicator */
+.pillar-card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--accent-violet);
+    padding-top: 0.65rem;
+    border-top: 1px solid var(--border-card);
+}
+
+/* Expanded Content Container */
+.pillar-expanded-drawer {
+    background: var(--surface-card);
+    border: 1px solid var(--border-card);
+    border-radius: 12px;
+    padding: 1.5rem;
+    margin-bottom: 1.5rem;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+}
+
+.pillar-drawer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 1.25rem;
+    padding-bottom: 0.75rem;
+    border-bottom: 1px solid var(--border-card);
+}
+
+.pillar-drawer-title-group {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+}
+
+.pillar-drawer-title {
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin: 0;
+}
+
+.pillar-drawer-collapse-btn {
+    padding: 0.35rem 0.75rem;
+    border-radius: 6px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-card);
+    color: var(--text-secondary);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.pillar-drawer-collapse-btn:hover {
+    border-color: var(--accent-violet);
+    color: var(--accent-violet);
+}
+
 /* Active Persona Visual Clarity */
 .ring-2.ring-emerald-500,
 .ring-emerald-500 {
