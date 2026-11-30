@@ -379,8 +379,8 @@ export default function ServiceSwitchPanel() {
               marginTop: "1.25rem",
               padding: "1rem 1.25rem",
               borderRadius: "8px",
-              background: "#f0fdf4",
-              border: "1px solid #bbf7d0",
+              background: "rgba(16, 185, 129, 0.12)",
+              border: "1px solid rgba(16, 185, 129, 0.3)",
             }}
           >
             <div
@@ -393,13 +393,13 @@ export default function ServiceSwitchPanel() {
               }}
             >
               <div>
-                <div style={{ fontWeight: 600, fontSize: "0.95rem" }}>
+                <div style={{ fontWeight: 600, fontSize: "0.95rem", color: "var(--text-primary)" }}>
                   {"\uD83D\uDD04"} Sync to Home
                 </div>
                 <div
                   style={{
                     fontSize: "0.8rem",
-                    color: "#6b7280",
+                    color: "var(--text-muted)",
                     marginTop: "0.15rem",
                   }}
                 >
@@ -410,7 +410,7 @@ export default function ServiceSwitchPanel() {
                 <div
                   style={{
                     fontSize: "0.8rem",
-                    color: "#4b5563",
+                    color: "var(--text-secondary)",
                     fontFamily: "monospace",
                   }}
                 >

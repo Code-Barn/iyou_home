@@ -270,6 +270,16 @@ describe("SovereignFootprint Phase 10", () => {
     expect(screen.getByText("Media Vault")).toBeInTheDocument();
     expect(screen.getByText("9")).toBeInTheDocument();
     expect(screen.getByText(/2 MB/i)).toBeInTheDocument();
+
+    // Verify lowercase satellite labels on tag pills
+    expect(screen.getByText("iyou_wun")).toBeInTheDocument();
+    expect(screen.getByText("iyou_poly")).toBeInTheDocument();
+    expect(screen.getByText("iyou_hive")).toBeInTheDocument();
+    expect(screen.getByText("iyou_name")).toBeInTheDocument();
+    expect(screen.getByText("blossom (bud-01)")).toBeInTheDocument();
+    expect(screen.getByText("iyou_safe")).toBeInTheDocument();
+    expect(screen.getByText("iyou_talk")).toBeInTheDocument();
+    expect(screen.getByText("iyou_clar")).toBeInTheDocument();
   });
 });
 

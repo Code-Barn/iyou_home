@@ -193,9 +193,9 @@ export default function GovernanceAuditor() {
             <button
               onClick={handleClear}
               style={{
-                background: "#f3f4f6",
-                border: "1px solid #d1d5db",
-                color: "var(--color-text-secondary)",
+                background: "var(--surface-subtle)",
+                border: "1px solid var(--border-card)",
+                color: "var(--text-secondary)",
               }}
             >
               Clear
@@ -208,9 +208,9 @@ export default function GovernanceAuditor() {
           style={{
             marginTop: "1.25rem",
             padding: "0.75rem 1rem",
-            background: "#f9fafb",
+            background: "var(--surface-sunken)",
             borderRadius: "6px",
-            border: "1px solid #e5e7eb",
+            border: "1px solid var(--border-card)",
           }}
         >
           <summary
@@ -218,7 +218,7 @@ export default function GovernanceAuditor() {
               cursor: "pointer",
               fontWeight: 600,
               fontSize: "0.85rem",
-              color: "var(--color-text-secondary)",
+              color: "var(--text-secondary)",
             }}
           >
             Legacy IPFS Gateway (Optional Cold Archive)
@@ -274,8 +274,8 @@ export default function GovernanceAuditor() {
           <h3>2. Poll Summary</h3>
           <div
             style={{
-              background: "#f0f4ff",
-              border: "1px solid #c7d2fe",
+              background: "var(--surface-card)",
+              border: "1px solid var(--border-card)",
               borderRadius: "8px",
               padding: "1rem 1.25rem",
               marginBottom: "1rem",
@@ -354,7 +354,7 @@ export default function GovernanceAuditor() {
                 marginTop: "1.25rem",
                 borderRadius: "8px",
                 padding: "1rem 1.25rem",
-                background: auditResult.match ? "#ecfdf5" : "#fef2f2",
+                background: auditResult.match ? "rgba(16, 185, 129, 0.12)" : "rgba(239, 68, 68, 0.12)",
                 border: auditResult.match
                   ? "2px solid var(--color-success)"
                   : "2px solid var(--color-danger)",
@@ -385,8 +385,8 @@ export default function GovernanceAuditor() {
                     fontWeight: 600,
                     padding: "0.2rem 0.6rem",
                     borderRadius: "999px",
-                    background: auditResult.match ? "#d1fae5" : "#fee2e2",
-                    color: auditResult.match ? "#065f46" : "#991b1b",
+                    background: auditResult.match ? "rgba(16, 185, 129, 0.2)" : "rgba(239, 68, 68, 0.2)",
+                    color: auditResult.match ? "var(--color-success)" : "var(--color-danger)",
                   }}
                 >
                   {auditResult.match ? "Merkle Match" : "Hash Mismatch"}
@@ -410,9 +410,9 @@ export default function GovernanceAuditor() {
                 <div
                   style={{
                     padding: "0.6rem 0.75rem",
-                    background: "#fff",
+                    background: "var(--surface-sunken)",
                     borderRadius: "6px",
-                    border: `1px solid ${auditResult.match ? "#a7f3d0" : "#fecaca"}`,
+                    border: `1px solid ${auditResult.match ? "rgba(16, 185, 129, 0.3)" : "rgba(239, 68, 68, 0.3)"}`,
                   }}
                 >
                   <div style={{ fontWeight: 600, marginBottom: "0.2rem", color: "var(--color-text-muted)" }}>
@@ -425,9 +425,9 @@ export default function GovernanceAuditor() {
                 <div
                   style={{
                     padding: "0.6rem 0.75rem",
-                    background: "#fff",
+                    background: "var(--surface-sunken)",
                     borderRadius: "6px",
-                    border: `1px solid ${auditResult.match ? "#a7f3d0" : "#fecaca"}`,
+                    border: `1px solid ${auditResult.match ? "rgba(16, 185, 129, 0.3)" : "rgba(239, 68, 68, 0.3)"}`,
                   }}
                 >
                   <div style={{ fontWeight: 600, marginBottom: "0.2rem", color: "var(--color-text-muted)" }}>
