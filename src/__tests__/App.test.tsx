@@ -431,6 +431,11 @@ describe("App", () => {
       fireEvent.click(screen.getByRole("button", { name: /Vault/i }));
     });
 
+    const expandAllBtn = await screen.findByTestId("expand-all-pillars-btn");
+    await act(async () => {
+      fireEvent.click(expandAllBtn);
+    });
+
     await waitFor(() => {
       expect(screen.getByText(/Sovereign Data Redundancy/i)).toBeInTheDocument();
       expect(screen.getByText(/Active Web Sessions/i)).toBeInTheDocument();

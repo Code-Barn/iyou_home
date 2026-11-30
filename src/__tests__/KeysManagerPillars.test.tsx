@@ -18,6 +18,7 @@
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { vi, describe, it, expect, beforeEach } from "vitest";
 import KeysManager from "../components/KeysManager";
+import { SimpleModeContext } from "../context/SimpleModeContext";
 import type { Profile, UserPreferences, UpdatePreferences } from "../lib/types";
 import { DEFAULT_USER_PREFERENCES } from "../lib/types";
 
@@ -141,9 +142,10 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
 
       const pillar1 = await screen.findByTestId("pillar-family-devices");
       expect(pillar1).toBeInTheDocument();
+      fireEvent.click(pillar1);
 
       // Device Pairing action
-      expect(screen.getByTestId("pair-mobile-device-btn")).toBeInTheDocument();
+      expect(await screen.findByTestId("pair-mobile-device-btn")).toBeInTheDocument();
 
       // Dependents Manager empty state rendered inside pillar 1
       expect(screen.getByTestId("dependents-empty")).toBeInTheDocument();
@@ -165,7 +167,8 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
         />
       );
 
-      await screen.findByTestId("pillar-family-devices");
+      const pillar1 = await screen.findByTestId("pillar-family-devices");
+      fireEvent.click(pillar1);
 
       // Verify no emancipate button appears anywhere on the root persona or general UI
       expect(screen.queryByText(/Emancipate \(18\+ \/ graduate\)/i)).not.toBeInTheDocument();
@@ -182,6 +185,9 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
       };
 
       render(<KeysManager prefs={lockedPrefs} />);
+
+      const pillar2 = await screen.findByTestId("pillar-enclave-security");
+      fireEvent.click(pillar2);
 
       const revealBtn = await screen.findByTestId("reveal-master-seed-btn");
       fireEvent.click(revealBtn);
@@ -238,6 +244,9 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
 
       render(<KeysManager prefs={biometricPrefs} />);
 
+      const pillar2 = await screen.findByTestId("pillar-enclave-security");
+      fireEvent.click(pillar2);
+
       const revealBtn = await screen.findByTestId("reveal-master-seed-btn");
       fireEvent.click(revealBtn);
 
@@ -256,6 +265,9 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
 
     it("requires phrase confirmation when App Lock is disabled", async () => {
       render(<KeysManager prefs={defaultPrefs} />);
+
+      const pillar2 = await screen.findByTestId("pillar-enclave-security");
+      fireEvent.click(pillar2);
 
       const revealBtn = await screen.findByTestId("reveal-master-seed-btn");
       fireEvent.click(revealBtn);
@@ -285,6 +297,9 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
     it("provides session revocation kill-switch in Pillar 2", async () => {
       render(<KeysManager prefs={defaultPrefs} />);
 
+      const pillar2 = await screen.findByTestId("pillar-enclave-security");
+      fireEvent.click(pillar2);
+
       const killSwitchBtn = await screen.findByTestId("kill-switch-btn");
       fireEvent.click(killSwitchBtn);
 
@@ -305,6 +320,9 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
     it("renders unified sovereign backup card with export and restore triggers", async () => {
       render(<KeysManager prefs={defaultPrefs} />);
 
+      const pillar3 = await screen.findByTestId("pillar-redundancy-updates");
+      fireEvent.click(pillar3);
+
       expect(await screen.findByTestId("export-backup-btn")).toBeInTheDocument();
       expect(screen.getByTestId("restore-backup-btn")).toBeInTheDocument();
 
@@ -318,6 +336,9 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
 
     it("triggers export_encrypted_backup workflow with password encryption", async () => {
       render(<KeysManager prefs={defaultPrefs} />);
+
+      const pillar3 = await screen.findByTestId("pillar-redundancy-updates");
+      fireEvent.click(pillar3);
 
       const exportBtn = await screen.findByTestId("export-backup-btn");
       fireEvent.click(exportBtn);
@@ -345,10 +366,120 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
     it("renders Danger Zone inside a collapsible details container", async () => {
       render(<KeysManager prefs={defaultPrefs} />);
 
+      const pillar3 = await screen.findByTestId("pillar-redundancy-updates");
+      fireEvent.click(pillar3);
+
       const dangerZone = await screen.findByTestId("danger-zone-details");
       expect(dangerZone).toBeInTheDocument();
       expect(screen.getByTestId("regenerate-vault-btn")).toBeInTheDocument();
       expect(screen.getByText("One-Click Binary Rollback")).toBeInTheDocument();
+    });
+  });
+
+  describe("3-Column Collapsible Pillar Deck Interaction", () => {
+    it("starts with all three pillars collapsed by default so console fits cleanly above the fold", async () => {
+      render(<KeysManager prefs={defaultPrefs} />);
+
+      const pillar1 = await screen.findByTestId("pillar-family-devices");
+      const pillar2 = screen.getByTestId("pillar-enclave-security");
+      const pillar3 = screen.getByTestId("pillar-redundancy-updates");
+
+      expect(pillar1).toHaveAttribute("aria-expanded", "false");
+      expect(pillar2).toHaveAttribute("aria-expanded", "false");
+      expect(pillar3).toHaveAttribute("aria-expanded", "false");
+
+      expect(screen.queryByTestId("pillar-1-drawer")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("pillar-2-drawer")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("pillar-3-drawer")).not.toBeInTheDocument();
+    });
+
+    it("enforces single-focus switching when clicking pillar cards", async () => {
+      render(<KeysManager prefs={defaultPrefs} />);
+
+      const pillar1 = await screen.findByTestId("pillar-family-devices");
+      const pillar2 = screen.getByTestId("pillar-enclave-security");
+
+      // Click Pillar 1 -> expands Drawer 1
+      fireEvent.click(pillar1);
+      expect(pillar1).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByTestId("pillar-1-drawer")).toBeInTheDocument();
+      expect(screen.queryByTestId("pillar-2-drawer")).not.toBeInTheDocument();
+
+      // Click Pillar 2 -> switches focus to Drawer 2, collapses Drawer 1
+      fireEvent.click(pillar2);
+      expect(pillar1).toHaveAttribute("aria-expanded", "false");
+      expect(pillar2).toHaveAttribute("aria-expanded", "true");
+      expect(screen.queryByTestId("pillar-1-drawer")).not.toBeInTheDocument();
+      expect(screen.getByTestId("pillar-2-drawer")).toBeInTheDocument();
+    });
+
+    it("collapses an active pillar when clicking it again", async () => {
+      render(<KeysManager prefs={defaultPrefs} />);
+
+      const pillar1 = await screen.findByTestId("pillar-family-devices");
+
+      // Expand Pillar 1
+      fireEvent.click(pillar1);
+      expect(pillar1).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByTestId("pillar-1-drawer")).toBeInTheDocument();
+
+      // Click Pillar 1 again -> collapses
+      fireEvent.click(pillar1);
+      expect(pillar1).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTestId("pillar-1-drawer")).not.toBeInTheDocument();
+    });
+
+    it("supports keyboard Enter and Space navigation on pillar cards", async () => {
+      render(<KeysManager prefs={defaultPrefs} />);
+
+      const pillar3 = await screen.findByTestId("pillar-redundancy-updates");
+
+      fireEvent.keyDown(pillar3, { key: "Enter" });
+      expect(screen.getByTestId("pillar-3-drawer")).toBeInTheDocument();
+
+      fireEvent.keyDown(pillar3, { key: " " });
+      expect(screen.queryByTestId("pillar-3-drawer")).not.toBeInTheDocument();
+    });
+
+    it("handles Expand All and Collapse All bulk toggles", async () => {
+      render(<KeysManager prefs={defaultPrefs} />);
+
+      const expandAllBtn = await screen.findByTestId("expand-all-pillars-btn");
+      fireEvent.click(expandAllBtn);
+
+      expect(screen.getByTestId("pillar-1-drawer")).toBeInTheDocument();
+      expect(screen.getByTestId("pillar-2-drawer")).toBeInTheDocument();
+      expect(screen.getByTestId("pillar-3-drawer")).toBeInTheDocument();
+
+      const collapseAllBtn = screen.getByTestId("collapse-all-pillars-btn");
+      fireEvent.click(collapseAllBtn);
+
+      expect(screen.queryByTestId("pillar-1-drawer")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("pillar-2-drawer")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("pillar-3-drawer")).not.toBeInTheDocument();
+    });
+
+    it("renders Simple Mode friendly strings on all 3 pillar deck cards", async () => {
+      render(
+        <SimpleModeContext.Provider value={{ simpleMode: true, setSimpleMode: vi.fn() }}>
+          <KeysManager prefs={defaultPrefs} />
+        </SimpleModeContext.Provider>
+      );
+
+      // Pillar 1 Simple Mode
+      expect(await screen.findByText("Family & Connected Devices")).toBeInTheDocument();
+      expect(screen.getByText("Connect your mobile phone and manage family member accounts safely.")).toBeInTheDocument();
+      expect(screen.getByText("• Connect mobile phone")).toBeInTheDocument();
+
+      // Pillar 2 Simple Mode
+      expect(screen.getByText("Safe Security & Passwords")).toBeInTheDocument();
+      expect(screen.getByText("Protect your app with a PIN, biometrics, and emergency log-out.")).toBeInTheDocument();
+      expect(screen.getByText("• Lock app when inactive (PIN/Fingerprint)")).toBeInTheDocument();
+
+      // Pillar 3 Simple Mode
+      expect(screen.getByText("Backups, Updates & Safety")).toBeInTheDocument();
+      expect(screen.getByText("Save your data to an encrypted file, check for updates, and restore.")).toBeInTheDocument();
+      expect(screen.getByText("• Download encrypted backup copy")).toBeInTheDocument();
     });
   });
 });

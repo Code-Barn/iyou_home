@@ -41,6 +41,7 @@ export interface KeysManagerProps {
   onLockSettingsChange?: (next: UserPreferences) => void;
   activeProfile?: Profile | null;
   setActiveProfile?: (profile: Profile | null) => void;
+  defaultExpandedPillars?: (1 | 2 | 3)[] | "all";
 }
 
 export default function KeysManager({
@@ -48,8 +49,15 @@ export default function KeysManager({
   onLockSettingsChange,
   activeProfile: _propActiveProfile,
   setActiveProfile: propSetActiveProfile,
+  defaultExpandedPillars = [],
 }: KeysManagerProps = {}) {
   const { simpleMode, setSimpleMode } = useSimpleMode();
+  const [expandedPillars, setExpandedPillars] = useState<Set<1 | 2 | 3>>(() => {
+    if (defaultExpandedPillars === "all") return new Set<1 | 2 | 3>([1, 2, 3]);
+    return new Set<1 | 2 | 3>(defaultExpandedPillars);
+  });
+  const [pairedCount, setPairedCount] = useState<number>(0);
+  const [dependentsCount, setDependentsCount] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
@@ -132,10 +140,18 @@ export default function KeysManager({
 
   const fetchData = useCallback(async () => {
     try {
-      const [did, profiles] = await Promise.all([
+      const [did, profiles, devices, dependents] = await Promise.all([
         invoke<string | null>("get_active_did"),
         invoke<Profile[]>("list_profiles"),
+        invoke<unknown[]>("pair_list_devices").catch(() => []),
+        invoke<unknown[]>("list_dependents").catch(() => []),
       ]);
+      if (Array.isArray(devices)) {
+        setPairedCount(devices.length);
+      }
+      if (Array.isArray(dependents)) {
+        setDependentsCount(dependents.length);
+      }
       if (profiles && profiles.length > 0) {
         const match =
           (did ? profiles.find((p) => p.did === did) : null) ||
@@ -639,6 +655,18 @@ export default function KeysManager({
   const isPinProtected = Boolean(appPrefs?.app_lock_enabled && appPrefs?.app_lock_pin_hash);
   const seedConfirmValid = seedConfirmText === "REVEAL MY SEED";
 
+  const handleTogglePillar = (id: 1 | 2 | 3) => {
+    setExpandedPillars((prev) => {
+      if (prev.has(id)) {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      } else {
+        return new Set([id]);
+      }
+    });
+  };
+
   return (
     <div className="component-container" data-testid="settings-security-console">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem", flexWrap: "wrap", gap: "0.5rem" }}>
@@ -648,11 +676,50 @@ export default function KeysManager({
             Cryptographic identity roots, family delegation, device pairing, and backup redundancy.
           </p>
         </div>
-        <div
-          className="vault-badge"
-          title="Keys are managed securely by the local Rust process"
-        >
-          Vault Mode Active
+        <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
+          {expandedPillars.size === 3 ? (
+            <button
+              type="button"
+              data-testid="collapse-all-pillars-btn"
+              onClick={() => setExpandedPillars(new Set())}
+              style={{
+                padding: "0.35rem 0.75rem",
+                borderRadius: "6px",
+                background: "var(--surface-subtle)",
+                border: "1px solid var(--border-card)",
+                color: "var(--text-secondary)",
+                fontSize: "0.78rem",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              ▴ Collapse All
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="expand-all-pillars-btn"
+              onClick={() => setExpandedPillars(new Set([1, 2, 3]))}
+              style={{
+                padding: "0.35rem 0.75rem",
+                borderRadius: "6px",
+                background: "var(--surface-subtle)",
+                border: "1px solid var(--border-card)",
+                color: "var(--text-secondary)",
+                fontSize: "0.78rem",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              ▾ Expand All
+            </button>
+          )}
+          <div
+            className="vault-badge"
+            title="Keys are managed securely by the local Rust process"
+          >
+            Vault Mode Active
+          </div>
         </div>
       </div>
 
@@ -677,51 +744,282 @@ export default function KeysManager({
       )}
 
       {/* ============================================================ */}
-      {/* PILLAR 1: FAMILY & COMPANION DEVICES                         */}
+      {/* 3-COLUMN COLLAPSIBLE PILLAR DECK                             */}
       {/* ============================================================ */}
-      <div className="settings-pillar pillar-family" data-testid="pillar-family-devices">
-        <div className="settings-pillar-header">
-          <span style={{ fontSize: "1.25rem" }}>{"\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"}</span>
-          <h3 className="settings-pillar-title">Pillar 1: Family &amp; Companion Devices</h3>
-          <span className="settings-pillar-badge">Pillar 1</span>
-        </div>
-        <p className="muted" style={{ fontSize: "0.83rem", margin: "0 0 1.25rem 0" }}>
-          Supervised child profiles, device provisioning, and companion mobile pairing derived from your family sovereign root.
-        </p>
+      <div className="vault-pillar-deck">
+        {/* Pillar 1 Card */}
+        <div
+          role="button"
+          tabIndex={0}
+          aria-expanded={expandedPillars.has(1)}
+          data-testid="pillar-family-devices"
+          className={`pillar-card ${expandedPillars.has(1) ? "is-expanded" : ""}`}
+          onClick={() => handleTogglePillar(1)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              handleTogglePillar(1);
+            }
+          }}
+        >
+          <div>
+            <div className="pillar-card-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.45rem" }}>
+                <span style={{ fontSize: "1.25rem" }}>👨‍👩‍👧‍👦</span>
+                <span className="pillar-card-badge">Pillar 1</span>
+              </div>
+              <span className="pillar-card-status-pill">
+                {simpleMode
+                  ? pairedCount > 0 || dependentsCount > 0
+                    ? `${pairedCount} Connected · ${dependentsCount} Family`
+                    : "Ready to Connect"
+                  : `${pairedCount} Devices · ${dependentsCount} Dependents`}
+              </span>
+            </div>
 
-        {/* Companion Mobile Pairing */}
-        <div style={{ marginBottom: "1.25rem" }}>
-          <DevicePairing />
-        </div>
+            <h3 className="pillar-card-title">
+              {simpleMode ? "Family & Connected Devices" : "Family & Companion Devices"}
+            </h3>
+            <p className="pillar-card-summary">
+              {simpleMode
+                ? "Connect your mobile phone and manage family member accounts safely."
+                : "Supervised child identities, device pairing, and Shamir escrow pods."}
+            </p>
 
-        {/* Family Dependents */}
-        <div>
-          <DependentsManager />
-        </div>
-
-        {/* Collapsible RFC-005 Edge Child Pods */}
-        <details style={{ marginTop: "1rem", paddingTop: "0.75rem", borderTop: "1px solid var(--color-surface-border, #e5e7eb)" }}>
-          <summary style={{ cursor: "pointer", fontSize: "0.85rem", fontWeight: 600, color: "var(--color-text-secondary, #64748b)", userSelect: "none" }}>
-            {"\uD83D\uDD17"} Edge Child Pods &amp; Shamir Escrow (RFC-005)
-          </summary>
-          <div style={{ marginTop: "0.75rem" }}>
-            <FamilyEnclave />
+            <ul className="pillar-card-bullets">
+              {simpleMode ? (
+                <>
+                  <li>• Connect mobile phone</li>
+                  <li>• Family member cards</li>
+                  <li>• Backup family recovery keys</li>
+                </>
+              ) : (
+                <>
+                  <li>• Companion mobile pairing & offline envelopes</li>
+                  <li>• Supervised child profiles & provisioning</li>
+                  <li>• RFC-005 edge child pods & graduation</li>
+                </>
+              )}
+            </ul>
           </div>
-        </details>
+
+          <div className="pillar-card-footer">
+            {expandedPillars.has(1) ? "Expanded ▴" : "Expand ▾"}
+          </div>
+        </div>
+
+        {/* Pillar 2 Card */}
+        <div
+          role="button"
+          tabIndex={0}
+          aria-expanded={expandedPillars.has(2)}
+          data-testid="pillar-enclave-security"
+          className={`pillar-card ${expandedPillars.has(2) ? "is-expanded" : ""}`}
+          onClick={() => handleTogglePillar(2)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              handleTogglePillar(2);
+            }
+          }}
+        >
+          <div>
+            <div className="pillar-card-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.45rem" }}>
+                <span style={{ fontSize: "1.25rem" }}>🔐</span>
+                <span className="pillar-card-badge">Pillar 2</span>
+              </div>
+              <span className="pillar-card-status-pill">
+                {simpleMode
+                  ? appPrefs?.app_lock_enabled
+                    ? "🔒 Protected"
+                    : "🔓 Unprotected"
+                  : appPrefs?.app_lock_enabled
+                    ? `🔒 Active · ${
+                        appPrefs.enclave_lock_mode === "biometric_plus_passphrase"
+                          ? "2FA"
+                          : appPrefs.enclave_lock_mode === "passphrase_only"
+                            ? "PIN"
+                            : "Biometric"
+                      }`
+                    : "🔓 Lock Off"}
+              </span>
+            </div>
+
+            <h3 className="pillar-card-title">
+              {simpleMode ? "Safe Security & Passwords" : "Enclave Security & Access"}
+            </h3>
+            <p className="pillar-card-summary">
+              {simpleMode
+                ? "Protect your app with a PIN, biometrics, and emergency log-out."
+                : "Hardened anti-coercion guards, biometrics, master seed, and session kill-switch."}
+            </p>
+
+            <ul className="pillar-card-bullets">
+              {simpleMode ? (
+                <>
+                  <li>• Lock app when inactive (PIN/Fingerprint)</li>
+                  <li>• View emergency master recovery phrase</li>
+                  <li>• Sign out of all other devices</li>
+                </>
+              ) : (
+                <>
+                  <li>• App lock, timeout & anti-coercion 2FA</li>
+                  <li>• Master root seed PIN reveal ceremony</li>
+                  <li>• Global session revocation kill-switch</li>
+                </>
+              )}
+            </ul>
+          </div>
+
+          <div className="pillar-card-footer">
+            {expandedPillars.has(2) ? "Expanded ▴" : "Expand ▾"}
+          </div>
+        </div>
+
+        {/* Pillar 3 Card */}
+        <div
+          role="button"
+          tabIndex={0}
+          aria-expanded={expandedPillars.has(3)}
+          data-testid="pillar-redundancy-updates"
+          className={`pillar-card ${expandedPillars.has(3) ? "is-expanded" : ""}`}
+          onClick={() => handleTogglePillar(3)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              handleTogglePillar(3);
+            }
+          }}
+        >
+          <div>
+            <div className="pillar-card-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "0.45rem" }}>
+                <span style={{ fontSize: "1.25rem" }}>🛡️</span>
+                <span className="pillar-card-badge">Pillar 3</span>
+              </div>
+              <span className="pillar-card-status-pill">
+                {simpleMode
+                  ? vettedUpdate
+                    ? "Update Available"
+                    : "✓ Up to Date"
+                  : `${
+                      updatePrefs.policy === "locked"
+                        ? "Air-Gapped"
+                        : updatePrefs.policy === "auto"
+                          ? "Auto"
+                          : "Manual"
+                    } · ${updatePrefs.release_channel === "beta" ? "Beta" : "Stable"}`}
+              </span>
+            </div>
+
+            <h3 className="pillar-card-title">
+              {simpleMode ? "Backups, Updates & Safety" : "Redundancy, Storage & Updates"}
+            </h3>
+            <p className="pillar-card-summary">
+              {simpleMode
+                ? "Save your data to an encrypted file, check for updates, and restore."
+                : "Sovereign offline backup archives, cryptographic update vetting, and binary rollback."}
+            </p>
+
+            <ul className="pillar-card-bullets">
+              {simpleMode ? (
+                <>
+                  <li>• Download encrypted backup copy</li>
+                  <li>• Check for safe software updates</li>
+                  <li>• Emergency rollback to previous version</li>
+                </>
+              ) : (
+                <>
+                  <li>• Encrypted .iyoubackup export & restore</li>
+                  <li>• Manual/Auto signed release vetting</li>
+                  <li>• One-click binary rollback snapshot</li>
+                </>
+              )}
+            </ul>
+          </div>
+
+          <div className="pillar-card-footer">
+            {expandedPillars.has(3) ? "Expanded ▴" : "Expand ▾"}
+          </div>
+        </div>
       </div>
+
+      {/* ============================================================ */}
+      {/* PILLAR 1 EXPANDED DRAWER                                     */}
+      {/* ============================================================ */}
+      {expandedPillars.has(1) && (
+        <div className="pillar-expanded-drawer settings-pillar pillar-family" data-testid="pillar-1-drawer">
+          <div className="pillar-drawer-header">
+            <div className="pillar-drawer-title-group">
+              <span style={{ fontSize: "1.3rem" }}>👨‍👩‍👧‍👦</span>
+              <h3 className="pillar-drawer-title">
+                {simpleMode ? "Family & Connected Devices" : "Pillar 1: Family & Companion Devices"}
+              </h3>
+              <span className="settings-pillar-badge">Pillar 1</span>
+            </div>
+            <button
+              type="button"
+              className="pillar-drawer-collapse-btn"
+              onClick={() => handleTogglePillar(1)}
+            >
+              Collapse ▴
+            </button>
+          </div>
+          <p className="muted" style={{ fontSize: "0.83rem", margin: "0 0 1.25rem 0" }}>
+            {simpleMode
+              ? "Supervised family profiles, device setup, and companion phone pairing."
+              : "Supervised child profiles, device provisioning, and companion mobile pairing derived from your family sovereign root."}
+          </p>
+
+          {/* Companion Mobile Pairing */}
+          <div style={{ marginBottom: "1.25rem" }}>
+            <DevicePairing />
+          </div>
+
+          {/* Family Dependents */}
+          <div>
+            <DependentsManager />
+          </div>
+
+          {/* Collapsible RFC-005 Edge Child Pods */}
+          <details style={{ marginTop: "1rem", paddingTop: "0.75rem", borderTop: "1px solid var(--border-card)" }}>
+            <summary style={{ cursor: "pointer", fontSize: "0.85rem", fontWeight: 600, color: "var(--text-secondary)", userSelect: "none" }}>
+              {"\uD83D\uDD17"} Edge Child Pods &amp; Shamir Escrow (RFC-005)
+            </summary>
+            <div style={{ marginTop: "0.75rem" }}>
+              <FamilyEnclave />
+            </div>
+          </details>
+        </div>
+      )}
 
       {/* ============================================================ */}
       {/* PILLAR 2: ENCLAVE SECURITY & ACCESS                          */}
       {/* ============================================================ */}
-      <div className="settings-pillar pillar-security" data-testid="pillar-enclave-security">
-        <div className="settings-pillar-header">
-          <span style={{ fontSize: "1.25rem" }}>{"\uD83D\uDD10"}</span>
-          <h3 className="settings-pillar-title">Pillar 2: Enclave Security &amp; Access</h3>
-          <span className="settings-pillar-badge">Pillar 2</span>
-        </div>
-        <p className="muted" style={{ fontSize: "0.83rem", margin: "0 0 1.25rem 0" }}>
-          Hardened authentication guards, biometrics, master seed isolation, and global session revocation.
-        </p>
+      {expandedPillars.has(2) && (
+        <div className="pillar-expanded-drawer settings-pillar pillar-security" data-testid="pillar-2-drawer">
+          <div className="pillar-drawer-header">
+            <div className="pillar-drawer-title-group">
+              <span style={{ fontSize: "1.3rem" }}>{"\uD83D\uDD10"}</span>
+              <h3 className="pillar-drawer-title">
+                {simpleMode ? "Safe Security & Passwords" : "Pillar 2: Enclave Security & Access"}
+              </h3>
+              <span className="settings-pillar-badge">Pillar 2</span>
+            </div>
+            <button
+              type="button"
+              className="pillar-drawer-collapse-btn"
+              onClick={() => handleTogglePillar(2)}
+            >
+              Collapse ▴
+            </button>
+          </div>
+          <p className="muted" style={{ fontSize: "0.83rem", margin: "0 0 1.25rem 0" }}>
+            {simpleMode
+              ? "Protect your app with a PIN, biometrics, emergency master recovery phrase, and session kill-switch."
+              : "Hardened authentication guards, biometrics, master seed isolation, and global session revocation."}
+          </p>
 
         {/* App Lock & Inactivity Guard */}
         <div className="section" style={{ background: "var(--surface-card)", border: "1px solid var(--border-card)", borderRadius: "8px", padding: "1.15rem", marginBottom: "1rem" }}>
@@ -968,19 +1266,34 @@ export default function KeysManager({
           </div>
         </div>
       </div>
+      )}
 
       {/* ============================================================ */}
       {/* PILLAR 3: REDUNDANCY, STORAGE & UPDATES                      */}
       {/* ============================================================ */}
-      <div className="settings-pillar pillar-redundancy" data-testid="pillar-redundancy-updates">
-        <div className="settings-pillar-header">
-          <span style={{ fontSize: "1.25rem" }}>{"\uD83D\uDEE1\uFE0F"}</span>
-          <h3 className="settings-pillar-title">Pillar 3: Redundancy, Storage &amp; Updates</h3>
-          <span className="settings-pillar-badge">Pillar 3</span>
-        </div>
-        <p className="muted" style={{ fontSize: "0.83rem", margin: "0 0 1.25rem 0" }}>
-          Sovereign offline backup archives, cryptographic software update verification, and fail-safe recovery.
-        </p>
+      {expandedPillars.has(3) && (
+        <div className="pillar-expanded-drawer settings-pillar pillar-redundancy" data-testid="pillar-3-drawer">
+          <div className="pillar-drawer-header">
+            <div className="pillar-drawer-title-group">
+              <span style={{ fontSize: "1.3rem" }}>{"\uD83D\uDEE1\uFE0F"}</span>
+              <h3 className="pillar-drawer-title">
+                {simpleMode ? "Backups, Updates & Safety" : "Pillar 3: Redundancy, Storage & Updates"}
+              </h3>
+              <span className="settings-pillar-badge">Pillar 3</span>
+            </div>
+            <button
+              type="button"
+              className="pillar-drawer-collapse-btn"
+              onClick={() => handleTogglePillar(3)}
+            >
+              Collapse ▴
+            </button>
+          </div>
+          <p className="muted" style={{ fontSize: "0.83rem", margin: "0 0 1.25rem 0" }}>
+            {simpleMode
+              ? "Save your data to an encrypted file, check for updates, and emergency rollback."
+              : "Sovereign offline backup archives, cryptographic software update verification, and fail-safe recovery."}
+          </p>
 
         {/* Unified Sovereign Backup Card */}
         <div className="section" style={{ background: "var(--surface-card)", border: "1px solid var(--border-card)", borderRadius: "8px", padding: "1.25rem", marginBottom: "1rem" }}>
@@ -1281,6 +1594,7 @@ export default function KeysManager({
           </div>
         </details>
       </div>
+      )}
 
       {/* ========== Hardened Master Seed Reveal Modal ========== */}
       {showSeedModal && (

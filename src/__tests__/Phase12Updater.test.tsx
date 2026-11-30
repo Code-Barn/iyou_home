@@ -198,6 +198,9 @@ describe("KeysManager Update & Rollback Settings Phase 12", () => {
   it("renders Software Updates & Verification card with update policies", async () => {
     render(<KeysManager />);
 
+    const pillar3 = await screen.findByTestId("pillar-redundancy-updates");
+    fireEvent.click(pillar3);
+
     expect(await screen.findByRole("heading", { name: /Software Updates & Verification/i })).toBeInTheDocument();
     expect(screen.getByText(/Air-Gapped \/ Locked/i)).toBeInTheDocument();
     expect(screen.getByText(/Manual Review/i)).toBeInTheDocument();
@@ -206,6 +209,9 @@ describe("KeysManager Update & Rollback Settings Phase 12", () => {
 
   it("updates policy preference when radio option changes", async () => {
     render(<KeysManager />);
+
+    const pillar3 = await screen.findByTestId("pillar-redundancy-updates");
+    fireEvent.click(pillar3);
 
     await waitFor(() => {
       expect(screen.getByText(/Air-Gapped \/ Locked/i)).toBeInTheDocument();
@@ -226,6 +232,9 @@ describe("KeysManager Update & Rollback Settings Phase 12", () => {
   it("triggers check for updates and surfaces vetting modal", async () => {
     render(<KeysManager />);
 
+    const pillar3 = await screen.findByTestId("pillar-redundancy-updates");
+    fireEvent.click(pillar3);
+
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /Check for Updates Now/i })).toBeInTheDocument();
     });
@@ -243,6 +252,9 @@ describe("KeysManager Update & Rollback Settings Phase 12", () => {
 
   it("renders One-Click Binary Rollback button and executes rollback", async () => {
     render(<KeysManager />);
+
+    const pillar3 = await screen.findByTestId("pillar-redundancy-updates");
+    fireEvent.click(pillar3);
 
     await waitFor(() => {
       expect(screen.getByText("One-Click Binary Rollback")).toBeInTheDocument();
