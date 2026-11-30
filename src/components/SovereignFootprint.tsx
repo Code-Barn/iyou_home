@@ -44,6 +44,14 @@ function formatBytes(bytes: number): string {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
 }
 
+function hexToRgba(hex: string, alpha: number): string {
+  const cleanHex = hex.replace("#", "");
+  const r = parseInt(cleanHex.substring(0, 2), 16);
+  const g = parseInt(cleanHex.substring(2, 4), 16);
+  const b = parseInt(cleanHex.substring(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
 const FOOTPRINT_COLLAPSED_KEY = "iyou_footprint_collapsed";
 
 export default function SovereignFootprint() {
@@ -254,10 +262,10 @@ export default function SovereignFootprint() {
         }}
       >
         <div>
-          <h3 style={{ margin: 0, fontSize: "1.05rem", color: "#1e293b" }}>
+          <h3 style={{ margin: 0, fontSize: "1.05rem", color: "var(--text-primary)" }}>
             🏛️ Sovereign Ecosystem Footprint
           </h3>
-          <div style={{ fontSize: "0.8rem", color: "#64748b", marginTop: "0.15rem" }}>
+          <div style={{ fontSize: "0.8rem", color: "var(--text-muted)", marginTop: "0.15rem" }}>
             Local Personal Data Store metrics &amp; satellite mesh anchors · {footprint?.registered_ledgers_count ?? 0} registered ledgers
           </div>
         </div>
@@ -268,13 +276,13 @@ export default function SovereignFootprint() {
             data-testid="footprint-collapse-toggle"
             onClick={toggleCollapse}
             style={{
-              background: isCollapsed ? "#e0e7ff" : "#f1f5f9",
-              border: "1px solid #cbd5e1",
+              background: isCollapsed ? "var(--pill-active-bg, var(--accent-violet))" : "var(--surface-subtle)",
+              border: `1px solid ${isCollapsed ? "var(--accent-violet)" : "var(--border-card)"}`,
               borderRadius: "6px",
               padding: "0.35rem 0.75rem",
               fontSize: "0.8rem",
               fontWeight: 600,
-              color: isCollapsed ? "#3730a3" : "#475569",
+              color: isCollapsed ? "#ffffff" : "var(--text-secondary)",
               cursor: "pointer",
               transition: "all 0.15s",
             }}
@@ -287,13 +295,13 @@ export default function SovereignFootprint() {
               type="button"
               onClick={() => setShowExtended(!showExtended)}
               style={{
-                background: showExtended ? "#e0e7ff" : "#f1f5f9",
-                border: "1px solid #cbd5e1",
+                background: showExtended ? "var(--pill-active-bg, var(--accent-violet))" : "var(--surface-subtle)",
+                border: `1px solid ${showExtended ? "var(--accent-violet)" : "var(--border-card)"}`,
                 borderRadius: "6px",
                 padding: "0.35rem 0.75rem",
                 fontSize: "0.8rem",
                 fontWeight: 600,
-                color: showExtended ? "#3730a3" : "#475569",
+                color: showExtended ? "#ffffff" : "var(--text-secondary)",
                 cursor: "pointer",
                 transition: "all 0.15s",
               }}
@@ -307,12 +315,12 @@ export default function SovereignFootprint() {
             onClick={fetchFootprint}
             disabled={loading}
             style={{
-              background: "transparent",
-              border: "1px solid #cbd5e1",
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border-card)",
               borderRadius: "6px",
               padding: "0.35rem 0.75rem",
               fontSize: "0.8rem",
-              color: "#475569",
+              color: "var(--text-secondary)",
               cursor: "pointer",
             }}
           >
@@ -332,9 +340,9 @@ export default function SovereignFootprint() {
             overflowX: "auto",
             whiteSpace: "nowrap",
             padding: "0.5rem 0.75rem",
-            border: "1px solid #e2e8f0",
+            border: "1px solid var(--border-card)",
             borderRadius: "8px",
-            background: "#f8fafc",
+            background: "var(--surface-subtle)",
             minHeight: "2.4rem",
           }}
         >
@@ -347,8 +355,8 @@ export default function SovereignFootprint() {
                   display: "inline-flex",
                   alignItems: "center",
                   gap: "0.35rem",
-                  background: c.bg,
-                  border: `1px solid ${c.border}`,
+                  background: hexToRgba(c.color, 0.16),
+                  border: `1px solid ${hexToRgba(c.color, 0.35)}`,
                   color: c.color,
                   padding: "0.2rem 0.6rem",
                   borderRadius: "999px",
@@ -366,7 +374,7 @@ export default function SovereignFootprint() {
             <span
               style={{
                 fontSize: "0.8rem",
-                color: "#64748b",
+                color: "var(--text-muted)",
                 fontStyle: "italic",
               }}
             >
@@ -388,14 +396,16 @@ export default function SovereignFootprint() {
               <div
                 key={c.app}
                 style={{
-                  background: c.bg,
-                  border: `1px solid ${c.border}`,
+                  background: "var(--surface-card)",
+                  border: "1px solid var(--border-card)",
+                  borderTop: `3px solid ${c.color}`,
                   borderRadius: "10px",
                   padding: "1rem",
                   display: "flex",
                   flexDirection: "column",
                   justifyContent: "space-between",
                   transition: "transform 0.15s, box-shadow 0.15s",
+                  boxShadow: "0 1px 3px rgba(0, 0, 0, 0.1)",
                 }}
               >
                 <div>
@@ -412,27 +422,27 @@ export default function SovereignFootprint() {
                       style={{
                         fontSize: "0.72rem",
                         fontWeight: 700,
-                        textTransform: "uppercase",
-                        letterSpacing: "0.05em",
+                        letterSpacing: "0.03em",
                         color: c.color,
-                        background: "rgba(255,255,255,0.7)",
-                        padding: "0.15rem 0.45rem",
+                        background: "var(--surface-subtle)",
+                        border: "1px solid var(--border-card)",
+                        padding: "0.15rem 0.5rem",
                         borderRadius: "4px",
                       }}
                     >
-                      {c.app}
+                      {c.app.toLowerCase()}
                     </span>
                   </div>
-                  <div style={{ fontWeight: 700, fontSize: "0.92rem", color: "#1e293b" }}>
+                  <div style={{ fontWeight: 700, fontSize: "0.92rem", color: "var(--text-primary)" }}>
                     {c.title}
                   </div>
                   <div style={{ fontSize: "1.4rem", fontWeight: 800, color: c.color, margin: "0.35rem 0" }}>
                     {c.count}
                   </div>
-                  <div style={{ fontSize: "0.78rem", color: "#64748b" }}>{c.label}</div>
+                  <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>{c.label}</div>
                 </div>
 
-                <div style={{ marginTop: "0.85rem", paddingTop: "0.65rem", borderTop: "1px solid rgba(0,0,0,0.06)" }}>
+                <div style={{ marginTop: "0.85rem", paddingTop: "0.65rem", borderTop: "1px solid var(--border-subtle)" }}>
                   <a
                     href={c.url}
                     target="_blank"
@@ -460,12 +470,12 @@ export default function SovereignFootprint() {
               style={{
                 marginTop: "1.25rem",
                 paddingTop: "1rem",
-                borderTop: "1px dashed #cbd5e1",
+                borderTop: "1px dashed var(--border-card)",
               }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.75rem" }}>
                 <span style={{ fontSize: "1.1rem" }}>🌌</span>
-                <span style={{ fontWeight: 700, fontSize: "0.95rem", color: "#334155" }}>
+                <span style={{ fontWeight: 700, fontSize: "0.95rem", color: "var(--text-primary)" }}>
                   Extended Mesh Ecosystem (+5 Satellites)
                 </span>
               </div>
@@ -481,14 +491,16 @@ export default function SovereignFootprint() {
                   <div
                     key={c.app}
                     style={{
-                      background: c.bg,
-                      border: `1px solid ${c.border}`,
+                      background: "var(--surface-card)",
+                      border: "1px solid var(--border-card)",
+                      borderTop: `3px solid ${c.color}`,
                       borderRadius: "10px",
                       padding: "1rem",
                       display: "flex",
                       flexDirection: "column",
                       justifyContent: "space-between",
                       transition: "transform 0.15s, box-shadow 0.15s",
+                      boxShadow: "0 1px 3px rgba(0, 0, 0, 0.1)",
                     }}
                   >
                     <div>
@@ -505,27 +517,27 @@ export default function SovereignFootprint() {
                           style={{
                             fontSize: "0.72rem",
                             fontWeight: 700,
-                            textTransform: "uppercase",
-                            letterSpacing: "0.05em",
+                            letterSpacing: "0.03em",
                             color: c.color,
-                            background: "rgba(255,255,255,0.7)",
-                            padding: "0.15rem 0.45rem",
+                            background: "var(--surface-subtle)",
+                            border: "1px solid var(--border-card)",
+                            padding: "0.15rem 0.5rem",
                             borderRadius: "4px",
                           }}
                         >
-                          {c.app}
+                          {c.app.toLowerCase()}
                         </span>
                       </div>
-                      <div style={{ fontWeight: 700, fontSize: "0.92rem", color: "#1e293b" }}>
+                      <div style={{ fontWeight: 700, fontSize: "0.92rem", color: "var(--text-primary)" }}>
                         {c.title}
                       </div>
                       <div style={{ fontSize: "1.4rem", fontWeight: 800, color: c.color, margin: "0.35rem 0" }}>
                         {c.count}
                       </div>
-                      <div style={{ fontSize: "0.78rem", color: "#64748b" }}>{c.label}</div>
+                      <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>{c.label}</div>
                     </div>
 
-                    <div style={{ marginTop: "0.85rem", paddingTop: "0.65rem", borderTop: "1px solid rgba(0,0,0,0.06)" }}>
+                    <div style={{ marginTop: "0.85rem", paddingTop: "0.65rem", borderTop: "1px solid var(--border-subtle)" }}>
                       <a
                         href={c.url}
                         target="_blank"

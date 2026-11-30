@@ -425,16 +425,16 @@ export default function SovereigntyStatusPanel({
           gap: "0.75rem",
           marginBottom: "1rem",
           paddingBottom: "0.85rem",
-          borderBottom: "1px solid #f1f5f9",
+          borderBottom: "1px solid var(--border-card)",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: "0.6rem" }}>
           <span style={{ fontSize: "1.4rem" }}>🛡️</span>
           <div>
-            <div style={{ fontWeight: 700, fontSize: "1.05rem", color: "#0f172a" }}>
+            <div style={{ fontWeight: 700, fontSize: "1.05rem", color: "var(--text-primary)" }}>
               Private Enclave Sovereignty HUD
             </div>
-            <div style={{ fontSize: "0.8rem", color: "#64748b", marginTop: "0.1rem" }}>
+            <div style={{ fontSize: "0.8rem", color: "var(--text-muted)", marginTop: "0.1rem" }}>
               Hardware & local daemon capability matrix · Evaluated locally in-memory
             </div>
           </div>

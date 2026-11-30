@@ -35,10 +35,21 @@ export function isLocalDevMode(): boolean {
 
 /**
  * Returns the target URL for iyou_chat (standalone satellite).
- * Local dev defaults to http://127.0.0.1:8017; production to https://chat.iyou.me.
+ * Defaults canonically to https://chat.iyou.me across desktop, web, and local runtimes.
+ * Supports an explicit developer override via localStorage.getItem("iyou_chat_url").
  */
 export function getChatAppUrl(peerId?: string): string {
-  const base = isLocalDevMode() ? "http://127.0.0.1:8017" : "https://chat.iyou.me";
+  let base = "https://chat.iyou.me";
+  if (typeof window !== "undefined") {
+    try {
+      const override = localStorage.getItem("iyou_chat_url");
+      if (override && override.trim()) {
+        base = override.trim();
+      }
+    } catch {
+      // localStorage unavailable
+    }
+  }
   if (peerId && peerId.trim()) {
     return `${base}?peer=${encodeURIComponent(peerId.trim())}`;
   }

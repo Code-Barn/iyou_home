@@ -201,7 +201,7 @@ export default function AdminPanel() {
           <h3 style={{ fontSize: "1.05rem", fontWeight: 700, color: "var(--text-primary)", margin: 0 }}>
             {"\uD83D\uDEE1\uFE0F"} Satellite Admin
           </h3>
-          <div style={{ fontSize: "0.8rem", color: "#6b7280", marginTop: "0.25rem", display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+          <div style={{ fontSize: "0.8rem", color: "var(--text-muted)", marginTop: "0.25rem", display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
             <span
               data-testid="admin-role"
               style={PILL("#312e81", "#ffffff", "#312e81")}
@@ -345,7 +345,7 @@ export default function AdminPanel() {
                       {b.evidence_sha256 && (
                         <span
                           title={`Evidence: ${b.evidence_sha256}`}
-                          style={{ marginLeft: "0.4rem", fontSize: "0.7rem", color: "#6b7280" }}
+                          style={{ marginLeft: "0.4rem", fontSize: "0.7rem", color: "var(--text-muted)" }}
                         >
                           {"\u26A0\uFE0F"}
                         </span>
@@ -423,12 +423,16 @@ export default function AdminPanel() {
                     {inv.child_did ? shortDid(inv.child_did) : "unclaimed"}
                   </td>
                   <td style={{ padding: "0.5rem 0.6rem" }}>
-                    <span style={PILL("#eff6ff", "#1d4ed8", "#bfdbfe")}>{inv.tier}</span>
+                    <span style={PILL("rgba(59, 130, 246, 0.15)", "var(--accent-peer-blue)", "rgba(59, 130, 246, 0.35)")}>{inv.tier}</span>
                   </td>
                   <td style={{ padding: "0.5rem 0.6rem" }}>
                     <span
                       data-testid={`admin-graph-status-${inv.nonce}`}
-                      style={inv.status === "revoked" ? PILL("#fef2f2", "#b91c1c", "#fecaca") : PILL("#ecfdf5", "#047857", "#a7f3d0")}
+                      style={
+                        inv.status === "revoked"
+                          ? PILL("rgba(239, 68, 68, 0.15)", "var(--status-danger)", "rgba(239, 68, 68, 0.35)")
+                          : PILL("rgba(16, 185, 129, 0.15)", "var(--status-unlocked)", "rgba(16, 185, 129, 0.35)")
+                      }
                     >
                       {inv.status}
                     </span>

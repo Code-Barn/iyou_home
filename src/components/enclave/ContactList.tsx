@@ -559,10 +559,11 @@ export default function ContactList({
                       style={{
                         padding: "0.25rem 0.6rem",
                         fontSize: "0.75rem",
-                        background: "#eff6ff",
-                        color: "#1d4ed8",
-                        border: "1px solid #bfdbfe",
+                        background: "rgba(59, 130, 246, 0.15)",
+                        color: "var(--accent-peer-blue)",
+                        border: "1px solid rgba(59, 130, 246, 0.35)",
                         borderRadius: "4px",
+                        cursor: "pointer",
                       }}
                       title={`Open an OMEMO-sealed chat with ${contact.display_name} in Messages`}
                     >
@@ -574,10 +575,11 @@ export default function ContactList({
                       style={{
                         padding: "0.25rem 0.6rem",
                         fontSize: "0.75rem",
-                        background: "#fee2e2",
-                        color: "#b91c1c",
-                        border: "1px solid #fecaca",
+                        background: "rgba(239, 68, 68, 0.15)",
+                        color: "var(--status-danger)",
+                        border: "1px solid rgba(239, 68, 68, 0.35)",
                         borderRadius: "4px",
+                        cursor: "pointer",
                       }}
                     >
                       🗑️ Delete
@@ -810,10 +812,11 @@ export default function ContactList({
                 onClick={() => setDeleteConfirmPeerId(null)}
                 style={{
                   padding: "0.5rem 1rem",
-                  background: "#f3f4f6",
-                  color: "#374151",
-                  border: "1px solid #d1d5db",
+                  background: "var(--surface-subtle)",
+                  color: "var(--text-secondary)",
+                  border: "1px solid var(--border-card)",
                   borderRadius: "6px",
+                  cursor: "pointer",
                 }}
               >
                 Cancel
@@ -910,27 +913,27 @@ export default function ContactList({
             </p>
             <pre
               style={{
-                background: "#fef2f2",
+                background: "rgba(239, 68, 68, 0.1)",
                 padding: "0.75rem",
                 borderRadius: "6px",
                 fontSize: "0.8rem",
                 fontFamily: "monospace",
                 wordBreak: "break-all",
-                border: "1px solid #fecaca",
-                color: "#991b1b",
+                border: "1px solid rgba(239, 68, 68, 0.3)",
+                color: "var(--status-danger)",
               }}
             >
               {pendingCopyContact.peer_id}
             </pre>
             <div
               style={{
-                background: "#fffbeb",
-                border: "1px solid #fde68a",
+                background: "rgba(245, 158, 11, 0.12)",
+                border: "1px solid rgba(245, 158, 11, 0.35)",
                 borderRadius: "6px",
                 padding: "0.75rem",
                 marginBottom: "1rem",
                 fontSize: "0.8rem",
-                color: "#92400e",
+                color: "var(--status-warning, #f59e0b)",
                 lineHeight: 1.5,
               }}
             >
@@ -939,13 +942,13 @@ export default function ContactList({
             </div>
             <div
               style={{
-                background: "#eff6ff",
-                border: "1px solid #bfdbfe",
+                background: "rgba(59, 130, 246, 0.12)",
+                border: "1px solid rgba(59, 130, 246, 0.35)",
                 borderRadius: "6px",
                 padding: "0.75rem",
                 marginBottom: "1rem",
                 fontSize: "0.8rem",
-                color: "#1e40af",
+                color: "var(--accent-peer-blue)",
                 lineHeight: 1.5,
               }}
             >
@@ -965,10 +968,11 @@ export default function ContactList({
                 onClick={() => setPendingCopyContact(null)}
                 style={{
                   padding: "0.5rem 1rem",
-                  background: "#f3f4f6",
-                  color: "#374151",
-                  border: "1px solid #d1d5db",
+                  background: "var(--surface-subtle)",
+                  color: "var(--text-secondary)",
+                  border: "1px solid var(--border-card)",
                   borderRadius: "6px",
+                  cursor: "pointer",
                 }}
               >
                 Cancel
