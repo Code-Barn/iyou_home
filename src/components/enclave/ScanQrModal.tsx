@@ -16,8 +16,60 @@
  */
 
 import { useState, useEffect, useRef } from "react";
+import type { ChangeEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import jsQR from "jsqr";
 import { useSimpleMode } from "../../context/SimpleModeContext";
+
+async function decodeQrFromImageFile(file: File): Promise<string | null> {
+  let width = 0;
+  let height = 0;
+  let source: CanvasImageSource;
+  let revokeUrl: string | null = null;
+
+  if (typeof createImageBitmap === "function") {
+    const bitmap = await createImageBitmap(file);
+    width = bitmap.width;
+    height = bitmap.height;
+    source = bitmap;
+  } else {
+    const objectUrl = URL.createObjectURL(file);
+    revokeUrl = objectUrl;
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Could not load the selected image file."));
+      el.src = objectUrl;
+    });
+    width = img.naturalWidth || img.width;
+    height = img.naturalHeight || img.height;
+    source = img;
+  }
+
+  try {
+    if (!width || !height) {
+      return null;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("Unable to initialize 2D canvas for QR decoding.");
+    }
+    ctx.drawImage(source, 0, 0, width, height);
+    const imageData = ctx.getImageData(0, 0, width, height);
+    const decoded = jsQR(imageData.data, imageData.width, imageData.height);
+    return decoded?.data ?? null;
+  } finally {
+    if (revokeUrl) {
+      URL.revokeObjectURL(revokeUrl);
+    }
+    if ("close" in source && typeof (source as ImageBitmap).close === "function") {
+      (source as ImageBitmap).close();
+    }
+  }
+}
 
 interface ScanQrModalProps {
   isOpen: boolean;
@@ -33,15 +85,23 @@ export default function ScanQrModal({
   onPairRequest,
 }: ScanQrModalProps) {
   const { simpleMode } = useSimpleMode();
+  const supportsLiveCameraScan =
+    typeof navigator !== "undefined" &&
+    Boolean(navigator.mediaDevices?.getUserMedia) &&
+    typeof window !== "undefined" &&
+    "BarcodeDetector" in window;
+
   const [activeTab, setActiveTab] = useState<"camera" | "paste">("paste");
   const [inputText, setInputText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [decodingImage, setDecodingImage] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
-  // Camera state
+  // Camera & image file input state
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
 
   // Stop camera tracks cleanly
@@ -234,6 +294,32 @@ export default function ScanQrModal({
     }
   };
 
+  const handleImageFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    setDecodingImage(true);
+    setError(null);
+    setSuccessMessage(null);
+
+    try {
+      const decodedPayload = await decodeQrFromImageFile(file);
+      if (!decodedPayload) {
+        setError("No QR code found in the selected image. Try a clearer screenshot or paste the URI directly.");
+        return;
+      }
+
+      setActiveTab("paste");
+      setInputText(decodedPayload);
+      await handleProcessPayload(decodedPayload);
+    } catch (err: any) {
+      setError(err?.message || "Failed to decode QR code from the selected image.");
+    } finally {
+      setDecodingImage(false);
+      e.target.value = "";
+    }
+  };
+
   return (
     <div className="modal-overlay" onClick={onClose} data-testid="scan-qr-modal">
       <div
@@ -288,6 +374,7 @@ export default function ScanQrModal({
         <div
           style={{
             display: "flex",
+            flexWrap: "wrap",
             gap: "0.5rem",
             marginBottom: "1rem",
             borderBottom: "1px solid var(--border-card)",
@@ -310,22 +397,53 @@ export default function ScanQrModal({
           >
             📋 Paste URI / Card
           </button>
+
           <button
             type="button"
-            onClick={() => setActiveTab("camera")}
+            data-testid="load-qr-image-btn"
+            disabled={busy || decodingImage}
+            onClick={() => fileInputRef.current?.click()}
             style={{
               padding: "0.45rem 0.9rem",
-              background: activeTab === "camera" ? "var(--pill-active-bg)" : "var(--surface-subtle)",
-              color: activeTab === "camera" ? "var(--pill-active-fg)" : "var(--text-secondary)",
-              border: "1px solid " + (activeTab === "camera" ? "var(--accent-violet)" : "var(--border-card)"),
+              background: "var(--surface-subtle)",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border-card)",
               borderRadius: "6px",
               fontWeight: 600,
               fontSize: "0.82rem",
-              cursor: "pointer",
+              cursor: busy || decodingImage ? "not-allowed" : "pointer",
+              opacity: busy || decodingImage ? 0.65 : 1,
             }}
           >
-            📷 Camera Scanner
+            {decodingImage ? "⏳ Decoding QR…" : "🖼️ Load QR Image"}
           </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            data-testid="qr-image-file-input"
+            onChange={handleImageFileChange}
+            style={{ display: "none" }}
+          />
+
+          {supportsLiveCameraScan && (
+            <button
+              type="button"
+              onClick={() => setActiveTab("camera")}
+              style={{
+                padding: "0.45rem 0.9rem",
+                background: activeTab === "camera" ? "var(--pill-active-bg)" : "var(--surface-subtle)",
+                color: activeTab === "camera" ? "var(--pill-active-fg)" : "var(--text-secondary)",
+                border: "1px solid " + (activeTab === "camera" ? "var(--accent-violet)" : "var(--border-card)"),
+                borderRadius: "6px",
+                fontWeight: 600,
+                fontSize: "0.82rem",
+                cursor: "pointer",
+              }}
+            >
+              📷 Camera Scanner
+            </button>
+          )}
         </div>
 
         {/* Feedback Banners */}

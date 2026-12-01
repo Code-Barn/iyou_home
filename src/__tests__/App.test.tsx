@@ -260,6 +260,22 @@ describe("App", () => {
     expect(screen.getAllByText(/Enclave Active/i).length).toBeGreaterThanOrEqual(1);
   });
 
+  it("portals QuickDispatchModal backdrop directly under document.body outside sticky-nav-shell", async () => {
+    await renderReadyApp();
+
+    const dispatchBtn = screen.getByRole("button", { name: /Dispatch/i });
+    await act(async () => {
+      fireEvent.click(dispatchBtn);
+    });
+
+    const overlay = await screen.findByTestId("quick-dispatch-modal-overlay");
+    expect(overlay.parentElement).toBe(document.body);
+
+    const stickyShell = document.querySelector(".sticky-nav-shell");
+    expect(stickyShell).toBeInTheDocument();
+    expect(stickyShell?.contains(overlay)).toBe(false);
+  });
+
   it("navigates to Services tab and renders service list", async () => {
     await renderReadyApp();
 

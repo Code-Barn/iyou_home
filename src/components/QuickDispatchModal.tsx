@@ -16,6 +16,7 @@
  */
 
 import { useState, useRef, useEffect } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Profile } from "../lib/types";
 
@@ -420,8 +421,9 @@ export default function QuickDispatchModal({
     }
   };
 
-  return (
+  const modalContent = (
     <div
+      data-testid="quick-dispatch-modal-overlay"
       style={{
         position: "fixed",
         inset: 0,
@@ -1073,4 +1075,8 @@ export default function QuickDispatchModal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(modalContent, document.body)
+    : modalContent;
 }
