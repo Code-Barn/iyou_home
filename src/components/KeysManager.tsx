@@ -23,7 +23,6 @@ import type { Profile, UpdateMetadata, UpdatePolicy, UpdatePreferences, UserPref
 import { DEFAULT_USER_PREFERENCES } from "../lib/types";
 import {
   INACTIVITY_TIMEOUT_OPTIONS,
-  SIGNING_GRACE_PERIOD_OPTIONS,
   isValidAppLockPin,
   loadUserPreferences,
   saveUserPreferences,
@@ -1045,8 +1044,16 @@ export default function KeysManager({
                   setLockErrorMessage(null);
                   setShowPinModal(true);
                 }}
-                className="btn-secondary bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-medium rounded-lg transition-colors"
-                style={{ fontSize: "0.82rem", padding: "0.35rem 0.75rem" }}
+                style={{
+                  fontSize: "0.82rem",
+                  padding: "0.35rem 0.75rem",
+                  background: "var(--surface-subtle)",
+                  border: "1px solid var(--border-card)",
+                  color: "var(--text-primary)",
+                  borderRadius: "6px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
               >
                 {appPrefs?.app_lock_pin_hash ? "Change PIN" : "Set 6-Digit PIN"}
               </button>
@@ -1070,29 +1077,6 @@ export default function KeysManager({
                   }}
                 >
                   {INACTIVITY_TIMEOUT_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
-                <label style={{ fontSize: "0.85rem", fontWeight: 500 }}>Signing session grace period:</label>
-                <select
-                  aria-label="Signing session grace period"
-                  value={appPrefs.signing_grace_period_minutes ?? 0}
-                  onChange={(e) => handleChangeGracePeriod(Number(e.target.value))}
-                  style={{
-                    padding: "0.35rem 0.6rem",
-                    borderRadius: "6px",
-                    border: "1px solid var(--border-card)",
-                    background: "var(--surface-sunken)",
-                    color: "var(--text-primary)",
-                    fontSize: "0.85rem",
-                  }}
-                >
-                  {SIGNING_GRACE_PERIOD_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
                     </option>
@@ -1146,8 +1130,16 @@ export default function KeysManager({
                     <button
                       type="button"
                       onClick={handleRemoveBiometrics}
-                      className="btn-destructive bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900 font-medium rounded-lg transition-colors"
-                      style={{ fontSize: "0.8rem", padding: "0.25rem 0.55rem" }}
+                      style={{
+                        fontSize: "0.8rem",
+                        padding: "0.25rem 0.6rem",
+                        background: "rgba(239, 68, 68, 0.12)",
+                        border: "1px solid rgba(239, 68, 68, 0.35)",
+                        color: "var(--status-danger)",
+                        borderRadius: "6px",
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
                     >
                       Remove Biometrics
                     </button>
@@ -1157,8 +1149,17 @@ export default function KeysManager({
                     type="button"
                     onClick={handleEnrollBiometrics}
                     disabled={biometricEnrolling}
-                    className="btn-secondary bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-medium rounded-lg transition-colors"
-                    style={{ fontSize: "0.82rem", padding: "0.35rem 0.75rem" }}
+                    style={{
+                      fontSize: "0.82rem",
+                      padding: "0.35rem 0.75rem",
+                      background: "var(--surface-subtle)",
+                      border: "1px solid var(--border-card)",
+                      color: "var(--text-primary)",
+                      borderRadius: "6px",
+                      fontWeight: 600,
+                      cursor: biometricEnrolling ? "not-allowed" : "pointer",
+                      opacity: biometricEnrolling ? 0.6 : 1,
+                    }}
                   >
                     {biometricEnrolling ? "Enrolling…" : "\uD83D\uDC64 Enroll Biometrics / Passkey"}
                   </button>

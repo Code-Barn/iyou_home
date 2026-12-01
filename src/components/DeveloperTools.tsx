@@ -39,10 +39,10 @@ export default function DeveloperTools({ activeProfile }: DeveloperToolsProps = 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }}>
       <div>
-        <h2 style={{ fontSize: "1.35rem", fontWeight: 700, margin: "0 0 0.5rem 0", color: "#0f172a" }}>
+        <h2 style={{ fontSize: "1.35rem", fontWeight: 700, margin: "0 0 0.5rem 0", color: "var(--text-primary)" }}>
           Developer Tools
         </h2>
-        <p style={{ fontSize: "0.88rem", color: "#64748b", margin: 0 }}>
+        <p style={{ fontSize: "0.88rem", color: "var(--text-secondary)", margin: 0 }}>
           Internal enclave testing, raw challenge signing, and local protocol verification harnesses.
         </p>
       </div>
@@ -53,9 +53,9 @@ export default function DeveloperTools({ activeProfile }: DeveloperToolsProps = 
       {/* Collapsible Local XMPP Loopback Harness Section */}
       <div
         style={{
-          border: "1px solid #e2e8f0",
+          border: "1px solid var(--border-card)",
           borderRadius: "8px",
-          background: "#ffffff",
+          background: "var(--surface-card)",
           overflow: "hidden",
           boxShadow: "0 1px 3px rgba(0, 0, 0, 0.05)",
         }}
@@ -69,21 +69,21 @@ export default function DeveloperTools({ activeProfile }: DeveloperToolsProps = 
             alignItems: "center",
             justifyContent: "space-between",
             padding: "0.85rem 1.25rem",
-            background: isHarnessOpen ? "#f8fafc" : "#ffffff",
+            background: isHarnessOpen ? "var(--surface-subtle)" : "var(--surface-card)",
             border: "none",
-            borderBottom: isHarnessOpen ? "1px solid #e2e8f0" : "none",
+            borderBottom: isHarnessOpen ? "1px solid var(--border-card)" : "none",
             cursor: "pointer",
             textAlign: "left",
             fontSize: "0.95rem",
             fontWeight: 600,
-            color: "#1e293b",
+            color: "var(--text-primary)",
           }}
         >
           <span style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
             <span>💬</span>
             <span>Local XMPP Loopback Harness (:5222)</span>
           </span>
-          <span style={{ fontSize: "0.85rem", color: "#64748b" }}>
+          <span style={{ fontSize: "0.85rem", color: "var(--text-muted)" }}>
             {isHarnessOpen ? "▲ Hide Harness" : "▼ Show Harness"}
           </span>
         </button>
@@ -95,9 +95,9 @@ export default function DeveloperTools({ activeProfile }: DeveloperToolsProps = 
               style={{
                 padding: "0.75rem 1rem",
                 borderRadius: "6px",
-                background: "#fef3c7",
-                border: "1px solid #fde68a",
-                color: "#92400e",
+                background: "rgba(245, 158, 11, 0.12)",
+                border: "1px solid rgba(245, 158, 11, 0.3)",
+                color: "var(--text-primary)",
                 fontSize: "0.85rem",
                 lineHeight: 1.5,
                 marginBottom: "1rem",
@@ -116,12 +116,12 @@ export default function DeveloperTools({ activeProfile }: DeveloperToolsProps = 
                 alignItems: "center",
                 marginBottom: "1rem",
                 padding: "0.75rem",
-                background: "#f8fafc",
+                background: "var(--surface-subtle)",
                 borderRadius: "6px",
-                border: "1px solid #e2e8f0",
+                border: "1px solid var(--border-card)",
               }}
             >
-              <label style={{ fontSize: "0.82rem", fontWeight: 600, color: "#475569" }}>
+              <label style={{ fontSize: "0.82rem", fontWeight: 600, color: "var(--text-secondary)" }}>
                 Target Peer ID:
                 <input
                   type="text"
@@ -132,13 +132,15 @@ export default function DeveloperTools({ activeProfile }: DeveloperToolsProps = 
                     padding: "0.3rem 0.5rem",
                     fontSize: "0.82rem",
                     borderRadius: "4px",
-                    border: "1px solid #cbd5e1",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-primary)",
                     minWidth: "220px",
                   }}
                 />
               </label>
 
-              <label style={{ fontSize: "0.82rem", fontWeight: 600, color: "#475569" }}>
+              <label style={{ fontSize: "0.82rem", fontWeight: 600, color: "var(--text-secondary)" }}>
                 Display Name:
                 <input
                   type="text"
@@ -149,7 +151,9 @@ export default function DeveloperTools({ activeProfile }: DeveloperToolsProps = 
                     padding: "0.3rem 0.5rem",
                     fontSize: "0.82rem",
                     borderRadius: "4px",
-                    border: "1px solid #cbd5e1",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-primary)",
                     minWidth: "180px",
                   }}
                 />
@@ -160,10 +164,10 @@ export default function DeveloperTools({ activeProfile }: DeveloperToolsProps = 
             <div
               style={{
                 height: "500px",
-                border: "1px solid #cbd5e1",
+                border: "1px solid var(--border-card)",
                 borderRadius: "8px",
                 overflow: "hidden",
-                background: "#ffffff",
+                background: "var(--surface-card)",
               }}
             >
               <PeerChat

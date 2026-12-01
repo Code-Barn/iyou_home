@@ -205,10 +205,10 @@ export default function PeerChat({ contact, onBack, onActivity, fill }: PeerChat
         display: "flex",
         flexDirection: "column",
         height: fill ? "100%" : "min(68vh, 620px)",
-        border: fill ? "none" : "1px solid #e5e7eb",
+        border: fill ? "none" : "1px solid var(--border-card)",
         borderRadius: fill ? 0 : "12px",
         overflow: "hidden",
-        background: "white",
+        background: "var(--surface-card)",
       }}
     >
       <ChatHeader
@@ -225,9 +225,9 @@ export default function PeerChat({ contact, onBack, onActivity, fill }: PeerChat
           style={{
             padding: "0.5rem 1rem",
             fontSize: "0.78rem",
-            color: "#dc2626",
-            background: "#fef2f2",
-            borderBottom: "1px solid #fecaca",
+            color: "var(--status-danger)",
+            background: "rgba(239, 68, 68, 0.12)",
+            borderBottom: "1px solid rgba(239, 68, 68, 0.3)",
           }}
         >
           {error}
