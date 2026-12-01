@@ -75,6 +75,9 @@ export default function MyContactQrModal({
     if (activeProfile.nostr_pubkey_hex) {
       params.set("pubkey", activeProfile.nostr_pubkey_hex);
     }
+    if (activeProfile.handle) {
+      params.set("handle", activeProfile.handle.replace(/^@+/, "").trim());
+    }
     return `iyoucontact://add?${params.toString()}`;
   }, [activeProfile]);
 
@@ -236,6 +239,22 @@ export default function MyContactQrModal({
             <span style={{ fontWeight: 700, fontSize: "1rem", color: "var(--text-primary)" }}>
               {activeProfile.profile_name}
             </span>
+            {activeProfile.handle && (
+              <span
+                className="font-mono"
+                style={{
+                  fontSize: "0.78rem",
+                  padding: "0.12rem 0.5rem",
+                  borderRadius: "999px",
+                  background: "var(--surface-subtle)",
+                  color: "var(--accent-violet-light)",
+                  border: "1px solid var(--border-card)",
+                  fontWeight: 600,
+                }}
+              >
+                @{activeProfile.handle.replace(/^@+/, "").trim()}
+              </span>
+            )}
             <span
               style={{
                 fontSize: "0.72rem",

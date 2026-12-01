@@ -187,6 +187,49 @@ describe("OMNI-ENCLAVE-UI-V1 and Simple Mode Audit Tests", () => {
       expect(screen.getByText("Personal Main")).toBeInTheDocument();
       expect(screen.queryByText(/did:key:z6MkuVNs/)).not.toBeInTheDocument();
     });
+
+    it("renders @handle alongside persona label in GlobalStatusBar for Level 1+ profiles and never for Level 0", () => {
+      const profileWithHandle: Profile = {
+        ...mockProfiles[1],
+        handle: "dcbyers13",
+        nip05: "dcbyers13@iyou.me",
+      };
+
+      const { rerender } = render(
+        <GlobalStatusBar
+          onNavigateEnclave={vi.fn()}
+          activeProfile={profileWithHandle}
+          simpleMode={false}
+        />
+      );
+      expect(screen.getByText("Personal Main (L1) · @dcbyers13")).toBeInTheDocument();
+
+      rerender(
+        <SimpleModeContext.Provider value={{ simpleMode: true, setSimpleMode: vi.fn() }}>
+          <GlobalStatusBar
+            onNavigateEnclave={vi.fn()}
+            activeProfile={profileWithHandle}
+            simpleMode={true}
+          />
+        </SimpleModeContext.Provider>
+      );
+      expect(screen.getByText("Personal Main · @dcbyers13")).toBeInTheDocument();
+
+      // Level 0 Anchor must never display a public handle
+      const anchorWithSpoofedHandle: Profile = {
+        ...mockProfiles[0],
+        handle: "root_should_not_show",
+      };
+      rerender(
+        <GlobalStatusBar
+          onNavigateEnclave={vi.fn()}
+          activeProfile={anchorWithSpoofedHandle}
+          simpleMode={false}
+        />
+      );
+      expect(screen.getByText("Anchor (L0)")).toBeInTheDocument();
+      expect(screen.queryByText(/@root_should_not_show/)).not.toBeInTheDocument();
+    });
   });
 
   describe("ProjectZero Simple Mode presentation", () => {

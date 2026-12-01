@@ -33,6 +33,7 @@ import UpdateVettingModal from "./updater/UpdateVettingModal";
 import FamilyEnclave from "./family/FamilyEnclave";
 import DependentsManager from "./DependentsManager";
 import EnclaveSegmentedPill from "./ui/EnclaveSegmentedPill";
+import InfoTooltip from "./ui/InfoTooltip";
 import { useSimpleMode } from "../context/SimpleModeContext";
 
 export interface KeysManagerProps {
@@ -985,6 +986,11 @@ export default function KeysManager({
           <details style={{ marginTop: "1rem", paddingTop: "0.75rem", borderTop: "1px solid var(--border-card)" }}>
             <summary style={{ cursor: "pointer", fontSize: "0.85rem", fontWeight: 600, color: "var(--text-secondary)", userSelect: "none" }}>
               {"\uD83D\uDD17"} Edge Child Pods &amp; Shamir Escrow (RFC-005)
+              <InfoTooltip
+                label="Shamir Edge Pods (RFC-005)"
+                align="left"
+                content="Splits a supervised child pod's recovery seed into 3 Shamir shares (2-of-3 threshold): one held in your enclave, one on the satellite, and one on an offline cold sheet for safe recovery and age-18 graduation."
+              />
             </summary>
             <div style={{ marginTop: "0.75rem" }}>
               <FamilyEnclave />
@@ -1086,8 +1092,13 @@ export default function KeysManager({
 
               {/* Anti-Coercion Mode Segmented Pill */}
               <div style={{ marginTop: "0.5rem" }}>
-                <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "block", marginBottom: "0.4rem" }}>
+                <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "inline-flex", alignItems: "center", marginBottom: "0.4rem" }}>
                   Anti-Coercion Unlock Mode:
+                  <InfoTooltip
+                    label="Anti-Coercion Unlock Mode"
+                    align="left"
+                    content="Biometric Only offers the fastest daily unlock. PIN / Passphrase blocks forced biometric unlocks under coercion. 2FA (Bio + PIN) requires both biometrics and your PIN sequentially."
+                  />
                 </label>
                 <EnclaveSegmentedPill
                   ariaLabel="Anti-coercion lock mode"
@@ -1104,8 +1115,13 @@ export default function KeysManager({
 
               {/* Grace Period Segmented Pill */}
               <div style={{ marginTop: "0.5rem" }}>
-                <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "block", marginBottom: "0.4rem" }}>
+                <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "inline-flex", alignItems: "center", marginBottom: "0.4rem" }}>
                   Signing Grace Window:
+                  <InfoTooltip
+                    label="Signing Grace Window"
+                    align="left"
+                    content="Controls how long your enclave stays authorized for Port 9001 satellite signing requests after unlock. Choose Always Prompt for per-request verification, or a timed window (15 min, 1 hour, 4 hours)."
+                  />
                 </label>
                 <EnclaveSegmentedPill
                   ariaLabel="Signing session grace window pill"
@@ -1217,7 +1233,14 @@ export default function KeysManager({
         <div className="section" style={{ background: "var(--surface-card)", border: "1px solid var(--border-card)", borderRadius: "8px", padding: "1.15rem", marginBottom: "1rem" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem" }}>
             <div>
-              <h3 style={{ margin: "0 0 0.35rem 0" }}>{"\uD83D\uDD11"} Master Root Seed</h3>
+              <h3 style={{ margin: "0 0 0.35rem 0", display: "inline-flex", alignItems: "center" }}>
+                <span>{"\uD83D\uDD11"} Master Root Seed</span>
+                <InfoTooltip
+                  label="Master Root Seed"
+                  align="left"
+                  content="All Ed25519 DIDs and secp256k1 Nostr keys derive deterministically from this single 32-byte root seed. It stays air-gapped inside your enclave—never share it or paste it into any website."
+                />
+              </h3>
               <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
                 Your 64-character hex master seed is the cryptographic root of all personas. Protected behind PIN challenge.
               </p>
@@ -1300,7 +1323,14 @@ export default function KeysManager({
         <div className="section" style={{ background: "var(--surface-card)", border: "1px solid var(--border-card)", borderRadius: "8px", padding: "1.25rem", marginBottom: "1rem" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginBottom: "0.85rem" }}>
             <div>
-              <h3 style={{ margin: "0 0 0.35rem 0" }}>{"\uD83D\uDEE1\uFE0F"} Sovereign Data Redundancy &amp; Backup</h3>
+              <h3 style={{ margin: "0 0 0.35rem 0", display: "inline-flex", alignItems: "center" }}>
+                <span>{"\uD83D\uDEE1\uFE0F"} Sovereign Data Redundancy &amp; Backup</span>
+                <InfoTooltip
+                  label="Sovereign Data Redundancy & Backup"
+                  align="left"
+                  content="Creates a password-encrypted AES-256-GCM .iyoubackup archive containing your vault keys, contacts, paired devices, preferences, and local ledgers for offline disaster recovery."
+                />
+              </h3>
               <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
                 Export or restore encrypted <code>.iyoubackup</code> archives of your vault, contacts, and preferences.
               </p>
