@@ -40,7 +40,7 @@ export default function MessageThread({ messages, emptyText }: MessageThreadProp
         flexDirection: "column",
         gap: "0.5rem",
         padding: "1rem",
-        background: "#f9fafb",
+        background: "var(--surface-sunken)",
       }}
     >
       {messages.length === 0 ? (
@@ -48,7 +48,7 @@ export default function MessageThread({ messages, emptyText }: MessageThreadProp
           style={{
             margin: "auto",
             textAlign: "center",
-            color: "#9ca3af",
+            color: "var(--text-muted)",
             fontSize: "0.85rem",
             maxWidth: "24rem",
             lineHeight: 1.6,

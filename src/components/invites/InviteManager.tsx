@@ -277,7 +277,7 @@ export default function InviteManager() {
         invoke<{ peer_id: string }[]>("list_contacts").catch(() => []),
       ]);
       setIssuer(status);
-      setInvites(records);
+      setInvites(records ?? []);
       setContacts(contactList ?? []);
       setError(null);
     } catch (err) {

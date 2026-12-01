@@ -314,6 +314,26 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
 
       expect(await screen.findByTestId("revoke-success-msg")).toBeInTheDocument();
     });
+
+    it("renders signing grace window segmented pill without duplicate dropdown in Pillar 2", async () => {
+      const lockedPrefs: UserPreferences = {
+        ...defaultPrefs,
+        app_lock_enabled: true,
+        app_lock_pin_hash: PIN_123456_HASH,
+      };
+
+      render(<KeysManager prefs={lockedPrefs} />);
+
+      const pillar2 = await screen.findByTestId("pillar-enclave-security");
+      fireEvent.click(pillar2);
+
+      // Verify canonical segmented pill exists
+      expect(await screen.findByLabelText(/Signing session grace window pill/i)).toBeInTheDocument();
+
+      // Verify redundant select dropdown does NOT exist
+      expect(screen.queryByLabelText(/^Signing session grace period$/i)).not.toBeInTheDocument();
+      expect(screen.queryByTestId("signing-grace-period-select")).not.toBeInTheDocument();
+    });
   });
 
   describe("Pillar 3: Redundancy, Storage & Updates", () => {

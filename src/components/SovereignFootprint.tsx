@@ -276,13 +276,13 @@ export default function SovereignFootprint() {
             data-testid="footprint-collapse-toggle"
             onClick={toggleCollapse}
             style={{
-              background: isCollapsed ? "var(--pill-active-bg, var(--accent-violet))" : "var(--surface-subtle)",
-              border: `1px solid ${isCollapsed ? "var(--accent-violet)" : "var(--border-card)"}`,
+              background: "var(--surface-subtle)",
+              border: "1px solid var(--border-card)",
               borderRadius: "6px",
               padding: "0.35rem 0.75rem",
               fontSize: "0.8rem",
               fontWeight: 600,
-              color: isCollapsed ? "#ffffff" : "var(--text-secondary)",
+              color: "var(--text-primary)",
               cursor: "pointer",
               transition: "all 0.15s",
             }}
@@ -295,13 +295,13 @@ export default function SovereignFootprint() {
               type="button"
               onClick={() => setShowExtended(!showExtended)}
               style={{
-                background: showExtended ? "var(--pill-active-bg, var(--accent-violet))" : "var(--surface-subtle)",
-                border: `1px solid ${showExtended ? "var(--accent-violet)" : "var(--border-card)"}`,
+                background: showExtended ? "rgba(124, 58, 237, 0.14)" : "var(--surface-subtle)",
+                border: showExtended ? "1px solid var(--accent-violet)" : "1px solid var(--border-card)",
                 borderRadius: "6px",
                 padding: "0.35rem 0.75rem",
                 fontSize: "0.8rem",
                 fontWeight: 600,
-                color: showExtended ? "#ffffff" : "var(--text-secondary)",
+                color: showExtended ? "var(--accent-violet)" : "var(--text-secondary)",
                 cursor: "pointer",
                 transition: "all 0.15s",
               }}

@@ -229,9 +229,9 @@ export default function ServiceSwitchPanel() {
           options={[
             { value: "daemons", label: "Daemons & Protocols", icon: "⚙️" },
             { value: "media", label: "Offline Media Vault", icon: "🗄️" },
-            { value: "community", label: "Community & Audit", icon: "🏛️" },
+            { value: "community", label: "Governance & Audit", icon: "🏛️" },
             { value: "invites", label: "Invites & Referrals", icon: "📨" },
-            { value: "admin", label: "Admin", icon: "🛡️" },
+            { value: "admin", label: "Satellite Admin", icon: "🛡️" },
           ]}
         />
       </div>
@@ -476,13 +476,7 @@ export default function ServiceSwitchPanel() {
 
       {subView === "media" && <BlossomBrowser />}
 
-      {subView === "community" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }}>
-          <GovernanceAuditor />
-          <InviteManager />
-          <AdminPanel />
-        </div>
-      )}
+      {subView === "community" && <GovernanceAuditor />}
 
       {subView === "invites" && <InviteManager />}
 

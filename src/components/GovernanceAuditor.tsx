@@ -186,6 +186,15 @@ export default function GovernanceAuditor() {
               handleFetch();
             }}
             disabled={loading || !inputValue.trim()}
+            style={{
+              background: !inputValue.trim() || loading ? "var(--surface-subtle)" : "var(--accent-violet)",
+              color: !inputValue.trim() || loading ? "var(--text-muted)" : "#ffffff",
+              border: "1px solid var(--border-card)",
+              borderRadius: "6px",
+              padding: "0.55rem 1.1rem",
+              fontWeight: 600,
+              cursor: !inputValue.trim() || loading ? "not-allowed" : "pointer",
+            }}
           >
             {loading && sourceMode === "blossom" ? "Fetching..." : "Fetch Blossom Snapshot"}
           </button>
