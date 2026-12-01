@@ -15,8 +15,9 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { Profile, PeerContact, ChatPeerTarget } from "../../lib/types";
 import PersonaMatrix from "./PersonaMatrix";
 import ContactList from "./ContactList";
@@ -69,7 +70,7 @@ export default function ProjectZero({
     }
   }, [isLocked]);
 
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     setError(null);
     try {
       const [profilesList, contactsList, did] = await Promise.all([
@@ -86,11 +87,51 @@ export default function ProjectZero({
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    void fetchData();
+  }, [fetchData]);
+
+  // Live refresh whenever background iyou_link reconciliation or enclave unlock
+  // updates profile metadata, without requiring a tab switch.
+  useEffect(() => {
+    let unlistenProfileChanged: (() => void) | undefined;
+    let unlistenEnclaveUnlocked: (() => void) | undefined;
+
+    try {
+      Promise.resolve(
+        listen("profile://changed", () => {
+          void fetchData();
+        }),
+      )
+        .then((fn) => {
+          unlistenProfileChanged = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // Non-Tauri / unit test runtime without event bridge
+    }
+
+    try {
+      Promise.resolve(
+        listen("enclave-unlocked", () => {
+          void fetchData();
+        }),
+      )
+        .then((fn) => {
+          unlistenEnclaveUnlocked = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // Non-Tauri / unit test runtime without event bridge
+    }
+
+    return () => {
+      unlistenProfileChanged?.();
+      unlistenEnclaveUnlocked?.();
+    };
+  }, [fetchData]);
 
   const anchorCount = profiles.filter(
     (p) => p.level === 0 || p.derivation_index === 0 || p.is_system_reserved,

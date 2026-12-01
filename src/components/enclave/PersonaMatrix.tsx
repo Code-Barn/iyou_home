@@ -37,6 +37,11 @@ function truncateString(str: string, lead = 18, tail = 8): string {
   return `${str.slice(0, lead)}...${str.slice(-tail)}`;
 }
 
+function deriveNip05(normalizedHandle: string): string {
+  const local = normalizedHandle.replace(/[[\]]+/g, "_").replace(/_+$/, "");
+  return `${local}@iyou.me`;
+}
+
 export default function PersonaMatrix({
   profiles,
   activeDid,
@@ -63,6 +68,7 @@ export default function PersonaMatrix({
   const [editingHandleProfileId, setEditingHandleProfileId] = useState<string | null>(null);
   const [handleDraft, setHandleDraft] = useState<string>("");
   const [savingHandle, setSavingHandle] = useState<boolean>(false);
+  const [syncingHandles, setSyncingHandles] = useState<boolean>(false);
 
   // Accordion state: Level 0 collapsed by default for zero shoulder-surfing exposure;
   // Level 3 (Roles) and Level 4 (Businesses) collapsed in institutional drawer beneath L2.
@@ -330,9 +336,14 @@ export default function PersonaMatrix({
       return;
     }
 
-    const normalizedInput = handleDraft.trim().replace(/^@+/, "");
-    if (!/^[a-zA-Z0-9_-]{3,30}$/.test(normalizedInput)) {
-      setActionError("Handle must be 3–30 characters using letters, numbers, underscores, or hyphens.");
+    const normalizedInput = handleDraft.trim().replace(/^@+/, "").toLowerCase();
+    if (
+      normalizedInput.length > 48 ||
+      !/^[a-z0-9_-]{3,32}(\[[1-9][0-9]*\])?$/.test(normalizedInput)
+    ) {
+      setActionError(
+        "Handle must be 3–32 lowercase characters (letters, numbers, _, -) with optional [N] suffix (max 48 chars).",
+      );
       return;
     }
 
@@ -350,9 +361,10 @@ export default function PersonaMatrix({
       if (updated && updated.did === activeDid && onSetActiveProfile) {
         onSetActiveProfile(updated);
       }
+      const resolvedNip05 = updated?.nip05 || deriveNip05(normalizedInput);
       setEditingHandleProfileId(null);
       setHandleDraft("");
-      setActionSuccess(`Saved @${normalizedInput} (${normalizedInput}@iyou.me)`);
+      setActionSuccess(`Saved @${normalizedInput} (${resolvedNip05})`);
       await onRefresh();
       setTimeout(() => setActionSuccess(null), 3500);
     } catch (err: any) {
@@ -362,12 +374,35 @@ export default function PersonaMatrix({
     }
   };
 
+  const handleSyncFromRegistrar = async () => {
+    setSyncingHandles(true);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const res = await invoke<{ checked?: number; updated?: number }>(
+        "reconcile_profile_handles",
+      );
+      await onRefresh();
+      const updatedCount = res?.updated ?? 0;
+      setActionSuccess(
+        updatedCount > 0
+          ? `Synced ${updatedCount} handle${updatedCount === 1 ? "" : "s"} from iyou_link`
+          : "Handles are up to date with iyou_link",
+      );
+      setTimeout(() => setActionSuccess(null), 3500);
+    } catch (err: any) {
+      setActionError(`Failed to sync handles from iyou_link: ${err?.message || String(err)}`);
+    } finally {
+      setSyncingHandles(false);
+    }
+  };
+
   const renderHandleBadges = (p: Profile) => {
     if (p.level === 0 || p.derivation_index === 0 || p.is_system_reserved) {
       return null;
     }
-    const clean = p.handle ? p.handle.replace(/^@+/, "").trim() : "";
-    const nip05 = p.nip05 || (clean ? `${clean}@iyou.me` : "");
+    const clean = p.handle ? p.handle.replace(/^@+/, "").trim().toLowerCase() : "";
+    const nip05 = p.nip05 || (clean ? deriveNip05(clean) : "");
     return (
       <>
         {clean && (
@@ -416,23 +451,45 @@ export default function PersonaMatrix({
 
     if (!isEditing) {
       return (
-        <button
-          type="button"
-          data-testid={`edit-handle-btn-${p.profile_id}`}
-          onClick={() => openHandleEditor(p)}
-          style={{
-            padding: "0.25rem 0.6rem",
-            fontSize: "0.75rem",
-            background: "var(--surface-subtle)",
-            color: "var(--text-primary)",
-            border: "1px solid var(--border-card)",
-            borderRadius: "6px",
-            fontWeight: 600,
-            cursor: "pointer",
-          }}
-        >
-          {hasHandle ? "Edit @Handle" : "Set @Handle"}
-        </button>
+        <>
+          <button
+            type="button"
+            data-testid={`edit-handle-btn-${p.profile_id}`}
+            onClick={() => openHandleEditor(p)}
+            style={{
+              padding: "0.25rem 0.6rem",
+              fontSize: "0.75rem",
+              background: "var(--surface-subtle)",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border-card)",
+              borderRadius: "6px",
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            {hasHandle ? "Edit @Handle" : "Set @Handle"}
+          </button>
+          <button
+            type="button"
+            data-testid="sync-handle-registrar-btn"
+            disabled={syncingHandles}
+            onClick={() => void handleSyncFromRegistrar()}
+            title="Pull claimed @handle from iyou_link registrar"
+            style={{
+              padding: "0.25rem 0.6rem",
+              fontSize: "0.75rem",
+              background: "var(--surface-subtle)",
+              color: "var(--text-secondary)",
+              border: "1px solid var(--border-card)",
+              borderRadius: "6px",
+              fontWeight: 600,
+              cursor: syncingHandles ? "not-allowed" : "pointer",
+              opacity: syncingHandles ? 0.65 : 1,
+            }}
+          >
+            {syncingHandles ? "Syncing…" : "↻ Sync from iyou_link"}
+          </button>
+        </>
       );
     }
 

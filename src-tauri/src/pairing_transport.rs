@@ -211,7 +211,7 @@ fn resolve_delta_handle_and_nip05(
     match raw_candidate {
         Some(raw) => {
             let normalized = crate::vault::normalize_profile_handle(raw)?;
-            let nip05 = format!("{}@iyou.me", normalized);
+            let nip05 = crate::vault::derive_nip05(&normalized);
             Ok((Some(normalized), Some(nip05)))
         }
         None => Ok((None, None)),
