@@ -258,15 +258,17 @@ export default function MyContactQrModal({
 
         {/* Quiet-Zone High Contrast QR Box */}
         <div
+          data-testid="contact-qr-quiet-zone"
           style={{
             background: "#ffffff",
             padding: "1rem",
             borderRadius: "10px",
-            display: "inline-block",
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            boxSizing: "border-box",
             boxShadow: "0 4px 16px rgba(0, 0, 0, 0.25)",
             margin: "0.25rem auto 1rem auto",
-            minHeight: "220px",
-            minWidth: "220px",
           }}
         >
           {loadingQr ? (

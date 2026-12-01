@@ -130,6 +130,15 @@ describe("MyContactQrModal Component", () => {
     const img = await screen.findByAltText(/Contact QR code for Personal Sovereign/i);
     expect(img).toBeInTheDocument();
     expect(img).toHaveAttribute("src", expect.stringContaining("data:image/png;base64,"));
+
+    // Quiet-zone wrapper must center the QR code symmetrically via inline-flex
+    const quietZone = screen.getByTestId("contact-qr-quiet-zone");
+    expect(quietZone).toHaveStyle({
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      boxSizing: "border-box",
+    });
   });
 
   it("allows switching profiles and re-generates contact QR code", async () => {

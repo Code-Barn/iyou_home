@@ -501,7 +501,6 @@ body.daylight-theme .error-message {
     z-index: 100;
     background: var(--surface-card);
     border-bottom: 1px solid var(--border-card);
-    backdrop-filter: blur(10px);
     width: 100%;
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.15);
 }

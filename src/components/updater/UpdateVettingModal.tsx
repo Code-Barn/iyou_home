@@ -16,6 +16,7 @@
  */
 
 import { useState } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { UpdateMetadata } from "../../lib/types";
@@ -82,8 +83,9 @@ export default function UpdateVettingModal({
   const diffUrl = `https://github.com/iyou-network/iyou_home/compare/v${updateMetadata.current_version}...v${updateMetadata.target_version}`;
   const commitTruncated = updateMetadata.git_commit_hash.slice(0, 8);
 
-  return (
+  const modalContent = (
     <div
+      data-testid="update-vetting-modal-overlay"
       style={{
         position: "fixed",
         inset: 0,
@@ -517,4 +519,8 @@ export default function UpdateVettingModal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined"
+    ? createPortal(modalContent, document.body)
+    : modalContent;
 }

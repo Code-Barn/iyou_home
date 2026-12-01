@@ -16,14 +16,19 @@
  */
 
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import ScanQrModal from "../components/enclave/ScanQrModal";
 import { SimpleModeContext } from "../context/SimpleModeContext";
 
 const mockInvoke = vi.fn();
+const mockJsQR = vi.fn();
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+vi.mock("jsqr", () => ({
+  default: (...args: unknown[]) => mockJsQR(...args),
 }));
 
 describe("ScanQrModal Component", () => {
@@ -42,6 +47,11 @@ describe("ScanQrModal Component", () => {
     });
   });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+    delete (window as any).BarcodeDetector;
+  });
+
   it("does not render when isOpen is false", () => {
     render(
       <ScanQrModal
@@ -54,7 +64,9 @@ describe("ScanQrModal Component", () => {
     expect(screen.queryByTestId("scan-qr-modal")).not.toBeInTheDocument();
   });
 
-  it("renders when isOpen is true and switches between camera and paste tabs", () => {
+  it("hides Camera Scanner tab when BarcodeDetector is absent (macOS WKWebView) and renders Paste + Load QR Image", () => {
+    delete (window as any).BarcodeDetector;
+
     render(
       <ScanQrModal
         isOpen={true}
@@ -66,10 +78,138 @@ describe("ScanQrModal Component", () => {
 
     expect(screen.getByTestId("scan-qr-modal")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Paste URI/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Camera/i })).toBeInTheDocument();
+    expect(screen.getByTestId("load-qr-image-btn")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Camera Scanner/i })).not.toBeInTheDocument();
 
     const pasteTextarea = screen.getByPlaceholderText(/Paste iyoucontact:\/\/add\?did=\.\.\./i);
     expect(pasteTextarea).toBeInTheDocument();
+  });
+
+  it("shows Camera Scanner tab when both mediaDevices.getUserMedia and BarcodeDetector are supported", () => {
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia: vi.fn().mockRejectedValue(new Error("test")) },
+      configurable: true,
+    });
+    (window as any).BarcodeDetector = vi.fn();
+
+    render(
+      <ScanQrModal
+        isOpen={true}
+        onClose={onClose}
+        onRefresh={onRefresh}
+        onPairRequest={onPairRequest}
+      />
+    );
+
+    expect(screen.getByRole("button", { name: /Camera Scanner/i })).toBeInTheDocument();
+  });
+
+  it("decodes a QR image via jsqr and routes iyoucontact://add?... to upsert_contact", async () => {
+    const decodedUri =
+      "iyoucontact://add?did=did%3Akey%3Az6MkuImagePeer&name=Image+Peer&pubkey=imgpubkey999";
+
+    mockJsQR.mockReturnValueOnce({ data: decodedUri });
+
+    const originalCreateImageBitmap = (globalThis as any).createImageBitmap;
+    (globalThis as any).createImageBitmap = vi.fn().mockResolvedValue({
+      width: 200,
+      height: 200,
+      close: vi.fn(),
+    });
+
+    const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage: vi.fn(),
+      getImageData: vi.fn().mockReturnValue({
+        data: new Uint8ClampedArray(200 * 200 * 4),
+        width: 200,
+        height: 200,
+      }),
+    } as unknown as CanvasRenderingContext2D);
+
+    try {
+      render(
+        <ScanQrModal
+          isOpen={true}
+          onClose={onClose}
+          onRefresh={onRefresh}
+          onPairRequest={onPairRequest}
+        />
+      );
+
+      const fileInput = screen.getByTestId("qr-image-file-input") as HTMLInputElement;
+      const fakePng = new File(["mock-png"], "contact-qr.png", { type: "image/png" });
+      fireEvent.change(fileInput, { target: { files: [fakePng] } });
+
+      await waitFor(() => {
+        expect(mockJsQR).toHaveBeenCalledTimes(1);
+        expect(mockInvoke).toHaveBeenCalledWith("upsert_contact", {
+          contact: expect.objectContaining({
+            peer_id: "did:key:z6MkuImagePeer",
+            display_name: "Image Peer",
+            disclosed_aliases: ["imgpubkey999"],
+          }),
+        });
+      });
+
+      expect(onRefresh).toHaveBeenCalled();
+      expect(
+        await screen.findByText(/✓ Peer contact 'Image Peer' added successfully!/)
+      ).toBeInTheDocument();
+    } finally {
+      getContextSpy.mockRestore();
+      if (originalCreateImageBitmap === undefined) {
+        delete (globalThis as any).createImageBitmap;
+      } else {
+        (globalThis as any).createImageBitmap = originalCreateImageBitmap;
+      }
+    }
+  });
+
+  it("shows a clear validation error when Load QR Image cannot detect a QR code", async () => {
+    mockJsQR.mockReturnValueOnce(null);
+
+    const originalCreateImageBitmap = (globalThis as any).createImageBitmap;
+    (globalThis as any).createImageBitmap = vi.fn().mockResolvedValue({
+      width: 120,
+      height: 120,
+      close: vi.fn(),
+    });
+
+    const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage: vi.fn(),
+      getImageData: vi.fn().mockReturnValue({
+        data: new Uint8ClampedArray(120 * 120 * 4),
+        width: 120,
+        height: 120,
+      }),
+    } as unknown as CanvasRenderingContext2D);
+
+    try {
+      render(
+        <ScanQrModal
+          isOpen={true}
+          onClose={onClose}
+          onRefresh={onRefresh}
+          onPairRequest={onPairRequest}
+        />
+      );
+
+      const fileInput = screen.getByTestId("qr-image-file-input") as HTMLInputElement;
+      const blankPng = new File(["blank"], "screenshot.png", { type: "image/png" });
+      fireEvent.change(fileInput, { target: { files: [blankPng] } });
+
+      const errBanner = await screen.findByText(/No QR code found in the selected image/i);
+      expect(errBanner).toBeInTheDocument();
+      expect(errBanner).toHaveStyle({ color: "var(--status-danger)" });
+      expect(mockInvoke).not.toHaveBeenCalled();
+    } finally {
+      getContextSpy.mockRestore();
+      if (originalCreateImageBitmap === undefined) {
+        delete (globalThis as any).createImageBitmap;
+      } else {
+        (globalThis as any).createImageBitmap = originalCreateImageBitmap;
+      }
+    }
   });
 
   it("processes iyoucontact:// deep link and calls upsert_contact", async () => {
