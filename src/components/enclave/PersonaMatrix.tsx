@@ -523,7 +523,7 @@ export default function PersonaMatrix({
               setEditingHandleProfileId(null);
             }
           }}
-          placeholder="@dcbyers13"
+          placeholder="@iyou"
           style={{
             width: "180px",
             padding: "0.35rem 0.55rem",
