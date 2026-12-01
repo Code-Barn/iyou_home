@@ -20,6 +20,7 @@ import { vi } from "vitest";
 import App from "../App";
 import { DEFAULT_USER_PREFERENCES } from "../lib/types";
 import { sha256Hex } from "../lib/appLock";
+import pkg from "../../package.json";
 
 const { mockInvoke, mockOpen, defaultMockHandler } = vi.hoisted(() => {
   const mockOpen = vi.fn().mockResolvedValue(null);
@@ -255,6 +256,7 @@ describe("App", () => {
   it("renders status bar with lock posture and brand", async () => {
     await renderReadyApp();
     expect(screen.getByText("iyou_home")).toBeInTheDocument();
+    expect(screen.getByText(`v${pkg.version}`)).toBeInTheDocument();
     expect(screen.getAllByText(/Enclave Active/i).length).toBeGreaterThanOrEqual(1);
   });
 

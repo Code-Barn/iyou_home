@@ -307,10 +307,11 @@ describe("GlobalStatusBar Phase 10", () => {
     expect(screen.getByText(/Dual-Broadcast to Local Relay & Mesh Nodes/i)).toBeInTheDocument();
   });
 
-  it("renders dynamic version badge matching package.json", async () => {
+  it("renders dynamic version badge matching package.json without redundant status text", async () => {
     const onNavigate = vi.fn();
     render(<GlobalStatusBar onNavigateEnclave={onNavigate} />);
-    expect(screen.getByText(`v${pkg.version} · Enclave Active`)).toBeInTheDocument();
+    expect(screen.getByText(`v${pkg.version}`)).toBeInTheDocument();
+    expect(screen.getByText(/Enclave Active/)).toBeInTheDocument();
   });
 
   it("renders active persona pill dynamically from props", async () => {

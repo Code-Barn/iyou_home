@@ -228,19 +228,19 @@ export default function GlobalStatusBar({
         {/* Left cluster: Triskelion squircle logo & lowercase iyou_home wordmark */}
         <button
           type="button"
-          className="status-bar-wordmark"
+          className="status-bar-wordmark status-bar-left"
           onClick={onNavigateEnclave}
           style={{ minHeight: "36px" }}
         >
           <img src={appIcon} alt="iyou Triskelion Logo" className="status-bar-logo" />
           <span className="wordmark-text">iyou_home</span>
           <span className="wordmark-badge">
-            v{appVersion} · {isEffectiveLocked ? (simpleMode ? "Safe Locked" : "Enclave Locked") : (simpleMode ? "Safe Active" : "Enclave Active")}
+            v{appVersion}
           </span>
         </button>
 
         {/* Center cluster: Lock Posture Pulse + Instant Lock Button */}
-        <div className="status-bar-lock-posture" style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+        <div className="status-bar-lock-posture" style={{ display: "flex", alignItems: "center", gap: "0.6rem", flexShrink: 0 }}>
           {isEffectiveLocked ? (
             <button
               type="button"
@@ -340,7 +340,7 @@ export default function GlobalStatusBar({
         </div>
 
         {/* Right cluster: Toggles + Update badge + Dispatch + Active persona pill */}
-        <div style={{ display: "flex", alignItems: "center", gap: "0.6rem" }}>
+        <div className="status-bar-right" style={{ display: "flex", alignItems: "center", gap: "0.5rem", minWidth: 0, flexShrink: 1 }}>
           {/* Simple Mode Toggle */}
           {onSimpleModeToggle && (
             <button
