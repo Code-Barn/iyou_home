@@ -510,15 +510,16 @@ body.daylight-theme .error-message {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 1rem;
-    padding: 0.6rem 1.5rem;
-    max-width: 1280px;
+    gap: 0.75rem;
+    padding: 0.5rem 1.25rem;
+    max-width: 100%;
     margin: 0 auto;
     width: 100%;
     box-sizing: border-box;
 }
 
-.status-bar-wordmark {
+.status-bar-wordmark,
+.status-bar-left {
     display: flex;
     align-items: center;
     gap: 0.65rem;
@@ -528,6 +529,7 @@ body.daylight-theme .error-message {
     cursor: pointer;
     padding: 0.2rem 0;
     color: inherit;
+    flex-shrink: 0;
 }
 
 .status-bar-logo {
@@ -554,10 +556,26 @@ body.daylight-theme .error-message {
     border: 1px solid rgba(124, 58, 237, 0.3);
     letter-spacing: 0.02em;
     white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.status-bar-lock-posture {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    flex-shrink: 0;
+}
+
+.status-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-width: 0;
+    flex-shrink: 1;
 }
 
 .status-bar-persona {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 0.45rem;
     background: var(--surface-subtle);
@@ -568,6 +586,11 @@ body.daylight-theme .error-message {
     font-size: inherit;
     color: inherit;
     transition: all 0.15s ease;
+    white-space: nowrap;
+    min-width: 0;
+    max-width: 100%;
+    flex-shrink: 1;
+    overflow: hidden;
 }
 
 .status-bar-persona:hover {
@@ -577,21 +600,28 @@ body.daylight-theme .error-message {
 
 .persona-icon {
     font-size: 0.95rem;
+    flex-shrink: 0;
 }
 
 .persona-label {
     font-weight: 600;
     font-size: 0.82rem;
     color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 150px;
+    flex-shrink: 1;
 }
 
 .persona-did {
     font-size: 0.72rem;
     color: var(--text-muted);
-    max-width: 160px;
+    max-width: 140px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    flex-shrink: 0;
 }
 
 .persona-copy {
@@ -599,6 +629,7 @@ body.daylight-theme .error-message {
     cursor: pointer;
     opacity: 0.7;
     margin-left: 0.15rem;
+    flex-shrink: 0;
 }
 
 /* Navigation Segmented 3-Tab Bar */

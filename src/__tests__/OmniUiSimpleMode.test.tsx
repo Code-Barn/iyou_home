@@ -112,10 +112,13 @@ describe("OMNI-ENCLAVE-UI-V1 and Simple Mode Audit Tests", () => {
         />
       );
 
-      // Check version pill
+      // Check version pill has clean v{version} without redundant status text
       await waitFor(() => {
-        expect(screen.getByText(/v0\.2\.4 · Enclave Active/)).toBeInTheDocument();
+        expect(screen.getByText("v0.2.4")).toBeInTheDocument();
       });
+
+      // Verify adjacent .status-pill still displays Enclave Active posture
+      expect(screen.getByText(/Enclave Active/)).toBeInTheDocument();
 
       // Check Triskelion logo
       const icon = screen.getByAltText("iyou Triskelion Logo");
@@ -124,6 +127,32 @@ describe("OMNI-ENCLAVE-UI-V1 and Simple Mode Audit Tests", () => {
 
       // Check lowercase wordmark
       expect(screen.getByText("iyou_home")).toBeInTheDocument();
+    });
+
+    it("renders compact persona pill in Tech Mode with persona-did and without wrapping", () => {
+      render(
+        <GlobalStatusBar
+          onNavigateEnclave={vi.fn()}
+          activeProfile={mockProfiles[1]}
+          simpleMode={false}
+        />
+      );
+
+      const personaPill = screen.getByRole("button", { name: /Personal Main/i });
+      expect(personaPill).toHaveClass("status-bar-persona");
+
+      // Verify persona label is present with persona-label class
+      const label = screen.getByText("Personal Main (L1)");
+      expect(label).toHaveClass("persona-label");
+
+      // Verify compact DID chip is rendered in Tech Mode
+      const didChip = screen.getByText(/did:key:z6MkuVNs/);
+      expect(didChip).toHaveClass("persona-did");
+
+      // Verify wordmark badge has clean v{version} format
+      const wordmarkBadge = document.querySelector(".wordmark-badge");
+      expect(wordmarkBadge).toBeInTheDocument();
+      expect(wordmarkBadge?.textContent?.trim()).toMatch(/^v\d+\.\d+\.\d+$/);
     });
 
     it("toggles theme when theme button is clicked", () => {
