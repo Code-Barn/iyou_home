@@ -64,7 +64,9 @@ const mockInvoke = vi.hoisted(() =>
         return Promise.resolve([]);
       case "set_active_profile":
         return Promise.resolve();
-      case "set_profile_metadata":
+      case "set_profile_metadata": {
+        const rawHandle = String(args?.handle ?? "dcbyers13");
+        const nip05Local = rawHandle.replace(/[[\]]+/g, "_").replace(/_+$/, "");
         return Promise.resolve({
           profile_id: args?.profileId ?? "primary",
           profile_name: "Primary Persona",
@@ -72,9 +74,12 @@ const mockInvoke = vi.hoisted(() =>
           did: "did:key:z6MkPrimary11111111111111111111111111",
           level: 1,
           is_system_reserved: false,
-          handle: args?.handle ?? "dcbyers13",
-          nip05: `${args?.handle ?? "dcbyers13"}@iyou.me`,
+          handle: rawHandle,
+          nip05: `${nip05Local}@iyou.me`,
         });
+      }
+      case "reconcile_profile_handles":
+        return Promise.resolve({ checked: 2, updated: 1, updated_profiles: [] });
       default:
         return Promise.resolve();
     }
@@ -228,5 +233,65 @@ describe("PersonaMatrix - Active Persona Visual Clarity", () => {
     });
 
     expect(onRefresh).toHaveBeenCalled();
+  });
+
+  it("validates [N] collision handles, renders DNS-safe nip05, and invokes reconcile_profile_handles on Sync from iyou_link", async () => {
+    const onRefresh = vi.fn();
+    const onSetActive = vi.fn();
+    const profilesWithCollision: Profile[] = [
+      mockProfiles[0],
+      {
+        ...mockProfiles[1],
+        handle: "dcbyers13[1]",
+        nip05: "dcbyers13_1@iyou.me",
+      },
+      mockProfiles[2],
+    ];
+
+    render(
+      <PersonaMatrix
+        profiles={profilesWithCollision}
+        activeDid="did:key:z6MkPrimary11111111111111111111111111"
+        onRefresh={onRefresh}
+        onSetActiveProfile={onSetActive}
+      />,
+    );
+
+    // L1 displays [N] handle and DNS-safe nip05
+    expect(screen.getByTestId("persona-handle-badge-primary")).toHaveTextContent("@dcbyers13[1]");
+    expect(screen.getByTestId("persona-nip05-badge-primary")).toHaveTextContent("dcbyers13_1@iyou.me");
+
+    // Save a new [N] collision handle on L2 burner_one
+    fireEvent.click(screen.getByTestId("edit-handle-btn-burner_one"));
+    fireEvent.change(screen.getByTestId("handle-input-burner_one"), {
+      target: { value: "  @DCByers13[2] " },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("save-handle-btn-burner_one"));
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("set_profile_metadata", {
+        profileId: "burner_one",
+        handle: "dcbyers13[2]",
+        displayName: null,
+        avatarUrl: null,
+        bio: null,
+      });
+    });
+    expect(await screen.findByText(/Saved @dcbyers13\[2\] \(dcbyers13_2@iyou\.me\)/)).toBeInTheDocument();
+
+    // Sync from iyou_link button appears only on non-L0 profiles (primary + burner_one = 2)
+    const syncBtns = screen.getAllByTestId("sync-handle-registrar-btn");
+    expect(syncBtns.length).toBe(2);
+
+    await act(async () => {
+      fireEvent.click(syncBtns[0]);
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("reconcile_profile_handles");
+    });
+    expect(await screen.findByText(/Synced 1 handle from iyou_link/i)).toBeInTheDocument();
   });
 });

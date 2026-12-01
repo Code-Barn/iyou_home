@@ -173,11 +173,10 @@ pub fn build_pairing_manifest_v2(
                 .handle
                 .as_deref()
                 .and_then(|raw| crate::vault::normalize_profile_handle(raw).ok());
-            let derived_nip05 = p.nip05.clone().or_else(|| {
-                normalized_handle
-                    .as_ref()
-                    .map(|h| format!("{}@iyou.me", h))
-            });
+            let derived_nip05 = normalized_handle
+                .as_deref()
+                .map(crate::vault::derive_nip05)
+                .or_else(|| p.nip05.clone());
             PairingManifestPersona {
                 profile_id: p.profile_id.clone(),
                 name: p.profile_name.clone(),

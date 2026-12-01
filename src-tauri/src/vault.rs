@@ -1516,7 +1516,7 @@ pub fn refresh_persona_cache_from_vault(
     save_persona_cache(app, &descriptors)
 }
 
-fn save_vault_inner(path: &Path, vault: &VaultStore) -> Result<(), String> {
+pub(crate) fn save_vault_inner(path: &Path, vault: &VaultStore) -> Result<(), String> {
     let json = serde_json::to_string(vault).map_err(|e| format!("Serialization error: {}", e))?;
     let encrypted = base64.encode(json);
     atomic_write_bytes(path, encrypted.as_bytes())
@@ -1673,19 +1673,44 @@ pub fn activate_persona(vault: &mut VaultStore, profile_id: &str) -> Result<Prof
 
 // ---------- RFC-006 Universal Profile Metadata ----------
 
-/// Canonical handle pattern: alphanumeric (ASCII), `-`, `_`, 3–30 chars
-/// (RFC-006 §6.1 normalization). No external regex dependency — the pattern is
-/// small enough to evaluate character-wise.
+/// Canonical handle pattern (RFC-006 v1.2.0):
+/// lowercase ASCII base `[a-z0-9_-]{3,32}` plus optional `[N]` collision
+/// discriminator (`\[[1-9][0-9]*\]`), with total stored length `<= 48` chars.
+/// No external regex dependency — evaluated cleanly character-wise.
 pub fn is_valid_handle_shape(handle: &str) -> bool {
-    (3..=30).contains(&handle.len())
-        && handle
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    if handle.is_empty() || handle.len() > 48 {
+        return false;
+    }
+
+    let is_base_char = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
+
+    if let Some(open_idx) = handle.find('[') {
+        let base = &handle[..open_idx];
+        let rest = &handle[open_idx + 1..];
+        let Some(digits) = rest.strip_suffix(']') else {
+            return false;
+        };
+        // Reject nested/extra brackets, empty digits, or leading zeros (`[0]`, `[01]`).
+        if base.contains(']')
+            || digits.is_empty()
+            || digits.starts_with('0')
+            || !digits.chars().all(|c| c.is_ascii_digit())
+        {
+            return false;
+        }
+        (3..=32).contains(&base.len()) && base.chars().all(is_base_char)
+    } else {
+        if handle.contains(']') {
+            return false;
+        }
+        (3..=32).contains(&handle.len()) && handle.chars().all(is_base_char)
+    }
 }
 
-/// Normalize a raw handle: trim ASCII whitespace and strip a single leading
-/// `@`. Returns `ERR_INVALID_HANDLE` when the result violates the canonical
-/// pattern `^[a-zA-Z0-9_-]{3,30}$`.
+/// Normalize a raw handle (RFC-006 v1.2.0): trim whitespace, strip a single
+/// leading `@`, and lowercase ASCII. Returns `ERR_INVALID_HANDLE` when the
+/// result exceeds 48 characters or violates
+/// `^[a-z0-9_-]{3,32}(\[[1-9][0-9]*\])?$`.
 pub fn normalize_profile_handle(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let stripped = if let Some(rest) = trimmed.strip_prefix('@') {
@@ -1693,12 +1718,38 @@ pub fn normalize_profile_handle(raw: &str) -> Result<String, String> {
     } else {
         trimmed
     };
-    if !is_valid_handle_shape(stripped) {
+    let normalized = stripped.to_ascii_lowercase();
+    if !is_valid_handle_shape(&normalized) {
         return Err(
-            "ERR_INVALID_HANDLE: handle must match ^[a-zA-Z0-9_-]{3,30}$ (3-30 chars)".to_string(),
+            "ERR_INVALID_HANDLE: handle must match ^[a-z0-9_-]{3,32}(\\[[1-9][0-9]*\\])?$ (max 48 chars)"
+                .to_string(),
         );
     }
-    Ok(stripped.to_string())
+    Ok(normalized)
+}
+
+/// Derive a DNS-safe canonical NIP-05 identifier (`<local>@iyou.me`) from a
+/// normalized handle by replacing contiguous `[` / `]` runs with `_`, trimming
+/// any trailing `_`, and appending `@iyou.me`.
+/// Examples:
+/// - `"dcbyers13"` -> `"dcbyers13@iyou.me"`
+/// - `"dcbyers13[1]"` -> `"dcbyers13_1@iyou.me"`
+pub fn derive_nip05(normalized_handle: &str) -> String {
+    let mut local = String::with_capacity(normalized_handle.len());
+    let mut prev_was_bracket = false;
+    for ch in normalized_handle.chars() {
+        if ch == '[' || ch == ']' {
+            if !prev_was_bracket {
+                local.push('_');
+                prev_was_bracket = true;
+            }
+        } else {
+            local.push(ch);
+            prev_was_bracket = false;
+        }
+    }
+    let trimmed = local.trim_end_matches('_');
+    format!("{}@iyou.me", trimmed)
 }
 
 /// Resolve the profile targeted by an RFC-006 metadata write.
@@ -1763,8 +1814,8 @@ pub fn update_profile_metadata(
     if let Some(handle) = handle {
         let normalized = normalize_profile_handle(&handle)?;
         target.handle = Some(normalized.clone());
-        // NIP-05 is always derived, never client-supplied (RFC-006 §6.1).
-        target.nip05 = Some(format!("{}@iyou.me", normalized));
+        // NIP-05 is always derived via DNS-safe rule, never client-supplied (RFC-006 v1.2.0).
+        target.nip05 = Some(derive_nip05(&normalized));
     }
     if let Some(display_name) = display_name {
         target.display_name = Some(display_name.trim().to_string());
@@ -5182,8 +5233,12 @@ mod tests {
     #[test]
     fn rfc006_handle_normalization_and_validation() {
         assert_eq!(
-            normalize_profile_handle("@dcbyers13").unwrap(),
+            normalize_profile_handle("@DCByers13").unwrap(),
             "dcbyers13"
+        );
+        assert_eq!(
+            derive_nip05(&normalize_profile_handle("@DCByers13").unwrap()),
+            "dcbyers13@iyou.me"
         );
         assert_eq!(
             normalize_profile_handle("  dcbyers13  ").unwrap(),
@@ -5193,10 +5248,44 @@ mod tests {
             normalize_profile_handle("  @dcbyers13 ").unwrap(),
             "dcbyers13"
         );
+        // RFC-006 v1.2.0 [N] collision handles + DNS-safe NIP-05 derivation
+        assert_eq!(
+            normalize_profile_handle("  dcbyers13[1] ").unwrap(),
+            "dcbyers13[1]"
+        );
+        assert_eq!(
+            derive_nip05("dcbyers13[1]"),
+            "dcbyers13_1@iyou.me"
+        );
+        assert_eq!(
+            normalize_profile_handle("@Alice_Dev[42]").unwrap(),
+            "alice_dev[42]"
+        );
+        assert_eq!(
+            derive_nip05("alice_dev[42]"),
+            "alice_dev_42@iyou.me"
+        );
+        // Base of 32 chars is valid
+        assert!(normalize_profile_handle(&"a".repeat(32)).is_ok());
+
         // AC-5: out-of-pattern handles are rejected.
-        assert!(normalize_profile_handle("a").is_err()); // too short
+        assert!(normalize_profile_handle("a").is_err()); // too short (< 3)
+        assert!(normalize_profile_handle("ab[1]").is_err()); // base too short
         assert!(normalize_profile_handle("has space").is_err());
-        assert!(normalize_profile_handle(&"a".repeat(31)).is_err());
+        assert!(normalize_profile_handle(&"a".repeat(33)).is_err()); // base > 32
+        assert!(normalize_profile_handle("alice[0]").is_err()); // [0] invalid
+        assert!(normalize_profile_handle("alice[01]").is_err()); // leading zero invalid
+        assert!(normalize_profile_handle("alice[[1]]").is_err()); // nested brackets invalid
+        assert!(normalize_profile_handle("alice[1][2]").is_err()); // multiple suffixes invalid
+        assert!(normalize_profile_handle("alice]").is_err()); // stray closing bracket
+        // Total length 49 chars (> 48 max) must be rejected
+        let len_49 = format!("{}[{}]", "a".repeat(32), "1".repeat(15));
+        assert_eq!(len_49.len(), 49);
+        assert!(normalize_profile_handle(&len_49).is_err());
+        // Total length 48 chars (exact max) is accepted
+        let len_48 = format!("{}[{}]", "a".repeat(32), "1".repeat(14));
+        assert_eq!(len_48.len(), 48);
+        assert!(normalize_profile_handle(&len_48).is_ok());
         assert!(normalize_profile_handle("no!chars").is_err());
         assert!(normalize_profile_handle("").is_err());
     }

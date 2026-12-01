@@ -499,6 +499,12 @@ fn enclave_unlock(
         *ts = Some(now);
     }
     let _ = app.emit("enclave-unlocked", ());
+    // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation against iyou_link
+    // for non-L0 personas (strictly excludes Level 0 Master Root Anchor).
+    let reconcile_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = reconcile_handles_with_registrar(&reconcile_app).await;
+    });
     Ok(true)
 }
 
@@ -768,6 +774,13 @@ async fn start_ready_services(
             pairing_transport::start_persistent_pairing_mesh_listener(mesh_app, rx).await;
         });
     }
+
+    // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation on ready boot
+    // (covers startup when app_lock_enabled == false).
+    let reconcile_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = reconcile_handles_with_registrar(&reconcile_app).await;
+    });
 
     Ok(())
 }
@@ -1068,6 +1081,281 @@ fn set_profile_metadata(
     let _ = app.emit("profile://changed", &updated);
 
     Ok(updated)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HandleReconcileResult {
+    pub checked: usize,
+    pub updated: usize,
+    pub updated_profiles: Vec<vault::PublicProfileProjection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinkDeckByDidResponse {
+    #[serde(default)]
+    handle: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    avatar_url: Option<String>,
+    #[serde(default)]
+    banner_url: Option<String>,
+    #[serde(default)]
+    bio: Option<String>,
+}
+
+fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn resolve_iyou_link_base_url() -> String {
+    std::env::var("IYOU_LINK_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://link.iyou.me".to_string())
+}
+
+/// Core non-L0 pull reconciliation against an `iyou_link` base URL.
+/// Strictly skips Level 0 Anchor profiles (`level == 0 || derivation_index == 0 || is_system_reserved`).
+/// Returns `(checked_count, updated_profiles)` after mutating `vault` in memory.
+async fn reconcile_vault_handles_with_base_url(
+    vault: &mut vault::VaultStore,
+    base_url: &str,
+) -> (usize, Vec<vault::Profile>) {
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("DEBUG: iyou_link reconciler HTTP client init failed: {}", e);
+            return (0, vec![]);
+        }
+    };
+
+    // Strict Level 0 Air-Gap Invariant: only query non-L0 personas.
+    let eligible: Vec<(String, String, Option<String>, Option<String>)> = vault
+        .profiles
+        .iter()
+        .filter(|p| p.level >= 1 && p.derivation_index >= 1 && !p.is_system_reserved)
+        .map(|p| {
+            (
+                p.profile_id.clone(),
+                p.did.clone(),
+                p.handle.clone(),
+                p.nip05.clone(),
+            )
+        })
+        .collect();
+
+    let checked = eligible.len();
+    let mut updated_profiles: Vec<vault::Profile> = Vec::new();
+
+    for (profile_id, did, current_handle, current_nip05) in eligible {
+        let encoded_did = percent_encode_path_segment(&did);
+        let url = format!("{}/api/deck/by-did/{}/", trimmed_base, encoded_did);
+
+        let resp = match client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "DEBUG: iyou_link handle reconcile request skipped for {}: {}",
+                    profile_id, e
+                );
+                continue;
+            }
+        };
+
+        if !resp.status().is_success() {
+            eprintln!(
+                "DEBUG: iyou_link handle reconcile HTTP {} for {} (no-op)",
+                resp.status(),
+                profile_id
+            );
+            continue;
+        }
+
+        let body = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "DEBUG: iyou_link handle reconcile body read failed for {}: {}",
+                    profile_id, e
+                );
+                continue;
+            }
+        };
+
+        let deck: LinkDeckByDidResponse = match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                eprintln!(
+                    "DEBUG: iyou_link handle reconcile invalid JSON for {}: {}",
+                    profile_id, e
+                );
+                continue;
+            }
+        };
+
+        let Some(raw_handle) = deck
+            .handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let normalized = match vault::normalize_profile_handle(raw_handle) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!(
+                    "DEBUG: iyou_link handle reconcile rejected invalid handle for {}: {}",
+                    profile_id, e
+                );
+                continue;
+            }
+        };
+        let derived_nip05 = vault::derive_nip05(&normalized);
+
+        if current_handle.as_deref() == Some(normalized.as_str())
+            && current_nip05.as_deref() == Some(derived_nip05.as_str())
+        {
+            continue;
+        }
+
+        let clean_opt = |opt: Option<String>| -> Option<String> {
+            opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+
+        match vault::update_profile_metadata(
+            vault,
+            &profile_id,
+            Some(normalized),
+            clean_opt(deck.display_name),
+            clean_opt(deck.avatar_url),
+            clean_opt(deck.banner_url),
+            clean_opt(deck.bio),
+        ) {
+            Ok(updated) => updated_profiles.push(updated),
+            Err(e) => {
+                eprintln!(
+                    "DEBUG: iyou_link handle reconcile vault update skipped for {}: {}",
+                    profile_id, e
+                );
+            }
+        }
+    }
+
+    (checked, updated_profiles)
+}
+
+/// Non-blocking pull reconciler (`RFC-006` v1.2.0 §6.5.2): queries `iyou_link`
+/// (`IYOU_LINK_BASE_URL` or `https://link.iyou.me`) for non-L0 personas,
+/// commits any hydrated handles atomically to `vault.json`, emits
+/// `profile://changed`, and broadcasts `profile_sync` over Port `9001` when
+/// the active public persona is updated.
+pub(crate) async fn reconcile_handles_with_registrar(
+    app: &AppHandle,
+) -> Result<HandleReconcileResult, String> {
+    let mut snapshot = match vault::load_vault(app) {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(HandleReconcileResult {
+                checked: 0,
+                updated: 0,
+                updated_profiles: vec![],
+            });
+        }
+    };
+
+    let base_url = resolve_iyou_link_base_url();
+    let (checked, reconciled) =
+        reconcile_vault_handles_with_base_url(&mut snapshot, &base_url).await;
+
+    if reconciled.is_empty() {
+        return Ok(HandleReconcileResult {
+            checked,
+            updated: 0,
+            updated_profiles: vec![],
+        });
+    }
+
+    // Reload fresh vault right before atomic commit so concurrent local edits
+    // are never clobbered by network latency.
+    let mut fresh_vault = vault::load_vault(app).map_err(|e| e.to_string())?;
+    let mut committed: Vec<vault::Profile> = Vec::new();
+    for item in reconciled {
+        if let Ok(updated) = vault::update_profile_metadata(
+            &mut fresh_vault,
+            &item.profile_id,
+            item.handle,
+            item.display_name,
+            item.avatar_url,
+            item.banner_url,
+            item.bio,
+        ) {
+            committed.push(updated);
+        }
+    }
+
+    if committed.is_empty() {
+        return Ok(HandleReconcileResult {
+            checked,
+            updated: 0,
+            updated_profiles: vec![],
+        });
+    }
+
+    vault::save_vault(app, &fresh_vault).map_err(|e| e.to_string())?;
+
+    let active_id = vault::get_active_profile(&fresh_vault)
+        .ok()
+        .map(|p| p.profile_id);
+
+    let mut projections: Vec<vault::PublicProfileProjection> = Vec::with_capacity(committed.len());
+    for updated in &committed {
+        let projection = vault::PublicProfileProjection::from(updated);
+        let _ = app.emit("profile://changed", &projection);
+        if Some(updated.profile_id.as_str()) == active_id.as_deref() {
+            let sync_payload = serde_json::json!({
+                "type": "profile_sync",
+                "profile": &projection,
+            });
+            crate::bridge::broadcast_profile_sync(app, &sync_payload);
+        }
+        projections.push(projection);
+    }
+
+    Ok(HandleReconcileResult {
+        checked,
+        updated: projections.len(),
+        updated_profiles: projections,
+    })
+}
+
+/// On-demand IPC trigger for `iyou_link` handle reconciliation (`RFC-006` v1.2.0).
+#[tauri::command]
+async fn reconcile_profile_handles(app: AppHandle) -> Result<HandleReconcileResult, String> {
+    if crate::enclave_is_locked(&app) {
+        return Err(crate::enclave_locked_error().to_string());
+    }
+    reconcile_handles_with_registrar(&app).await
 }
 
 #[tauri::command]
@@ -4645,6 +4933,7 @@ pub fn run() {
             set_active_profile,
             activate_persona,
             set_profile_metadata,
+            reconcile_profile_handles,
             remove_profile,
             sign_auth_challenge,
             get_public_did_document,
@@ -5074,5 +5363,179 @@ mod tests {
         assert_eq!(parsed.talk_rooms_count, 2);
         assert_eq!(parsed.clar_entries_count, 8);
         assert_eq!(parsed.blog_posts_count, 14);
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_handles_skips_level0_and_hydrates_collision_handle() {
+        use axum::extract::{Path as AxumPath, State as AxumState};
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::{Arc, Mutex};
+
+        let queried_dids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let queried_for_handler = queried_dids.clone();
+
+        let anchor_did = "did:key:z6Mkanchor0000000000000000000000000000";
+        let primary_did = "did:key:z6Mkprimary111111111111111111111111111";
+        let burner_did = "did:key:z6Mkburner2222222222222222222222222222";
+
+        let app = Router::new()
+            .route(
+                "/api/deck/by-did/:did/",
+                get(
+                    |AxumPath(did): AxumPath<String>,
+                     AxumState(seen): AxumState<Arc<Mutex<Vec<String>>>>| async move {
+                        seen.lock().unwrap().push(did.clone());
+                        if did == "did:key:z6Mkprimary111111111111111111111111111" {
+                            (
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "did": did,
+                                    "handle": "DCByers13[1]",
+                                    "display_name": "Dan Byers"
+                                })
+                                .to_string(),
+                            )
+                        } else if did == "did:key:z6Mkburner2222222222222222222222222222" {
+                            (
+                                StatusCode::OK,
+                                serde_json::json!({
+                                    "did": did,
+                                    "handle": "@field_burner[2]"
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (StatusCode::NOT_FOUND, "{}".to_string())
+                        }
+                    },
+                ),
+            )
+            .with_state(queried_for_handler);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock registrar");
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        std::env::set_var("IYOU_LINK_BASE_URL", &base_url);
+        assert_eq!(resolve_iyou_link_base_url(), base_url);
+
+        let root_seed = [0x55u8; 32];
+        let mut mock_vault = vault::VaultStore {
+            root_seed_base58: bs58::encode(root_seed).into_string(),
+            profiles: vec![
+                vault::Profile {
+                    profile_id: vault::ANCHOR_PROFILE_ID.to_string(),
+                    profile_name: "Master Root Anchor".to_string(),
+                    derivation_index: 0,
+                    did: anchor_did.to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "00".repeat(32),
+                    level: 0,
+                    is_system_reserved: true,
+                    active: false,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: None,
+                    display_name: None,
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: None,
+                    linked_credential_ids: vec![],
+                },
+                vault::Profile {
+                    profile_id: vault::DEFAULT_PERSONA_PROFILE_ID.to_string(),
+                    profile_name: "Primary Persona".to_string(),
+                    derivation_index: 1,
+                    did: primary_did.to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "11".repeat(32),
+                    level: 1,
+                    is_system_reserved: false,
+                    active: true,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: None,
+                    display_name: None,
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: None,
+                    linked_credential_ids: vec![],
+                },
+                vault::Profile {
+                    profile_id: "burner_2".to_string(),
+                    profile_name: "Field Burner".to_string(),
+                    derivation_index: 2,
+                    did: burner_did.to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "22".repeat(32),
+                    level: 2,
+                    is_system_reserved: false,
+                    active: false,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: None,
+                    display_name: None,
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: None,
+                    linked_credential_ids: vec![],
+                },
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+
+        let (checked, updated) =
+            reconcile_vault_handles_with_base_url(&mut mock_vault, &resolve_iyou_link_base_url())
+                .await;
+
+        std::env::remove_var("IYOU_LINK_BASE_URL");
+        server_handle.abort();
+
+        // Only non-L0 profiles checked (L1 + L2)
+        assert_eq!(checked, 2);
+        assert_eq!(updated.len(), 2);
+
+        // Level 0 Anchor DID MUST NEVER have been queried
+        let seen = queried_dids.lock().unwrap();
+        assert!(!seen.iter().any(|d| d == anchor_did));
+        assert!(seen.iter().any(|d| d == primary_did));
+        assert!(seen.iter().any(|d| d == burner_did));
+
+        // Persist to temp vault.json and verify round-trip hydration
+        let path = std::env::temp_dir().join(format!(
+            "iyou_reconcile_test_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        vault::save_vault_inner(&path, &mock_vault).expect("atomic vault save");
+        let reloaded = vault::load_vault_from_path(&path).expect("vault reload");
+        let _ = std::fs::remove_file(&path);
+
+        let anchor = reloaded.get_profile_by_id(vault::ANCHOR_PROFILE_ID).unwrap();
+        assert_eq!(anchor.handle, None);
+        assert_eq!(anchor.nip05, None);
+
+        let primary = reloaded
+            .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap();
+        assert_eq!(primary.handle.as_deref(), Some("dcbyers13[1]"));
+        assert_eq!(primary.nip05.as_deref(), Some("dcbyers13_1@iyou.me"));
+
+        let burner = reloaded.get_profile_by_id("burner_2").unwrap();
+        assert_eq!(burner.handle.as_deref(), Some("field_burner[2]"));
+        assert_eq!(burner.nip05.as_deref(), Some("field_burner_2@iyou.me"));
     }
 }
