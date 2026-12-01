@@ -20,6 +20,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Profile, RoleProfile, BusinessProfile } from "../../lib/types";
 import { useSimpleMode } from "../../context/SimpleModeContext";
+import InfoTooltip from "../ui/InfoTooltip";
 
 interface PersonaMatrixProps {
   profiles: Profile[];
@@ -59,6 +60,9 @@ export default function PersonaMatrix({
   const [breakGlassModalOpen, setBreakGlassModalOpen] = useState<boolean>(false);
   const [rotationConfirmText, setRotationConfirmText] = useState<string>("");
   const [rotationInProgress, setRotationInProgress] = useState<boolean>(false);
+  const [editingHandleProfileId, setEditingHandleProfileId] = useState<string | null>(null);
+  const [handleDraft, setHandleDraft] = useState<string>("");
+  const [savingHandle, setSavingHandle] = useState<boolean>(false);
 
   // Accordion state: Level 0 collapsed by default for zero shoulder-surfing exposure;
   // Level 3 (Roles) and Level 4 (Businesses) collapsed in institutional drawer beneath L2.
@@ -306,6 +310,212 @@ export default function PersonaMatrix({
     } catch (err: any) {
       setActionError(`Failed to delete persona: ${err.toString()}`);
     }
+  };
+
+  const openHandleEditor = (profile: Profile) => {
+    // Air-gap guard: Level 0 Master Root Anchor must never edit public metadata
+    if (profile.level === 0 || profile.derivation_index === 0 || profile.is_system_reserved) {
+      return;
+    }
+    setActionError(null);
+    setActionSuccess(null);
+    setEditingHandleProfileId(profile.profile_id);
+    setHandleDraft(profile.handle ? `@${profile.handle.replace(/^@+/, "")}` : "");
+  };
+
+  const handleSaveProfileHandle = async (profile: Profile) => {
+    // Air-gap guard: Level 0 Master Root Anchor must never mutate public metadata
+    if (profile.level === 0 || profile.derivation_index === 0 || profile.is_system_reserved) {
+      setActionError("Level 0 Master Root Anchor is air-gapped from public profile handles.");
+      return;
+    }
+
+    const normalizedInput = handleDraft.trim().replace(/^@+/, "");
+    if (!/^[a-zA-Z0-9_-]{3,30}$/.test(normalizedInput)) {
+      setActionError("Handle must be 3–30 characters using letters, numbers, underscores, or hyphens.");
+      return;
+    }
+
+    setSavingHandle(true);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const updated = await invoke<Profile>("set_profile_metadata", {
+        profileId: profile.profile_id,
+        handle: normalizedInput,
+        displayName: profile.display_name ?? null,
+        avatarUrl: profile.avatar_url ?? null,
+        bio: profile.bio ?? null,
+      });
+      if (updated && updated.did === activeDid && onSetActiveProfile) {
+        onSetActiveProfile(updated);
+      }
+      setEditingHandleProfileId(null);
+      setHandleDraft("");
+      setActionSuccess(`Saved @${normalizedInput} (${normalizedInput}@iyou.me)`);
+      await onRefresh();
+      setTimeout(() => setActionSuccess(null), 3500);
+    } catch (err: any) {
+      setActionError(`Failed to save handle: ${err?.message || String(err)}`);
+    } finally {
+      setSavingHandle(false);
+    }
+  };
+
+  const renderHandleBadges = (p: Profile) => {
+    if (p.level === 0 || p.derivation_index === 0 || p.is_system_reserved) {
+      return null;
+    }
+    const clean = p.handle ? p.handle.replace(/^@+/, "").trim() : "";
+    const nip05 = p.nip05 || (clean ? `${clean}@iyou.me` : "");
+    return (
+      <>
+        {clean && (
+          <span
+            data-testid={`persona-handle-badge-${p.profile_id}`}
+            className="font-mono"
+            style={{
+              fontSize: "0.75rem",
+              color: "var(--accent-violet-light)",
+              background: "var(--color-anchor-bg)",
+              padding: "0.1rem 0.45rem",
+              borderRadius: "999px",
+              border: "1px solid rgba(124, 58, 237, 0.3)",
+              fontWeight: 600,
+            }}
+          >
+            @{clean}
+          </span>
+        )}
+        {!simpleMode && nip05 && (
+          <span
+            data-testid={`persona-nip05-badge-${p.profile_id}`}
+            className="font-mono"
+            style={{
+              fontSize: "0.72rem",
+              color: "var(--text-muted)",
+              background: "var(--surface-sunken)",
+              padding: "0.1rem 0.4rem",
+              borderRadius: "4px",
+              border: "1px solid var(--border-card)",
+            }}
+          >
+            {nip05}
+          </span>
+        )}
+      </>
+    );
+  };
+
+  const renderHandleEditor = (p: Profile) => {
+    if (p.level === 0 || p.derivation_index === 0 || p.is_system_reserved) {
+      return null;
+    }
+    const isEditing = editingHandleProfileId === p.profile_id;
+    const hasHandle = Boolean(p.handle && p.handle.trim());
+
+    if (!isEditing) {
+      return (
+        <button
+          type="button"
+          data-testid={`edit-handle-btn-${p.profile_id}`}
+          onClick={() => openHandleEditor(p)}
+          style={{
+            padding: "0.25rem 0.6rem",
+            fontSize: "0.75rem",
+            background: "var(--surface-subtle)",
+            color: "var(--text-primary)",
+            border: "1px solid var(--border-card)",
+            borderRadius: "6px",
+            fontWeight: 600,
+            cursor: "pointer",
+          }}
+        >
+          {hasHandle ? "Edit @Handle" : "Set @Handle"}
+        </button>
+      );
+    }
+
+    return (
+      <div
+        data-testid={`handle-editor-${p.profile_id}`}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: "0.45rem",
+          flexWrap: "wrap",
+          marginTop: "0.5rem",
+          marginBottom: "0.5rem",
+          padding: "0.55rem 0.7rem",
+          borderRadius: "8px",
+          background: "var(--surface-subtle)",
+          border: "1px solid var(--border-card)",
+        }}
+      >
+        <input
+          type="text"
+          data-testid={`handle-input-${p.profile_id}`}
+          aria-label={`Handle for ${p.profile_name}`}
+          value={handleDraft}
+          onChange={(e) => setHandleDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void handleSaveProfileHandle(p);
+            } else if (e.key === "Escape") {
+              setEditingHandleProfileId(null);
+            }
+          }}
+          placeholder="@dcbyers13"
+          style={{
+            width: "180px",
+            padding: "0.35rem 0.55rem",
+            fontSize: "0.8rem",
+            fontFamily: "monospace",
+            background: "var(--surface-sunken)",
+            color: "var(--text-primary)",
+            border: "1px solid var(--border-card)",
+            borderRadius: "6px",
+          }}
+        />
+        <button
+          type="button"
+          data-testid={`save-handle-btn-${p.profile_id}`}
+          disabled={savingHandle}
+          onClick={() => void handleSaveProfileHandle(p)}
+          style={{
+            padding: "0.35rem 0.75rem",
+            fontSize: "0.78rem",
+            background: "var(--accent-violet)",
+            color: "#ffffff",
+            border: "none",
+            borderRadius: "6px",
+            fontWeight: 600,
+            cursor: savingHandle ? "not-allowed" : "pointer",
+          }}
+        >
+          {savingHandle ? "Saving…" : "Save"}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setEditingHandleProfileId(null);
+            setHandleDraft("");
+          }}
+          style={{
+            padding: "0.35rem 0.65rem",
+            fontSize: "0.78rem",
+            background: "var(--surface-card)",
+            color: "var(--text-secondary)",
+            border: "1px solid var(--border-card)",
+            borderRadius: "6px",
+            cursor: "pointer",
+          }}
+        >
+          Cancel
+        </button>
+      </div>
+    );
   };
 
   const handleCreateRole = async (e: React.FormEvent) => {
@@ -925,6 +1135,7 @@ export default function PersonaMatrix({
               >
                 <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
                   <strong style={{ fontSize: "0.95rem" }}>{p.profile_name}</strong>
+                  {renderHandleBadges(p)}
                   <span
                     style={{
                       fontSize: "0.75rem",
@@ -961,45 +1172,49 @@ export default function PersonaMatrix({
                   )}
                 </div>
 
-                {!isActive && (
-                  <button
-                    type="button"
-                    onClick={() => handleSetActive(p.profile_id)}
-                    style={{
-                      padding: "0.3rem 0.75rem",
-                      fontSize: "0.8rem",
-                      background: "#2563eb",
-                      color: "white",
-                      border: "none",
-                      borderRadius: "4px",
-                      fontWeight: 600,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Set as Active
-                  </button>
-                )}
-                {isActive && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRotationConfirmText("");
-                      setBreakGlassModalOpen(true);
-                    }}
-                    style={{
-                      padding: "0.25rem 0.6rem",
-                      fontSize: "0.75rem",
-                      background: "transparent",
-                      border: "1px solid rgba(239,68,68,0.4)",
-                      color: "#dc2626",
-                      borderRadius: "4px",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    🚨 Break-Glass
-                  </button>
-                )}
+                <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                  {editingHandleProfileId !== p.profile_id && renderHandleEditor(p)}
+                  {!isActive && (
+                    <button
+                      type="button"
+                      onClick={() => handleSetActive(p.profile_id)}
+                      style={{
+                        padding: "0.3rem 0.75rem",
+                        fontSize: "0.8rem",
+                        background: "#2563eb",
+                        color: "white",
+                        border: "none",
+                        borderRadius: "4px",
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Set as Active
+                    </button>
+                  )}
+                  {isActive && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRotationConfirmText("");
+                        setBreakGlassModalOpen(true);
+                      }}
+                      style={{
+                        padding: "0.25rem 0.6rem",
+                        fontSize: "0.75rem",
+                        background: "transparent",
+                        border: "1px solid rgba(239,68,68,0.4)",
+                        color: "#dc2626",
+                        borderRadius: "4px",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      🚨 Break-Glass
+                    </button>
+                  )}
+                </div>
               </div>
+              {editingHandleProfileId === p.profile_id && renderHandleEditor(p)}
 
               {simpleMode && !showAdvancedKeys ? (
                 <div style={{ fontSize: "0.85rem", margin: "0.5rem 0", display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken)", padding: "0.5rem 0.75rem", borderRadius: "6px", border: "1px solid var(--border-card)" }}>
@@ -1150,8 +1365,13 @@ export default function PersonaMatrix({
               {expandedTiers.level2 ? "▼" : "▶"}
             </span>
             <span style={{ fontSize: "1.3rem" }}>🎭🔥</span>
-            <h3 style={{ margin: 0, color: "#059669" }}>
-              Level 2+ — Contextual / Burner Identities ({burnerProfiles.length})
+            <h3 style={{ margin: 0, color: "#059669", display: "inline-flex", alignItems: "center" }}>
+              <span>Level 2+ — Contextual / Burner Identities ({burnerProfiles.length})</span>
+              <InfoTooltip
+                label="Disposable Profiles (L2+)"
+                align="left"
+                content="Level 2+ personas derive from independent indices isolated from your Level 0 Anchor and Level 1 Primary Persona. Create or delete them anytime without leaking identity links."
+              />
             </h3>
           </div>
           <span
@@ -1273,6 +1493,7 @@ export default function PersonaMatrix({
                       <strong style={{ fontSize: "0.95rem" }}>
                         {p.profile_name}
                       </strong>
+                      {renderHandleBadges(p)}
                       <span
                         style={{
                           fontSize: "0.75rem",
@@ -1306,7 +1527,8 @@ export default function PersonaMatrix({
                       )}
                     </div>
 
-                    <div style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
+                    <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
+                      {editingHandleProfileId !== p.profile_id && renderHandleEditor(p)}
                       {!isActive && (
                         <button
                           type="button"
@@ -1341,6 +1563,7 @@ export default function PersonaMatrix({
                       </button>
                     </div>
                   </div>
+                  {editingHandleProfileId === p.profile_id && renderHandleEditor(p)}
 
                   {simpleMode && !showAdvancedKeys ? (
                     <div style={{ fontSize: "0.85rem", margin: "0.5rem 0", display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken)", padding: "0.5rem 0.75rem", borderRadius: "6px", border: "1px solid var(--border-card)" }}>

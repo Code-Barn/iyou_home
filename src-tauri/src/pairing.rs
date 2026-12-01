@@ -143,6 +143,10 @@ pub struct PairingManifestPersona {
     pub active: bool,
     #[serde(default)]
     pub is_dependent_leaf: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nip05: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,8 +157,8 @@ pub struct PairingManifestV2 {
     pub contacts: Vec<serde_json::Value>,
 }
 
-/// Construct the v2 pairing manifest carrying the root seed, persona profiles,
-/// and local contact graph.
+/// Construct the v2 pairing manifest carrying the root seed, persona profiles
+/// (strictly excluding Level 0 Master Root Anchor), and local contact graph.
 pub fn build_pairing_manifest_v2(
     vault_store: &crate::vault::VaultStore,
     contact_store: &crate::contacts::ContactStore,
@@ -163,13 +167,27 @@ pub fn build_pairing_manifest_v2(
     let personas = vault_store
         .profiles
         .iter()
-        .map(|p| PairingManifestPersona {
-            profile_id: p.profile_id.clone(),
-            name: p.profile_name.clone(),
-            level: p.level,
-            derivation_index: p.derivation_index,
-            active: p.active,
-            is_dependent_leaf: false,
+        .filter(|p| p.level >= 1 && p.derivation_index >= 1 && !p.is_system_reserved)
+        .map(|p| {
+            let normalized_handle = p
+                .handle
+                .as_deref()
+                .and_then(|raw| crate::vault::normalize_profile_handle(raw).ok());
+            let derived_nip05 = p.nip05.clone().or_else(|| {
+                normalized_handle
+                    .as_ref()
+                    .map(|h| format!("{}@iyou.me", h))
+            });
+            PairingManifestPersona {
+                profile_id: p.profile_id.clone(),
+                name: p.profile_name.clone(),
+                level: p.level,
+                derivation_index: p.derivation_index,
+                active: p.active,
+                is_dependent_leaf: false,
+                handle: normalized_handle,
+                nip05: derived_nip05,
+            }
         })
         .collect();
     let contacts = contact_store
@@ -1140,8 +1158,103 @@ mod tests {
         assert_eq!(decrypted_manifest.ver, 2);
         assert_eq!(decrypted_manifest.root_seed_hex, hex::encode(root_seed));
         assert_eq!(decrypted_manifest.personas.len(), 2);
+        assert_eq!(decrypted_manifest.personas[0].handle.as_deref(), Some("prime"));
+        assert_eq!(
+            decrypted_manifest.personas[0].nip05.as_deref(),
+            Some("prime@iyou.me")
+        );
         assert_eq!(decrypted_manifest.personas[1].derivation_index, 5);
         assert_eq!(decrypted_manifest.contacts.len(), 1);
+    }
+
+    #[test]
+    fn test_pairing_manifest_v2_excludes_level0_and_roundtrips_handle_and_nip05() {
+        let root_seed = [0x99u8; 32];
+        let mock_vault = crate::vault::VaultStore {
+            root_seed_base58: bs58::encode(root_seed).into_string(),
+            profiles: vec![
+                crate::vault::Profile {
+                    profile_id: "anchor".to_string(),
+                    profile_name: "Master Root Anchor".to_string(),
+                    derivation_index: 0,
+                    did: "did:key:z6Mkanchor0".to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "000000".to_string(),
+                    level: 0,
+                    is_system_reserved: true,
+                    active: false,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: Some("should_never_leak".to_string()),
+                    display_name: None,
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: Some("should_never_leak@iyou.me".to_string()),
+                    linked_credential_ids: vec![],
+                },
+                crate::vault::Profile {
+                    profile_id: "primary".to_string(),
+                    profile_name: "Primary Persona".to_string(),
+                    derivation_index: 1,
+                    did: "did:key:z6Mkprimary1".to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "111111".to_string(),
+                    level: 1,
+                    is_system_reserved: false,
+                    active: true,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: Some("dcbyers13".to_string()),
+                    display_name: Some("Dan Byers".to_string()),
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: Some("dcbyers13@iyou.me".to_string()),
+                    linked_credential_ids: vec![],
+                },
+                crate::vault::Profile {
+                    profile_id: "burner_2".to_string(),
+                    profile_name: "Research Alias".to_string(),
+                    derivation_index: 2,
+                    did: "did:key:z6Mkburner2".to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "222222".to_string(),
+                    level: 2,
+                    is_system_reserved: false,
+                    active: false,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: Some("@research_node".to_string()),
+                    display_name: None,
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: None,
+                    linked_credential_ids: vec![],
+                },
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+
+        let empty_contacts = crate::contacts::ContactStore { contacts: vec![] };
+        let manifest = build_pairing_manifest_v2(&mock_vault, &empty_contacts).unwrap();
+
+        // Level 0 Anchor MUST be excluded
+        assert_eq!(manifest.personas.len(), 2);
+        assert!(manifest.personas.iter().all(|p| p.level >= 1 && p.derivation_index >= 1));
+
+        // JSON serde round-trip preserves normalized handle and derived nip05
+        let json = serde_json::to_string(&manifest).unwrap();
+        let decoded: PairingManifestV2 = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.personas[0].handle.as_deref(), Some("dcbyers13"));
+        assert_eq!(decoded.personas[0].nip05.as_deref(), Some("dcbyers13@iyou.me"));
+        assert_eq!(decoded.personas[1].handle.as_deref(), Some("research_node"));
+        assert_eq!(decoded.personas[1].nip05.as_deref(), Some("research_node@iyou.me"));
     }
 
     // ---------- OMNI-ENCLAVE-SPEC-V1 §5.5 invariants ----------

@@ -56,7 +56,7 @@ const mockProfiles: Profile[] = [
 ];
 
 const mockInvoke = vi.hoisted(() =>
-  vi.fn((cmd: string) => {
+  vi.fn((cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
       case "list_roles":
         return Promise.resolve([]);
@@ -64,6 +64,17 @@ const mockInvoke = vi.hoisted(() =>
         return Promise.resolve([]);
       case "set_active_profile":
         return Promise.resolve();
+      case "set_profile_metadata":
+        return Promise.resolve({
+          profile_id: args?.profileId ?? "primary",
+          profile_name: "Primary Persona",
+          derivation_index: 1,
+          did: "did:key:z6MkPrimary11111111111111111111111111",
+          level: 1,
+          is_system_reserved: false,
+          handle: args?.handle ?? "dcbyers13",
+          nip05: `${args?.handle ?? "dcbyers13"}@iyou.me`,
+        });
       default:
         return Promise.resolve();
     }
@@ -162,5 +173,60 @@ describe("PersonaMatrix - Active Persona Visual Clarity", () => {
         expect.objectContaining({ profile_id: "burner_one" }),
       );
     });
+  });
+
+  it("renders @handle and nip05 badges on Level 1/2+ cards, invokes set_profile_metadata on save, and never offers handle editing on Level 0", async () => {
+    const onRefresh = vi.fn();
+    const onSetActive = vi.fn();
+    const profilesWithHandle: Profile[] = [
+      mockProfiles[0],
+      {
+        ...mockProfiles[1],
+        handle: "dcbyers13",
+        nip05: "dcbyers13@iyou.me",
+      },
+      mockProfiles[2],
+    ];
+
+    render(
+      <PersonaMatrix
+        profiles={profilesWithHandle}
+        activeDid="did:key:z6MkPrimary11111111111111111111111111"
+        onRefresh={onRefresh}
+        onSetActiveProfile={onSetActive}
+      />,
+    );
+
+    // L1 displays existing @handle and nip05 badges
+    expect(screen.getByTestId("persona-handle-badge-primary")).toHaveTextContent("@dcbyers13");
+    expect(screen.getByTestId("persona-nip05-badge-primary")).toHaveTextContent("dcbyers13@iyou.me");
+
+    // Level 0 Anchor must NEVER have a handle editor or handle badge
+    expect(screen.queryByTestId("edit-handle-btn-anchor")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("persona-handle-badge-anchor")).not.toBeInTheDocument();
+
+    // Open inline editor on L2 burner_one ("Set @Handle") and save a new handle
+    const setBtn = screen.getByTestId("edit-handle-btn-burner_one");
+    expect(setBtn).toHaveTextContent("Set @Handle");
+    fireEvent.click(setBtn);
+
+    const input = screen.getByTestId("handle-input-burner_one");
+    fireEvent.change(input, { target: { value: "@burner_handle" } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("save-handle-btn-burner_one"));
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("set_profile_metadata", {
+        profileId: "burner_one",
+        handle: "burner_handle",
+        displayName: null,
+        avatarUrl: null,
+        bio: null,
+      });
+    });
+
+    expect(onRefresh).toHaveBeenCalled();
   });
 });

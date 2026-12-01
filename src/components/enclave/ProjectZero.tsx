@@ -28,6 +28,7 @@ import TrustAssets from "../TrustAssets";
 import PairQrModal from "../pairing/PairQrModal";
 import RootCustodyWarningGate from "../pairing/RootCustodyWarningGate";
 import EnclaveSegmentedPill from "../ui/EnclaveSegmentedPill";
+import InfoTooltip from "../ui/InfoTooltip";
 import { useSimpleMode } from "../../context/SimpleModeContext";
 
 interface ProjectZeroProps {
@@ -299,8 +300,13 @@ export default function ProjectZero({
           </div>
           <div style={{ borderLeft: "1px solid rgba(255,255,255,0.15)" }}>
             <div style={{ fontSize: "1.2rem", fontWeight: 700 }}>{burnerCount}</div>
-            <div style={{ fontSize: "0.75rem", color: "#c7d2fe", marginTop: "0.1rem" }}>
-              {simpleMode ? "Disposable Profiles (L2+)" : "Burners (L2+)"}
+            <div style={{ fontSize: "0.75rem", color: "#c7d2fe", marginTop: "0.1rem", display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
+              <span>{simpleMode ? "Disposable Profiles (L2+)" : "Burners (L2+)"}</span>
+              <InfoTooltip
+                label="Disposable Profiles (L2+)"
+                placement="bottom"
+                content="Level 2+ personas are cryptographically isolated from your Level 0 Anchor and Level 1 Primary Persona. Create or discard them anytime without linking identities."
+              />
             </div>
           </div>
           <div style={{ borderLeft: "1px solid rgba(255,255,255,0.15)" }}>

@@ -189,8 +189,118 @@ fn extract_contacts_from_payload(payload: &serde_json::Value) -> Vec<crate::cont
     result
 }
 
-/// Import an inbound mobile sync delta (newly created L2+ personas or new contacts)
-/// idempotently without overwriting existing desktop records.
+/// Validate optional `handle` / `nip05` fields from an inbound mobile persona delta.
+/// Always normalizes via `vault::normalize_profile_handle` and derives canonical
+/// `nip05 = "<handle>@iyou.me"` (never trusting client-supplied domains).
+fn resolve_delta_handle_and_nip05(
+    p: &PairingManifestPersona,
+) -> Result<(Option<String>, Option<String>), String> {
+    let raw_candidate = p
+        .handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            p.nip05
+                .as_deref()
+                .map(str::trim)
+                .and_then(|s| s.strip_suffix("@iyou.me"))
+                .filter(|s| !s.is_empty())
+        });
+
+    match raw_candidate {
+        Some(raw) => {
+            let normalized = crate::vault::normalize_profile_handle(raw)?;
+            let nip05 = format!("{}@iyou.me", normalized);
+            Ok((Some(normalized), Some(nip05)))
+        }
+        None => Ok((None, None)),
+    }
+}
+
+/// Apply inbound mobile L2+ persona deltas (new personas or handle/nip05 metadata
+/// updates on existing L2+ personas) to a loaded `VaultStore`.
+/// Returns `(personas_imported, updated_profiles_for_sync)`.
+pub(crate) fn apply_mobile_persona_delta(
+    vault: &mut crate::vault::VaultStore,
+    incoming_personas: &[PairingManifestPersona],
+) -> Result<(usize, Vec<crate::vault::Profile>), String> {
+    if incoming_personas.is_empty() {
+        return Ok((0, vec![]));
+    }
+
+    let seed = bs58::decode(&vault.root_seed_base58)
+        .into_vec()
+        .map_err(|_| "Invalid root seed base58".to_string())?;
+
+    let mut personas_imported = 0;
+    let mut synced_profiles: Vec<crate::vault::Profile> = Vec::new();
+
+    for p in incoming_personas {
+        // Level 2+ check: L0 (Anchor) and L1 (Primary) are desktop-authoritative
+        if p.level < 2 || p.derivation_index < 2 {
+            continue;
+        }
+
+        let (validated_handle, derived_nip05) = resolve_delta_handle_and_nip05(p)?;
+
+        // Existing record: update handle/nip05 metadata on L2+ if changed, otherwise idempotent skip
+        if let Some(existing) = vault.profiles.iter_mut().find(|existing| {
+            existing.profile_id == p.profile_id || existing.derivation_index == p.derivation_index
+        }) {
+            if existing.level < 2 || existing.derivation_index < 2 || existing.is_system_reserved {
+                continue;
+            }
+            if validated_handle.is_some()
+                && (existing.handle != validated_handle || existing.nip05 != derived_nip05)
+            {
+                existing.handle = validated_handle;
+                existing.nip05 = derived_nip05;
+                synced_profiles.push(existing.clone());
+                personas_imported += 1;
+            }
+            continue;
+        }
+
+        let kp = crate::vault::derive_deterministic_keypair(&seed, p.derivation_index);
+        let nostr_pk = crate::vault::derive_secp256k1_pubkey_hex(&seed, p.derivation_index);
+        let profile_name = if p.name.trim().is_empty() {
+            format!("Persona {}", p.derivation_index)
+        } else {
+            p.name.trim().to_string()
+        };
+
+        let new_profile = crate::vault::Profile {
+            profile_id: p.profile_id.clone(),
+            profile_name: profile_name.clone(),
+            derivation_index: p.derivation_index,
+            did: kp.did,
+            credentials: vec![],
+            nostr_pubkey_hex: nostr_pk,
+            level: p.level,
+            is_system_reserved: false,
+            active: p.active,
+            imported_seed_b58: None,
+            imported_nostr_sk_hex: None,
+            handle: validated_handle,
+            display_name: Some(profile_name),
+            avatar_url: None,
+            banner_url: None,
+            bio: None,
+            nip05: derived_nip05,
+            linked_credential_ids: vec![],
+        };
+
+        synced_profiles.push(new_profile.clone());
+        vault.profiles.push(new_profile);
+        personas_imported += 1;
+    }
+
+    Ok((personas_imported, synced_profiles))
+}
+
+/// Import an inbound mobile sync delta (newly created or updated L2+ personas or new contacts)
+/// idempotently without overwriting desktop-authoritative L0/L1 records.
 pub fn import_mobile_delta(
     app: &AppHandle,
     item: &PendingSyncItem,
@@ -218,62 +328,24 @@ pub fn import_mobile_delta(
     let mut personas_imported = 0;
     let mut contacts_imported = 0;
 
-    // 1. Ingest L2+ Personas
+    // 1. Ingest new or updated L2+ Personas (with RFC-006 handle/nip05 validation)
     let incoming_personas = extract_personas_from_payload(&item.payload);
     if !incoming_personas.is_empty() {
         let mut vault = crate::vault::load_vault(app).map_err(|e| e.to_string())?;
-        let seed = bs58::decode(&vault.root_seed_base58)
-            .into_vec()
-            .map_err(|_| "Invalid root seed base58".to_string())?;
+        let (imported_count, synced_profiles) =
+            apply_mobile_persona_delta(&mut vault, &incoming_personas)?;
+        personas_imported = imported_count;
 
-        for p in incoming_personas {
-            // Level 2+ check: L0 (Anchor) and L1 (Primary) are desktop-authoritative
-            if p.level < 2 || p.derivation_index < 2 {
-                continue;
-            }
-
-            // Idempotent: skip existing records to never overwrite
-            if vault.profiles.iter().any(|existing| {
-                existing.profile_id == p.profile_id || existing.derivation_index == p.derivation_index
-            }) {
-                continue;
-            }
-
-            let kp = crate::vault::derive_deterministic_keypair(&seed, p.derivation_index);
-            let nostr_pk = crate::vault::derive_secp256k1_pubkey_hex(&seed, p.derivation_index);
-            let profile_name = if p.name.trim().is_empty() {
-                format!("Persona {}", p.derivation_index)
-            } else {
-                p.name.trim().to_string()
-            };
-
-            let new_profile = crate::vault::Profile {
-                profile_id: p.profile_id.clone(),
-                profile_name: profile_name.clone(),
-                derivation_index: p.derivation_index,
-                did: kp.did,
-                credentials: vec![],
-                nostr_pubkey_hex: nostr_pk,
-                level: p.level,
-                is_system_reserved: false,
-                active: p.active,
-                imported_seed_b58: None,
-                imported_nostr_sk_hex: None,
-                handle: None,
-                display_name: Some(profile_name),
-                avatar_url: None,
-                banner_url: None,
-                bio: None,
-                nip05: None,
-                linked_credential_ids: vec![],
-            };
-
-            vault.profiles.push(new_profile);
-            personas_imported += 1;
-        }
-
-        if personas_imported > 0 {
+        if !synced_profiles.is_empty() {
             crate::vault::save_vault(app, &vault).map_err(|e| e.to_string())?;
+            for updated in &synced_profiles {
+                let sync_payload = serde_json::json!({
+                    "type": "profile_sync",
+                    "profile": crate::vault::PublicProfileProjection::from(updated)
+                });
+                crate::bridge::broadcast_profile_sync(app, &sync_payload);
+                let _ = app.emit("profile://changed", updated);
+            }
         }
     }
 
@@ -1363,5 +1435,110 @@ mod tests {
         assert!(reloaded.devices[0].revoked_at.is_none(), "no spoof may revoke a device");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_apply_mobile_persona_delta_normalizes_handle_and_derives_nip05() {
+        let root_seed = [0x42u8; 32];
+        let mut vault = crate::vault::VaultStore {
+            root_seed_base58: bs58::encode(root_seed).into_string(),
+            profiles: vec![
+                crate::vault::Profile {
+                    profile_id: "primary".to_string(),
+                    profile_name: "Primary Persona".to_string(),
+                    derivation_index: 1,
+                    did: "did:key:z6Mkprimary1".to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "11".repeat(32),
+                    level: 1,
+                    is_system_reserved: false,
+                    active: true,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: Some("dcbyers13".to_string()),
+                    display_name: Some("Dan Byers".to_string()),
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: Some("dcbyers13@iyou.me".to_string()),
+                    linked_credential_ids: vec![],
+                },
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+
+        let payload = serde_json::json!({
+            "personas": [
+                {
+                    "profile_id": "primary",
+                    "name": "Spoofed L1",
+                    "level": 1,
+                    "derivation_index": 1,
+                    "active": true,
+                    "handle": "@spoofed_l1"
+                },
+                {
+                    "profile_id": "mobile_burner_7",
+                    "name": "Field Reporter",
+                    "level": 2,
+                    "derivation_index": 7,
+                    "active": false,
+                    "handle": "  @field_ops7  ",
+                    "nip05": "evil@spoof.example"
+                }
+            ]
+        });
+
+        let incoming = extract_personas_from_payload(&payload);
+        let (count, synced) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
+
+        // L1 spoof ignored; L2 imported with normalized handle + canonical @iyou.me nip05
+        assert_eq!(count, 1);
+        assert_eq!(synced.len(), 1);
+        assert_eq!(vault.profiles[0].handle.as_deref(), Some("dcbyers13"));
+        let imported = vault
+            .profiles
+            .iter()
+            .find(|p| p.profile_id == "mobile_burner_7")
+            .expect("mobile L2 persona must be persisted");
+        assert_eq!(imported.handle.as_deref(), Some("field_ops7"));
+        assert_eq!(imported.nip05.as_deref(), Some("field_ops7@iyou.me"));
+
+        // Follow-up delta updating the handle on the existing L2 persona succeeds
+        let update_payload = serde_json::json!({
+            "personas": [{
+                "profile_id": "mobile_burner_7",
+                "name": "Field Reporter",
+                "level": 2,
+                "derivation_index": 7,
+                "active": false,
+                "handle": "@field_ops_v2"
+            }]
+        });
+        let update_incoming = extract_personas_from_payload(&update_payload);
+        let (upd_count, upd_synced) =
+            apply_mobile_persona_delta(&mut vault, &update_incoming).unwrap();
+        assert_eq!(upd_count, 1);
+        assert_eq!(upd_synced[0].handle.as_deref(), Some("field_ops_v2"));
+        assert_eq!(upd_synced[0].nip05.as_deref(), Some("field_ops_v2@iyou.me"));
+
+        // Invalid handle fails closed without mutating vault
+        let bad_payload = serde_json::json!({
+            "personas": [{
+                "profile_id": "mobile_burner_8",
+                "name": "Bad Handle",
+                "level": 2,
+                "derivation_index": 8,
+                "active": false,
+                "handle": "bad handle!"
+            }]
+        });
+        let bad_incoming = extract_personas_from_payload(&bad_payload);
+        assert!(apply_mobile_persona_delta(&mut vault, &bad_incoming).is_err());
+        assert!(vault.profiles.iter().all(|p| p.profile_id != "mobile_burner_8"));
     }
 }

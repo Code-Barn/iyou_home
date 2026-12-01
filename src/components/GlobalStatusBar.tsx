@@ -195,13 +195,22 @@ export default function GlobalStatusBar({
     setTimeout(() => setCopiedDid(false), 2000);
   };
 
-  const personaLabel = activeProfile
+  const cleanHandle =
+    activeProfile && activeProfile.level >= 1 && activeProfile.handle
+      ? activeProfile.handle.replace(/^@+/, "").trim()
+      : "";
+
+  const basePersonaLabel = activeProfile
     ? activeProfile.level === 0
       ? simpleMode ? "Master Key (L0)" : "Anchor (L0)"
       : simpleMode
         ? (activeProfile.display_name || activeProfile.profile_name || activeProfile.name || "Personal Profile")
         : `${activeProfile.name || activeProfile.profile_name} (${activeProfile.level === 1 ? "L1" : "L2"})`
     : "Loading…";
+
+  const personaLabel = cleanHandle
+    ? `${basePersonaLabel} · @${cleanHandle}`
+    : basePersonaLabel;
 
   const personaIcon = activeProfile
     ? activeProfile.level === 0
@@ -455,7 +464,11 @@ export default function GlobalStatusBar({
             type="button"
             className="status-bar-persona"
             onClick={onNavigateEnclave}
-            title={activeProfile?.did || "No identity"}
+            title={
+              cleanHandle
+                ? `@${cleanHandle}${activeProfile?.did ? ` — ${activeProfile.did}` : ""}`
+                : activeProfile?.did || "No identity"
+            }
             style={{
               minHeight: "36px",
               background: "var(--surface-subtle)",
