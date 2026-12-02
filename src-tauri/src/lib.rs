@@ -2432,6 +2432,99 @@ impl Drop for PopupGuard {
     }
 }
 
+fn build_ws_credential_presentation_response(
+    vault: &vault::VaultStore,
+    profile_id: Option<&str>,
+    credential_type: &str,
+    challenge: &str,
+    signing_key: &ed25519_dalek::SigningKey,
+    did: &str,
+) -> Result<serde_json::Value, String> {
+    let pid = profile_id.unwrap_or_default();
+    // Empty/omitted profile_id resolves to the public persona (Level 1).
+    let profile = vault
+        .get_profile_by_id(pid)
+        .ok_or_else(|| format!("Profile '{}' not found", pid))?;
+
+    // Include both directly stored credentials and linked credentials from
+    // `linked_credential_ids` (matching `get_credentials`).
+    let mut all_creds = profile.credentials.clone();
+    for linked in vault.get_profile_credentials(&profile.profile_id) {
+        if !all_creds.iter().any(|c| c.vc_id == linked.vc_id) {
+            all_creds.push(linked);
+        }
+    }
+
+    let mut candidates: Vec<&vault::VaultCredential> = all_creds
+        .iter()
+        .filter(|c| c.credential_type == credential_type)
+        .collect();
+
+    if candidates.is_empty() {
+        return Ok(serde_json::json!({
+            "status": "error",
+            "reason": "no_matching_credential",
+            "credential_type": credential_type
+        }));
+    }
+
+    // Prefer non-expired credentials; sort by fidelity descending
+    candidates.sort_by(|a, b| {
+        let a_expired = a.expiration_date.as_ref().map_or(false, |exp| {
+            DateTime::parse_from_rfc3339(exp)
+                .map(|t| Utc::now() > t.with_timezone(&Utc))
+                .unwrap_or(false)
+        });
+        let b_expired = b.expiration_date.as_ref().map_or(false, |exp| {
+            DateTime::parse_from_rfc3339(exp)
+                .map(|t| Utc::now() > t.with_timezone(&Utc))
+                .unwrap_or(false)
+        });
+        a_expired.cmp(&b_expired).then(
+            b.fidelity_score
+                .unwrap_or(0.0)
+                .partial_cmp(&a.fidelity_score.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
+    });
+    let chosen = candidates[0];
+
+    // Reject if all candidates are expired
+    if chosen.expiration_date.as_ref().map_or(false, |exp| {
+        DateTime::parse_from_rfc3339(exp)
+            .map(|t| Utc::now() > t.with_timezone(&Utc))
+            .unwrap_or(false)
+    }) {
+        return Ok(serde_json::json!({
+            "status": "error",
+            "reason": "all_credentials_expired",
+            "credential_type": credential_type
+        }));
+    }
+
+    // Parse raw_payload as structured JSON — mod req #2
+    let vc_value: serde_json::Value = serde_json::from_str(&chosen.raw_payload)
+        .map_err(|e| format!("Failed to parse stored credential JSON: {}", e))?;
+
+    let key_b58 = bs58::encode(signing_key.to_bytes()).into_string();
+    let signed_vp = did_rust::issue_vp(
+        &vc_value.to_string(),
+        did,
+        challenge,
+        &key_b58,
+    )
+    .map_err(|e| format!("Failed to sign VP: {}", e))?;
+
+    let vp_value: serde_json::Value = serde_json::from_str(&signed_vp)
+        .map_err(|e| format!("Failed to parse signed VP as JSON: {}", e))?;
+
+    Ok(serde_json::json!({
+        "type": "POLY_CREDENTIAL_PRESENTATION",
+        "vp": vp_value,
+        "challenge": challenge
+    }))
+}
+
 #[tauri::command]
 async fn submit_ws_credential_presentation(
     credential_type: String,
@@ -2484,88 +2577,18 @@ async fn submit_ws_credential_presentation(
     let (signing_key, did) = resolve_profile_keypair(&app, profile_id.clone())?;
 
     let vault = vault::load_vault(&app)?;
-    let pid = profile_id.unwrap_or_default();
-    // Empty/omitted profile_id resolves to the public persona (Level 1).
-    let profile = vault
-        .get_profile_by_id(&pid)
-        .ok_or_else(|| format!("Profile '{}' not found", pid))?;
-
-    let mut candidates: Vec<&vault::VaultCredential> = profile
-        .credentials
-        .iter()
-        .filter(|c| c.credential_type == credential_type)
-        .collect();
-
-    if candidates.is_empty() {
-        let err = serde_json::json!({
-            "status": "error",
-            "reason": "no_matching_credential",
-            "credential_type": credential_type
-        });
-        let _ = sender.send(Message::Text(err.to_string().into()));
-        guard.release();
-        return Ok(());
-    }
-
-    // Prefer non-expired credentials; sort by fidelity descending
-    candidates.sort_by(|a, b| {
-        let a_expired = a.expiration_date.as_ref().map_or(false, |exp| {
-            DateTime::parse_from_rfc3339(exp)
-                .map(|t| Utc::now() > t.with_timezone(&Utc))
-                .unwrap_or(false)
-        });
-        let b_expired = b.expiration_date.as_ref().map_or(false, |exp| {
-            DateTime::parse_from_rfc3339(exp)
-                .map(|t| Utc::now() > t.with_timezone(&Utc))
-                .unwrap_or(false)
-        });
-        a_expired.cmp(&b_expired).then(
-            b.fidelity_score.unwrap_or(0.0)
-                .partial_cmp(&a.fidelity_score.unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal),
-        )
-    });
-    let chosen = candidates[0];
-
-    // Reject if all candidates are expired
-    if chosen.expiration_date.as_ref().map_or(false, |exp| {
-            DateTime::parse_from_rfc3339(exp)
-                .map(|t| Utc::now() > t.with_timezone(&Utc))
-            .unwrap_or(false)
-    }) {
-        let err = serde_json::json!({
-            "status": "error",
-            "reason": "all_credentials_expired",
-            "credential_type": credential_type
-        });
-        let _ = sender.send(Message::Text(err.to_string().into()));
-        guard.release();
-        return Ok(());
-    }
-
-    // Parse raw_payload as structured JSON — mod req #2
-    let vc_value: serde_json::Value = serde_json::from_str(&chosen.raw_payload)
-        .map_err(|e| format!("Failed to parse stored credential JSON: {}", e))?;
-
-    let key_b58 = bs58::encode(signing_key.to_bytes()).into_string();
-    let signed_vp = did_rust::issue_vp(
-        &vc_value.to_string(),
-        &did,
+    let response = build_ws_credential_presentation_response(
+        &vault,
+        profile_id.as_deref(),
+        &credential_type,
         &challenge,
-        &key_b58,
-    )
-    .map_err(|e| format!("Failed to sign VP: {}", e))?;
+        &signing_key,
+        &did,
+    )?;
 
-    let vp_value: serde_json::Value = serde_json::from_str(&signed_vp)
-        .map_err(|e| format!("Failed to parse signed VP as JSON: {}", e))?;
-
-    let response = serde_json::json!({
-        "type": "POLY_CREDENTIAL_PRESENTATION",
-        "vp": vp_value,
-        "challenge": challenge
-    });
-
-    println!("Signed credential presentation for type: {}", credential_type);
+    if response.get("type").and_then(|v| v.as_str()) == Some("POLY_CREDENTIAL_PRESENTATION") {
+        println!("Signed credential presentation for type: {}", credential_type);
+    }
     let _ = sender.send(Message::Text(response.to_string().into()));
 
     guard.release();
@@ -6061,5 +6084,92 @@ mod tests {
         let burner = mock_vault.get_profile_by_id("burner_2").unwrap();
         assert_eq!(burner.handle.as_deref(), Some("fresh_burner[2]"));
         assert_eq!(burner.nip05.as_deref(), Some("fresh_burner_2@iyou.me"));
+    }
+
+    #[test]
+    fn test_ws_credential_presentation_includes_linked_l1_credential_on_l2_burner() {
+        let mut mock_vault = build_signed_claim_test_vault();
+        let primary_did = mock_vault
+            .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap()
+            .did
+            .clone();
+        let burner_profile = mock_vault.get_profile_by_id("burner_2").unwrap().clone();
+        let root_seed = bs58::decode(&mock_vault.root_seed_base58)
+            .into_vec()
+            .expect("decode root seed");
+        let burner_kp =
+            vault::derive_deterministic_keypair(&root_seed, burner_profile.derivation_index);
+        assert_eq!(burner_kp.did, burner_profile.did);
+
+        let vc_id = "urn:uuid:vc-email-l1-linked";
+        let vc_payload = serde_json::json!({
+            "@context": ["https://www.w3.org/2018/credentials/v1"],
+            "id": vc_id,
+            "type": ["VerifiableCredential", "EmailOwnershipCredential"],
+            "issuer": "did:key:z6MkIssuerTest",
+            "issuanceDate": "2026-01-01T00:00:00Z",
+            "expirationDate": "2099-01-01T00:00:00Z",
+            "credentialSubject": {
+                "id": primary_did,
+                "email": "member@iyou.me"
+            }
+        });
+
+        let vc = vault::VaultCredential {
+            vc_id: vc_id.to_string(),
+            issuer_did: "did:key:z6MkIssuerTest".to_string(),
+            subject_did: primary_did,
+            credential_type: "EmailOwnershipCredential".to_string(),
+            fidelity_score: Some(0.95),
+            expiration_date: Some("2099-01-01T00:00:00Z".to_string()),
+            raw_payload: vc_payload.to_string(),
+        };
+
+        // Store the VC strictly on L1 (`primary`), not directly on `burner_2`.
+        mock_vault
+            .profiles
+            .iter_mut()
+            .find(|p| p.profile_id == vault::DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap()
+            .credentials
+            .push(vc);
+
+        // Before linking, L2 burner must report `no_matching_credential`.
+        let before = build_ws_credential_presentation_response(
+            &mock_vault,
+            Some("burner_2"),
+            "EmailOwnershipCredential",
+            "chal-linked-l2-test",
+            &burner_kp.signing_key,
+            &burner_profile.did,
+        )
+        .expect("presentation check before link");
+        assert_eq!(before["status"], "error");
+        assert_eq!(before["reason"], "no_matching_credential");
+
+        // Link the L1 VC to the L2 burner via `linked_credential_ids`.
+        mock_vault
+            .link_credential_to_profile("burner_2", vc_id)
+            .expect("link L1 VC to L2 burner");
+
+        // Presentation targeting the L2 burner must now find and sign the linked VC.
+        let after = build_ws_credential_presentation_response(
+            &mock_vault,
+            Some("burner_2"),
+            "EmailOwnershipCredential",
+            "chal-linked-l2-test",
+            &burner_kp.signing_key,
+            &burner_profile.did,
+        )
+        .expect("presentation check after link");
+
+        assert_eq!(after["type"], "POLY_CREDENTIAL_PRESENTATION");
+        assert_eq!(after["challenge"], "chal-linked-l2-test");
+        assert!(
+            after["vp"].to_string().contains(vc_id),
+            "signed VP should wrap the linked L1 credential: {}",
+            after["vp"]
+        );
     }
 }

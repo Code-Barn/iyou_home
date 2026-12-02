@@ -208,7 +208,7 @@ describe("ProjectZero Suite", () => {
     mockInvoke.mockClear();
   });
 
-  it("renders Project Zero banner and hierarchy overview", async () => {
+  it("renders Project Zero banner and single interactive hierarchy tier strip", async () => {
     await act(async () => {
       render(<ProjectZero />);
     });
@@ -217,9 +217,14 @@ describe("ProjectZero Suite", () => {
     expect(screen.getByText("🛡️ Air-Gapped Zero Enclave Active")).toBeInTheDocument();
 
     await waitFor(() => {
-      expect(screen.getByText("Anchor (L0)")).toBeInTheDocument();
-      expect(screen.getByText("Primary (L1)")).toBeInTheDocument();
-      expect(screen.getByText("Burners (L2+)")).toBeInTheDocument();
+      expect(screen.getByText("L0 • Anchor")).toBeInTheDocument();
+      expect(screen.getByText("L1 • Primary")).toBeInTheDocument();
+      expect(screen.getByText("L2 • Burners")).toBeInTheDocument();
+      expect(screen.getByText(/Contact Enclave \(/)).toBeInTheDocument();
+      // Duplicate static hero stat tiles must not reappear
+      expect(screen.queryByText("Anchor (L0)")).not.toBeInTheDocument();
+      expect(screen.queryByText("Primary (L1)")).not.toBeInTheDocument();
+      expect(screen.queryByText("Burners (L2+)")).not.toBeInTheDocument();
     });
   });
 

@@ -23,6 +23,7 @@ import PersonaMatrix from "../components/enclave/PersonaMatrix";
 import ContactList from "../components/enclave/ContactList";
 import DevicePairing from "../components/DevicePairing";
 import KeysManager from "../components/KeysManager";
+import ServiceSwitchPanel from "../components/ServiceSwitchPanel";
 import { SimpleModeContext } from "../context/SimpleModeContext";
 import { Profile, PeerContact, DEFAULT_USER_PREFERENCES } from "../lib/types";
 
@@ -39,6 +40,13 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (cmd === "list_dependents" || cmd === "dep_list_dependents") return [];
     if (cmd === "get_update_policy") return "manual";
     if (cmd === "get_update_preferences") return { policy: "manual", release_channel: "stable" };
+    if (cmd === "get_auto_start_settings") return { Blossom: true, Nostr: true, Chat: true };
+    if (cmd === "get_service_statuses") return { SigBridge: "running", Blossom: "stopped", Nostr: "stopped", Chat: "stopped" };
+    if (cmd === "get_sync_status") return { last_synced_at: 0, local_notes_count: 0, local_blobs_count: 0 };
+    if (cmd === "get_tls_status") return null;
+    if (cmd === "admin_probe") return { authorized: false };
+    if (cmd === "blossom_list_blobs") return [];
+    if (cmd === "list_invitations") return [];
     return null;
   }),
 }));
@@ -233,7 +241,7 @@ describe("OMNI-ENCLAVE-UI-V1 and Simple Mode Audit Tests", () => {
   });
 
   describe("ProjectZero Simple Mode presentation", () => {
-    it("renders friendly descriptions and metric titles in Simple Mode", () => {
+    it("renders friendly descriptions and single interactive tier strip in Simple Mode", () => {
       render(
         <SimpleModeContext.Provider value={{ simpleMode: true, setSimpleMode: vi.fn() }}>
           <ProjectZero
@@ -245,10 +253,64 @@ describe("OMNI-ENCLAVE-UI-V1 and Simple Mode Audit Tests", () => {
 
       // Simple Mode translations
       expect(screen.getByText("🛡️ Secure Identity Vault Active")).toBeInTheDocument();
-      expect(screen.getByText("Master Key (L0)")).toBeInTheDocument();
-      expect(screen.getByText("Main Profile (L1)")).toBeInTheDocument();
-      expect(screen.getByText("Disposable Profiles (L2+)")).toBeInTheDocument();
-      expect(screen.getByText("Saved Contacts")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Profiles \(/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Contacts \(/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Verified Cards/i })).toBeInTheDocument();
+      // Duplicate static hero stat tiles must remain removed
+      expect(screen.queryByText("Master Key (L0)")).not.toBeInTheDocument();
+      expect(screen.queryByText("Main Profile (L1)")).not.toBeInTheDocument();
+      expect(screen.queryByText("Disposable Profiles (L2+)")).not.toBeInTheDocument();
+      expect(screen.queryByText("Saved Contacts")).not.toBeInTheDocument();
+    });
+  });
+
+  describe("ServiceSwitchPanel Consolidated Sub-Tabs", () => {
+    it("renders 3 Simple Mode tabs and hides advanced audit & unauthorized admin disclosures", async () => {
+      render(
+        <SimpleModeContext.Provider value={{ simpleMode: true, setSimpleMode: vi.fn() }}>
+          <ServiceSwitchPanel />
+        </SimpleModeContext.Provider>
+      );
+
+      expect(screen.getByRole("button", { name: /Services/i })).toBeInTheDocument();
+      const mediaBtn = screen.getByRole("button", { name: /Saved Media/i });
+      const invitesBtn = screen.getByRole("button", { name: /Invites/i });
+      expect(mediaBtn).toBeInTheDocument();
+      expect(invitesBtn).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Governance & Audit/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Satellite Admin/i })).not.toBeInTheDocument();
+
+      fireEvent.click(mediaBtn);
+      await waitFor(() => {
+        expect(screen.queryByTestId("governance-auditor-disclosure")).not.toBeInTheDocument();
+      });
+
+      fireEvent.click(invitesBtn);
+      await waitFor(() => {
+        expect(screen.queryByTestId("satellite-admin-disclosure")).not.toBeInTheDocument();
+      });
+    });
+
+    it("renders 3 Tech Mode tabs with collapsible governance audit and satellite admin disclosures", async () => {
+      render(
+        <SimpleModeContext.Provider value={{ simpleMode: false, setSimpleMode: vi.fn() }}>
+          <ServiceSwitchPanel />
+        </SimpleModeContext.Provider>
+      );
+
+      expect(screen.getByRole("button", { name: /Services & Sync/i })).toBeInTheDocument();
+      const mediaBtn = screen.getByRole("button", { name: /Media & Audit/i });
+      const invitesBtn = screen.getByRole("button", { name: /Invites & Admin/i });
+
+      fireEvent.click(mediaBtn);
+      await waitFor(() => {
+        expect(screen.getByTestId("governance-auditor-disclosure")).toBeInTheDocument();
+      });
+
+      fireEvent.click(invitesBtn);
+      await waitFor(() => {
+        expect(screen.getByTestId("satellite-admin-disclosure")).toBeInTheDocument();
+      });
     });
   });
 

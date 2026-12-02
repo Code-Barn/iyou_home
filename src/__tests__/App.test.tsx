@@ -442,49 +442,42 @@ describe("App", () => {
     });
   });
 
-  it("navigates Node Services sub-tabs and renders deduplicated governance, invites, and admin views", async () => {
+  it("navigates consolidated Node Services sub-tabs and renders media/audit and invites/admin views", async () => {
     await renderReadyApp();
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /Node Services/i }));
     });
 
-    // 1. Click Governance & Audit sub-tab
-    const governancePill = screen.getByRole("button", { name: /Governance & Audit/i });
+    // Default tab: Services & Sync
+    expect(screen.getByRole("button", { name: /Services & Sync/i })).toBeInTheDocument();
+
+    // 1. Click Media & Audit sub-tab
+    const mediaAuditPill = screen.getByRole("button", { name: /Media & Audit/i });
     await act(async () => {
-      fireEvent.click(governancePill);
+      fireEvent.click(mediaAuditPill);
     });
 
-    // Verify GovernanceAuditor is mounted in isolation
+    // Verify GovernanceAuditor is nested inside the Media & Audit disclosure
     await waitFor(() => {
+      expect(screen.getByTestId("governance-auditor-disclosure")).toBeInTheDocument();
       expect(screen.getByText("Governance Auditor")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /Fetch Blossom Snapshot/i })).toBeInTheDocument();
       expect(screen.queryByTestId("admin-panel")).not.toBeInTheDocument();
       expect(screen.queryByText(/Invite Capability Tokens/i)).not.toBeInTheDocument();
     });
 
-    // 2. Click Invites & Referrals sub-tab
-    const invitesPill = screen.getByRole("button", { name: /Invites & Referrals/i });
+    // 2. Click Invites & Admin sub-tab
+    const invitesAdminPill = screen.getByRole("button", { name: /Invites & Admin/i });
     await act(async () => {
-      fireEvent.click(invitesPill);
+      fireEvent.click(invitesAdminPill);
     });
 
     await waitFor(() => {
       expect(screen.getByText(/Invite Capability Tokens/i)).toBeInTheDocument();
-      expect(screen.queryByText("Governance Auditor")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("admin-panel")).not.toBeInTheDocument();
-    });
-
-    // 3. Click Satellite Admin sub-tab
-    const adminPill = screen.getByRole("button", { name: /Satellite Admin/i });
-    await act(async () => {
-      fireEvent.click(adminPill);
-    });
-
-    await waitFor(() => {
+      expect(screen.getByTestId("satellite-admin-disclosure")).toBeInTheDocument();
       expect(screen.getByTestId("admin-panel")).toBeInTheDocument();
       expect(screen.queryByText("Governance Auditor")).not.toBeInTheDocument();
-      expect(screen.queryByText(/Invite Capability Tokens/i)).not.toBeInTheDocument();
     });
   });
 
