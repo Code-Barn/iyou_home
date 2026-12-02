@@ -1083,6 +1083,104 @@ fn set_profile_metadata(
     Ok(updated)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedHandleClaim {
+    pub did: String,
+    pub handle: String,
+    pub nip05: String,
+    pub claim_signature: String,
+}
+
+/// Canonical UTF-8 signing payload for RFC-006 v1.3.0 self-verifying handle claims.
+pub(crate) fn canonical_handle_claim_payload(
+    did: &str,
+    normalized_handle: &str,
+    nip05: &str,
+) -> String {
+    format!("iyou-handle-claim/v1:{}:{}:{}", did, normalized_handle, nip05)
+}
+
+/// Verify a 128-char hex Ed25519 signature over
+/// `iyou-handle-claim/v1:<did>:<handle>:<nip05>` against `did` (`did:key:z6Mk...`).
+/// Fails closed on non-`did:key` DIDs, malformed/non-128-char hex, or invalid signatures.
+pub(crate) fn verify_handle_claim_signature(
+    did: &str,
+    handle: &str,
+    nip05: &str,
+    sig_hex: &str,
+) -> bool {
+    let trimmed_sig = sig_hex.trim();
+    if trimmed_sig.len() != 128 {
+        return false;
+    }
+    let sig_bytes = match hex::decode(trimmed_sig) {
+        Ok(b) if b.len() == 64 => b,
+        _ => return false,
+    };
+    let mut sig_arr = [0u8; 64];
+    sig_arr.copy_from_slice(&sig_bytes);
+    let signature = ed25519_dalek::Signature::from_bytes(&sig_arr);
+
+    let trimmed_did = did.trim();
+    let verifying_key = match crate::invites::did_to_verifying_key(trimmed_did) {
+        Ok(vk) => vk,
+        Err(_) => return false,
+    };
+
+    let payload = canonical_handle_claim_payload(trimmed_did, handle, nip05);
+    use ed25519_dalek::Verifier as _;
+    verifying_key.verify(payload.as_bytes(), &signature).is_ok()
+}
+
+/// Sign a canonical RFC-006 v1.3.0 Ed25519 handle claim proof for a non-L0 persona.
+pub(crate) fn sign_handle_claim_in_vault(
+    vault: &vault::VaultStore,
+    profile_id: &str,
+    raw_handle: &str,
+) -> Result<SignedHandleClaim, String> {
+    let target = vault::resolve_metadata_target(vault, profile_id)?;
+    if target.level == 0
+        || target.derivation_index == 0
+        || target.is_system_reserved
+        || target.is_anchor()
+    {
+        return Err(
+            "ERR_AIR_GAP_VIOLATION: Level 0 identity is air-gapped from signing handle claims"
+                .to_string(),
+        );
+    }
+
+    let normalized = vault::normalize_profile_handle(raw_handle)?;
+    let nip05 = vault::derive_nip05(&normalized);
+    let kp = vault::get_profile_keypair(vault, &target.profile_id)?;
+
+    let payload = canonical_handle_claim_payload(&kp.did, &normalized, &nip05);
+    use ed25519_dalek::Signer as _;
+    let signature = kp.signing_key.sign(payload.as_bytes());
+    let claim_signature = hex::encode(signature.to_bytes());
+
+    Ok(SignedHandleClaim {
+        did: kp.did,
+        handle: normalized,
+        nip05,
+        claim_signature,
+    })
+}
+
+/// Tauri IPC command to generate a canonical RFC-006 v1.3.0 Ed25519 handle claim proof locally.
+#[tauri::command]
+fn sign_handle_claim(
+    app: AppHandle,
+    profile_id: String,
+    handle: String,
+) -> Result<SignedHandleClaim, String> {
+    if crate::enclave_is_locked(&app) {
+        return Err(crate::enclave_locked_error().to_string());
+    }
+    let vault = vault::load_vault(&app)?;
+    sign_handle_claim_in_vault(&vault, &profile_id, &handle)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HandleReconcileResult {
     pub checked: usize,
@@ -1094,6 +1192,8 @@ pub struct HandleReconcileResult {
 struct LinkDeckByDidResponse {
     #[serde(default)]
     handle: Option<String>,
+    #[serde(default)]
+    claim_signature: Option<String>,
     #[serde(default)]
     display_name: Option<String>,
     #[serde(default)]
@@ -1126,11 +1226,17 @@ fn resolve_iyou_link_base_url() -> String {
 
 /// Core non-L0 pull reconciliation against an `iyou_link` base URL.
 /// Strictly skips Level 0 Anchor profiles (`level == 0 || derivation_index == 0 || is_system_reserved`).
-/// Returns `(checked_count, updated_profiles)` after mutating `vault` in memory.
-async fn reconcile_vault_handles_with_base_url(
+/// Enforces RFC-006 v1.3.0 §6.6.2:
+/// - Rule A: Any non-empty `claim_signature` MUST verify against `profile.did` (`did:key:z6Mk...`);
+///   tampered or malformed signatures fail closed without mutating the vault.
+/// - Rule B: An already-set local `profile.handle` differing from the incoming handle can ONLY
+///   be overwritten when accompanied by a cryptographically valid `claim_signature`. Unset
+///   (`None`) local handles may still hydrate from unsigned legacy registrar rows.
+/// Returns `(checked_count, updated_entries_with_verified_flag)` after mutating `vault` in memory.
+async fn reconcile_vault_handles_with_base_url_inner(
     vault: &mut vault::VaultStore,
     base_url: &str,
-) -> (usize, Vec<vault::Profile>) {
+) -> (usize, Vec<(vault::Profile, bool)>) {
     let trimmed_base = base_url.trim().trim_end_matches('/');
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(4))
@@ -1159,7 +1265,7 @@ async fn reconcile_vault_handles_with_base_url(
         .collect();
 
     let checked = eligible.len();
-    let mut updated_profiles: Vec<vault::Profile> = Vec::new();
+    let mut updated_profiles: Vec<(vault::Profile, bool)> = Vec::new();
 
     for (profile_id, did, current_handle, current_nip05) in eligible {
         let encoded_did = percent_encode_path_segment(&did);
@@ -1233,6 +1339,45 @@ async fn reconcile_vault_handles_with_base_url(
         };
         let derived_nip05 = vault::derive_nip05(&normalized);
 
+        // Rule A (Reject Tampered Signatures): If a non-empty `claim_signature`
+        // is supplied, verify it fail-closed against `profile.did` before any
+        // further processing or vault mutation.
+        let claim_sig = deck
+            .claim_signature
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let signature_verified = match claim_sig {
+            Some(sig) => {
+                if !verify_handle_claim_signature(&did, &normalized, &derived_nip05, sig) {
+                    eprintln!(
+                        "SECURITY WARNING: iyou_link handle reconcile rejected invalid claim_signature for {} ({})",
+                        profile_id, did
+                    );
+                    continue;
+                }
+                true
+            }
+            None => false,
+        };
+
+        // Rule B (Protect Existing Local Handles from Unsigned DB Mutations):
+        // Never overwrite an already-populated differing local handle unless
+        // the registrar row carries a cryptographically verified `claim_signature`.
+        let local_existing = current_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(existing) = local_existing {
+            if existing != normalized.as_str() && !signature_verified {
+                eprintln!(
+                    "SECURITY WARNING: iyou_link handle reconcile blocked unsigned overwrite of local handle '{}' with '{}' for {} ({})",
+                    existing, normalized, profile_id, did
+                );
+                continue;
+            }
+        }
+
         if current_handle.as_deref() == Some(normalized.as_str())
             && current_nip05.as_deref() == Some(derived_nip05.as_str())
         {
@@ -1252,7 +1397,7 @@ async fn reconcile_vault_handles_with_base_url(
             clean_opt(deck.banner_url),
             clean_opt(deck.bio),
         ) {
-            Ok(updated) => updated_profiles.push(updated),
+            Ok(updated) => updated_profiles.push((updated, signature_verified)),
             Err(e) => {
                 eprintln!(
                     "DEBUG: iyou_link handle reconcile vault update skipped for {}: {}",
@@ -1265,8 +1410,22 @@ async fn reconcile_vault_handles_with_base_url(
     (checked, updated_profiles)
 }
 
-/// Non-blocking pull reconciler (`RFC-006` v1.2.0 §6.5.2): queries `iyou_link`
+/// Core non-L0 pull reconciliation against an `iyou_link` base URL.
+/// Strictly skips Level 0 Anchor profiles (`level == 0 || derivation_index == 0 || is_system_reserved`).
+/// Returns `(checked_count, updated_profiles)` after mutating `vault` in memory.
+#[cfg(test)]
+async fn reconcile_vault_handles_with_base_url(
+    vault: &mut vault::VaultStore,
+    base_url: &str,
+) -> (usize, Vec<vault::Profile>) {
+    let (checked, entries) = reconcile_vault_handles_with_base_url_inner(vault, base_url).await;
+    let profiles = entries.into_iter().map(|(p, _)| p).collect();
+    (checked, profiles)
+}
+
+/// Non-blocking pull reconciler (`RFC-006` v1.3.0 §6.5.2 / §6.6.2): queries `iyou_link`
 /// (`IYOU_LINK_BASE_URL` or `https://link.iyou.me`) for non-L0 personas,
+/// verifies `claim_signature` proofs and guards existing local handles,
 /// commits any hydrated handles atomically to `vault.json`, emits
 /// `profile://changed`, and broadcasts `profile_sync` over Port `9001` when
 /// the active public persona is updated.
@@ -1286,7 +1445,7 @@ pub(crate) async fn reconcile_handles_with_registrar(
 
     let base_url = resolve_iyou_link_base_url();
     let (checked, reconciled) =
-        reconcile_vault_handles_with_base_url(&mut snapshot, &base_url).await;
+        reconcile_vault_handles_with_base_url_inner(&mut snapshot, &base_url).await;
 
     if reconciled.is_empty() {
         return Ok(HandleReconcileResult {
@@ -1297,10 +1456,27 @@ pub(crate) async fn reconcile_handles_with_registrar(
     }
 
     // Reload fresh vault right before atomic commit so concurrent local edits
-    // are never clobbered by network latency.
+    // are never clobbered by network latency, and re-enforce Rule B against
+    // the freshly reloaded handle.
     let mut fresh_vault = vault::load_vault(app).map_err(|e| e.to_string())?;
     let mut committed: Vec<vault::Profile> = Vec::new();
-    for item in reconciled {
+    for (item, signature_verified) in reconciled {
+        if let Some(current) = fresh_vault.get_profile_by_id(&item.profile_id) {
+            if let Some(existing) = current
+                .handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if item.handle.as_deref() != Some(existing) && !signature_verified {
+                    eprintln!(
+                        "SECURITY WARNING: iyou_link handle reconcile commit blocked concurrent unsigned overwrite of local handle '{}' for {}",
+                        existing, item.profile_id
+                    );
+                    continue;
+                }
+            }
+        }
         if let Ok(updated) = vault::update_profile_metadata(
             &mut fresh_vault,
             &item.profile_id,
@@ -4934,6 +5110,7 @@ pub fn run() {
             activate_persona,
             set_profile_metadata,
             reconcile_profile_handles,
+            sign_handle_claim,
             remove_profile,
             sign_auth_challenge,
             get_public_did_document,
@@ -5537,5 +5714,352 @@ mod tests {
         let burner = reloaded.get_profile_by_id("burner_2").unwrap();
         assert_eq!(burner.handle.as_deref(), Some("field_burner[2]"));
         assert_eq!(burner.nip05.as_deref(), Some("field_burner_2@iyou.me"));
+    }
+
+    fn build_signed_claim_test_vault() -> vault::VaultStore {
+        let seed = [0x42u8; 32];
+        let root_seed_b58 = bs58::encode(seed).into_string();
+        let make_profile = |id: &str, name: &str, idx: u32, lvl: u8, sys: bool, act: bool| {
+            let kp = vault::derive_deterministic_keypair(&seed, idx);
+            let nostr_pk = vault::derive_secp256k1_pubkey_hex(&seed, idx);
+            vault::Profile {
+                profile_id: id.to_string(),
+                profile_name: name.to_string(),
+                derivation_index: idx,
+                did: kp.did,
+                credentials: vec![],
+                nostr_pubkey_hex: nostr_pk,
+                level: lvl,
+                is_system_reserved: sys,
+                active: act,
+                imported_seed_b58: None,
+                imported_nostr_sk_hex: None,
+                handle: None,
+                display_name: None,
+                avatar_url: None,
+                banner_url: None,
+                bio: None,
+                nip05: None,
+                linked_credential_ids: vec![],
+            }
+        };
+        vault::VaultStore {
+            root_seed_base58: root_seed_b58,
+            profiles: vec![
+                make_profile(vault::ANCHOR_PROFILE_ID, "Master Root Anchor", 0, 0, true, false),
+                make_profile(
+                    vault::DEFAULT_PERSONA_PROFILE_ID,
+                    "Primary Persona",
+                    1,
+                    1,
+                    false,
+                    true,
+                ),
+                make_profile("burner_2", "Field Burner", 2, 2, false, false),
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        }
+    }
+
+    #[test]
+    fn test_sign_and_verify_handle_claim_signature() {
+        let vault = build_signed_claim_test_vault();
+
+        // L1 bare handle
+        let signed_l1 = sign_handle_claim_in_vault(&vault, "primary", "  @DCByers13 ")
+            .expect("L1 claim sign must succeed");
+        assert_eq!(signed_l1.handle, "dcbyers13");
+        assert_eq!(signed_l1.nip05, "dcbyers13@iyou.me");
+        assert_eq!(signed_l1.claim_signature.len(), 128);
+        assert!(signed_l1
+            .claim_signature
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(verify_handle_claim_signature(
+            &signed_l1.did,
+            &signed_l1.handle,
+            &signed_l1.nip05,
+            &signed_l1.claim_signature
+        ));
+
+        // L2 [N] collision handle
+        let signed_l2 = sign_handle_claim_in_vault(&vault, "burner_2", "@Alice_Dev[2]")
+            .expect("L2 claim sign must succeed");
+        assert_eq!(signed_l2.handle, "alice_dev[2]");
+        assert_eq!(signed_l2.nip05, "alice_dev_2@iyou.me");
+        assert!(verify_handle_claim_signature(
+            &signed_l2.did,
+            &signed_l2.handle,
+            &signed_l2.nip05,
+            &signed_l2.claim_signature
+        ));
+
+        // Tampered fields or wrong DID must fail closed
+        assert!(!verify_handle_claim_signature(
+            &signed_l1.did,
+            "evil_handle",
+            "evil_handle@iyou.me",
+            &signed_l1.claim_signature
+        ));
+        assert!(!verify_handle_claim_signature(
+            &signed_l2.did,
+            &signed_l1.handle,
+            &signed_l1.nip05,
+            &signed_l1.claim_signature
+        ));
+        assert!(!verify_handle_claim_signature(
+            &signed_l1.did,
+            &signed_l1.handle,
+            &signed_l1.nip05,
+            "not-a-valid-hex-sig"
+        ));
+
+        // Level 0 Anchor must fail closed with ERR_AIR_GAP_VIOLATION
+        let anchor_err = sign_handle_claim_in_vault(&vault, vault::ANCHOR_PROFILE_ID, "anchor_name")
+            .unwrap_err();
+        assert!(anchor_err.contains("ERR_AIR_GAP_VIOLATION"));
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_valid_claim_signature_overwrites_existing_handle() {
+        use axum::{extract::Path as AxumPath, http::StatusCode, routing::get, Json, Router};
+
+        let mut mock_vault = build_signed_claim_test_vault();
+        // Pre-populate L1 with an existing local handle.
+        vault::update_profile_metadata(
+            &mut mock_vault,
+            vault::DEFAULT_PERSONA_PROFILE_ID,
+            Some("old_handle".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("seed existing L1 handle");
+
+        let signed = sign_handle_claim_in_vault(&mock_vault, "primary", "new_handle[1]")
+            .expect("sign valid claim");
+        let expected_did = signed.did.clone();
+        let valid_sig = signed.claim_signature.clone();
+
+        let app = Router::new().route(
+            "/api/deck/by-did/:did/",
+            get(move |AxumPath(did): AxumPath<String>| {
+                let expected_did = expected_did.clone();
+                let valid_sig = valid_sig.clone();
+                async move {
+                    if did == expected_did {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "did": did,
+                                "handle": "new_handle[1]",
+                                "nip05": "new_handle_1@iyou.me",
+                                "claim_signature": valid_sig,
+                            })),
+                        )
+                    } else {
+                        (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "not found" })))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let (checked, updated) =
+            reconcile_vault_handles_with_base_url(&mut mock_vault, &base_url).await;
+        server.abort();
+
+        assert_eq!(checked, 2);
+        assert_eq!(updated.len(), 1);
+
+        let primary = mock_vault
+            .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap();
+        assert_eq!(primary.handle.as_deref(), Some("new_handle[1]"));
+        assert_eq!(primary.nip05.as_deref(), Some("new_handle_1@iyou.me"));
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_forged_claim_signature_rejected_fail_closed() {
+        use axum::{extract::Path as AxumPath, http::StatusCode, routing::get, Json, Router};
+
+        let mut mock_vault = build_signed_claim_test_vault();
+        vault::update_profile_metadata(
+            &mut mock_vault,
+            vault::DEFAULT_PERSONA_PROFILE_ID,
+            Some("trusted_local".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("seed existing L1 handle");
+
+        let primary_did = mock_vault
+            .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap()
+            .did
+            .clone();
+        let burner_did = mock_vault.get_profile_by_id("burner_2").unwrap().did.clone();
+
+        // Forge L1 with a valid signature from the wrong key (burner_2),
+        // and forge burner_2 with a corrupted hex signature.
+        let wrong_key_sig = sign_handle_claim_in_vault(&mock_vault, "burner_2", "hijacked_l1")
+            .unwrap()
+            .claim_signature;
+        let corrupted_sig = "ff".repeat(64);
+
+        let app = Router::new().route(
+            "/api/deck/by-did/:did/",
+            get(move |AxumPath(did): AxumPath<String>| {
+                let primary_did = primary_did.clone();
+                let burner_did = burner_did.clone();
+                let wrong_key_sig = wrong_key_sig.clone();
+                let corrupted_sig = corrupted_sig.clone();
+                async move {
+                    if did == primary_did {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "did": did,
+                                "handle": "hijacked_l1",
+                                "claim_signature": wrong_key_sig,
+                            })),
+                        )
+                    } else if did == burner_did {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "did": did,
+                                "handle": "forged_burner",
+                                "claim_signature": corrupted_sig,
+                            })),
+                        )
+                    } else {
+                        (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "not found" })))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let (checked, updated) =
+            reconcile_vault_handles_with_base_url(&mut mock_vault, &base_url).await;
+        server.abort();
+
+        assert_eq!(checked, 2);
+        assert!(updated.is_empty(), "Forged signatures must never mutate vault");
+
+        let primary = mock_vault
+            .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap();
+        assert_eq!(primary.handle.as_deref(), Some("trusted_local"));
+        assert_eq!(primary.nip05.as_deref(), Some("trusted_local@iyou.me"));
+
+        let burner = mock_vault.get_profile_by_id("burner_2").unwrap();
+        assert_eq!(burner.handle, None);
+        assert_eq!(burner.nip05, None);
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_unsigned_change_blocks_overwrite_but_hydrates_unset_handle() {
+        use axum::{extract::Path as AxumPath, http::StatusCode, routing::get, Json, Router};
+
+        let mut mock_vault = build_signed_claim_test_vault();
+        // L1 already has a local handle; L2 (burner_2) is still unset (None).
+        vault::update_profile_metadata(
+            &mut mock_vault,
+            vault::DEFAULT_PERSONA_PROFILE_ID,
+            Some("local_owner".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("seed existing L1 handle");
+
+        let primary_did = mock_vault
+            .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap()
+            .did
+            .clone();
+        let burner_did = mock_vault.get_profile_by_id("burner_2").unwrap().did.clone();
+
+        let app = Router::new().route(
+            "/api/deck/by-did/:did/",
+            get(move |AxumPath(did): AxumPath<String>| {
+                let primary_did = primary_did.clone();
+                let burner_did = burner_did.clone();
+                async move {
+                    if did == primary_did {
+                        // Unsigned DB mutation attempting to overwrite existing local handle
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "did": did,
+                                "handle": "rogue_db_mutation",
+                                "claim_signature": serde_json::Value::Null,
+                            })),
+                        )
+                    } else if did == burner_did {
+                        // Unsigned legacy web handle hydrating an unset (None) local handle
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "did": did,
+                                "handle": "fresh_burner[2]",
+                                "claim_signature": serde_json::Value::Null,
+                            })),
+                        )
+                    } else {
+                        (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "not found" })))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let (checked, updated) =
+            reconcile_vault_handles_with_base_url(&mut mock_vault, &base_url).await;
+        server.abort();
+
+        assert_eq!(checked, 2);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].profile_id, "burner_2");
+
+        // L1 existing handle MUST be preserved against unsigned overwrite
+        let primary = mock_vault
+            .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap();
+        assert_eq!(primary.handle.as_deref(), Some("local_owner"));
+        assert_eq!(primary.nip05.as_deref(), Some("local_owner@iyou.me"));
+
+        // L2 unset handle MUST hydrate cleanly
+        let burner = mock_vault.get_profile_by_id("burner_2").unwrap();
+        assert_eq!(burner.handle.as_deref(), Some("fresh_burner[2]"));
+        assert_eq!(burner.nip05.as_deref(), Some("fresh_burner_2@iyou.me"));
     }
 }
