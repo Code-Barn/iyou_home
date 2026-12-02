@@ -577,6 +577,45 @@ where
                         }
                     }
                     continue;
+                } else if json["type"] == "SIGN_HANDLE_CLAIM"
+                    || json["type"] == "sign_handle_claim"
+                {
+                    println!("DEBUG: SIGN_HANDLE_CLAIM received");
+
+                    // Enclave lock gate: signing handle claims requires unlocked enclave.
+                    if crate::enclave_is_locked(&app_handle) {
+                        println!("DEBUG: Rejected SIGN_HANDLE_CLAIM — enclave locked");
+                        crate::focus_main_window(&app_handle);
+                        let _ = response_tx.send(Message::Text(
+                            crate::enclave_locked_error().to_string().into(),
+                        ));
+                        continue;
+                    }
+
+                    match crate::vault::load_vault(&app_handle) {
+                        Ok(vault) => match handle_sign_handle_claim(&vault, &json) {
+                            Ok(resp) => {
+                                let _ = response_tx.send(Message::Text(resp.to_string().into()));
+                            }
+                            Err(err_json) => {
+                                let _ =
+                                    response_tx.send(Message::Text(err_json.to_string().into()));
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("DEBUG: SIGN_HANDLE_CLAIM failed to load vault: {}", e);
+                            let _ = response_tx.send(Message::Text(
+                                serde_json::json!({
+                                    "type": "error",
+                                    "code": "ERR_VAULT_UNAVAILABLE",
+                                    "message": format!("Failed to load vault: {}", e)
+                                })
+                                .to_string()
+                                .into(),
+                            ));
+                        }
+                    }
+                    continue;
                 } else if json["type"] == "RESOLVE_PEER_ALIASES" {
                     println!("DEBUG: RESOLVE_PEER_ALIASES request received");
                     // Privacy safeguards: exact-match resolution only. The
@@ -1608,6 +1647,95 @@ pub fn handle_offline_challenge_verify_at(
     }))
 }
 
+/// Pure handler for `SIGN_HANDLE_CLAIM` (`RFC-006` v1.3.0 §6.6.1).
+///
+/// Resolves the target non-L0 persona matching `did` (or `profile_id` / active public
+/// persona if `did` is omitted), rejects Level 0 anchors with `ERR_AIR_GAP_VIOLATION`
+/// and unknown targets with `ERR_PROFILE_NOT_FOUND`, normalizes `handle`, derives
+/// DNS-safe `nip05`, and signs `iyou-handle-claim/v1:<did>:<handle>:<nip05>` with
+/// the persona's Ed25519 key.
+pub(crate) fn handle_sign_handle_claim(
+    vault: &crate::vault::VaultStore,
+    json: &serde_json::Value,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let requested_did = json
+        .get("did")
+        .and_then(|v| if v.is_null() { None } else { v.as_str() })
+        .unwrap_or("")
+        .trim();
+    let requested_profile_id = json
+        .get("profile_id")
+        .and_then(|v| if v.is_null() { None } else { v.as_str() })
+        .unwrap_or("")
+        .trim();
+    let raw_handle = json
+        .get("handle")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let target = if !requested_did.is_empty() {
+        match vault.profiles.iter().find(|p| p.did == requested_did) {
+            Some(p) => p.clone(),
+            None => {
+                return Err(serde_json::json!({
+                    "type": "error",
+                    "code": "ERR_PROFILE_NOT_FOUND",
+                    "message": format!("ERR_PROFILE_NOT_FOUND: No persona matching DID '{}'", requested_did)
+                }));
+            }
+        }
+    } else {
+        match crate::vault::resolve_metadata_target(vault, requested_profile_id) {
+            Ok(p) => p,
+            Err(e) => {
+                return Err(serde_json::json!({
+                    "type": "error",
+                    "code": "ERR_PROFILE_NOT_FOUND",
+                    "message": e
+                }));
+            }
+        }
+    };
+
+    if target.level == 0
+        || target.derivation_index == 0
+        || target.is_system_reserved
+        || target.is_anchor()
+    {
+        return Err(serde_json::json!({
+            "type": "error",
+            "code": "ERR_AIR_GAP_VIOLATION",
+            "message": "ERR_AIR_GAP_VIOLATION: Level 0 identity is air-gapped from signing handle claims"
+        }));
+    }
+
+    match crate::sign_handle_claim_in_vault(vault, &target.profile_id, raw_handle) {
+        Ok(signed) => Ok(serde_json::json!({
+            "type": "handle_claim_signed",
+            "did": signed.did,
+            "handle": signed.handle,
+            "nip05": signed.nip05,
+            "claim_signature": signed.claim_signature
+        })),
+        Err(e) => {
+            let code = if e.contains("ERR_AIR_GAP_VIOLATION") {
+                "ERR_AIR_GAP_VIOLATION"
+            } else if e.contains("ERR_INVALID_HANDLE") {
+                "ERR_INVALID_HANDLE"
+            } else if e.contains("ERR_PROFILE_NOT_FOUND") {
+                "ERR_PROFILE_NOT_FOUND"
+            } else {
+                "ERR_SIGNING_FAILED"
+            };
+            Err(serde_json::json!({
+                "type": "error",
+                "code": code,
+                "message": e
+            }))
+        }
+    }
+}
+
 pub async fn start_ws_server(app: AppHandle) {
     listen_on("[::]:9001", app).await;
 }
@@ -2247,6 +2375,91 @@ mod tests {
         assert_eq!(err1["type"], "error");
         assert_eq!(err1["code"], "ERR_AIR_GAP_VIOLATION");
         assert!(err1["message"].as_str().unwrap().contains("ERR_AIR_GAP_VIOLATION"));
+    }
+
+    #[test]
+    fn test_sign_handle_claim_by_did_and_active_l1() {
+        let vault = crypto_test_vault();
+        let l1 = vault.profiles.iter().find(|p| p.profile_id == "primary").unwrap();
+        let l2 = vault.profiles.iter().find(|p| p.profile_id == "dad_bod").unwrap();
+
+        // Explicit L1 DID with leading @ and uppercase
+        let req_l1 = serde_json::json!({
+            "type": "SIGN_HANDLE_CLAIM",
+            "did": l1.did,
+            "handle": "@DCByers13"
+        });
+        let res_l1 = handle_sign_handle_claim(&vault, &req_l1)
+            .expect("SIGN_HANDLE_CLAIM for L1 DID must succeed");
+        assert_eq!(res_l1["type"], "handle_claim_signed");
+        assert_eq!(res_l1["did"], l1.did);
+        assert_eq!(res_l1["handle"], "dcbyers13");
+        assert_eq!(res_l1["nip05"], "dcbyers13@iyou.me");
+        let sig_l1 = res_l1["claim_signature"].as_str().unwrap();
+        assert_eq!(sig_l1.len(), 128);
+        assert!(crate::verify_handle_claim_signature(
+            &l1.did,
+            "dcbyers13",
+            "dcbyers13@iyou.me",
+            sig_l1
+        ));
+
+        // Explicit L2 DID with [N] collision suffix
+        let req_l2 = serde_json::json!({
+            "type": "SIGN_HANDLE_CLAIM",
+            "did": l2.did,
+            "handle": "dcbyers13[1]"
+        });
+        let res_l2 = handle_sign_handle_claim(&vault, &req_l2)
+            .expect("SIGN_HANDLE_CLAIM for L2 DID must succeed");
+        assert_eq!(res_l2["type"], "handle_claim_signed");
+        assert_eq!(res_l2["did"], l2.did);
+        assert_eq!(res_l2["handle"], "dcbyers13[1]");
+        assert_eq!(res_l2["nip05"], "dcbyers13_1@iyou.me");
+        let sig_l2 = res_l2["claim_signature"].as_str().unwrap();
+        assert!(crate::verify_handle_claim_signature(
+            &l2.did,
+            "dcbyers13[1]",
+            "dcbyers13_1@iyou.me",
+            sig_l2
+        ));
+    }
+
+    #[test]
+    fn test_sign_handle_claim_rejects_level0_unknown_and_invalid_handle() {
+        let vault = crypto_test_vault();
+        let l0 = vault.profiles.iter().find(|p| p.profile_id == "anchor").unwrap();
+        let l1 = vault.profiles.iter().find(|p| p.profile_id == "primary").unwrap();
+
+        // L0 Anchor DID must fail closed with ERR_AIR_GAP_VIOLATION
+        let req_l0 = serde_json::json!({
+            "type": "SIGN_HANDLE_CLAIM",
+            "did": l0.did,
+            "handle": "dcbyers13"
+        });
+        let err_l0 = handle_sign_handle_claim(&vault, &req_l0).unwrap_err();
+        assert_eq!(err_l0["type"], "error");
+        assert_eq!(err_l0["code"], "ERR_AIR_GAP_VIOLATION");
+
+        // Unknown DID must fail closed with ERR_PROFILE_NOT_FOUND
+        let req_unknown = serde_json::json!({
+            "type": "SIGN_HANDLE_CLAIM",
+            "did": "did:key:z6MkUnknownDoesNotExistInVault1234567890",
+            "handle": "dcbyers13"
+        });
+        let err_unknown = handle_sign_handle_claim(&vault, &req_unknown).unwrap_err();
+        assert_eq!(err_unknown["type"], "error");
+        assert_eq!(err_unknown["code"], "ERR_PROFILE_NOT_FOUND");
+
+        // Invalid handle must fail closed with ERR_INVALID_HANDLE
+        let req_bad_handle = serde_json::json!({
+            "type": "SIGN_HANDLE_CLAIM",
+            "did": l1.did,
+            "handle": "alice[0]"
+        });
+        let err_bad = handle_sign_handle_claim(&vault, &req_bad_handle).unwrap_err();
+        assert_eq!(err_bad["type"], "error");
+        assert_eq!(err_bad["code"], "ERR_INVALID_HANDLE");
     }
 }
 
