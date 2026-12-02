@@ -4,7 +4,7 @@
 **Title:** Universal Profile Metadata for the Omni-Social Federation
 **Author:** iyou_home engineering (fed. protocol: `omni_social`)
 **Target Release:** `v0.2.13+`
-**Status:** Implemented (`iyou_home v0.2.13`) — Living Specification (Reconciled v1.2.0)
+**Status:** Implemented (`iyou_home v0.2.13`) — Living Specification (Reconciled v1.3.0)
 **License Header:** GPL-3.0-or-later — Copyright (C) 2026 David Byers dba Byers Brands
 
 ---
@@ -466,26 +466,114 @@ sessions via two complementary reconciliation paths:
     {
       "did": "did:key:z6Mk…primary",
       "handle": "dcbyers13[1]",
+      "nip05": "dcbyers13_1@iyou.me",
+      "claim_signature": "a4f9...128_lowercase_hex_chars...",
       "display_name": "Dan Byers",
       "avatar_url": "https://cdn.iyou.me/avatars/a.png",
       "banner_url": null,
       "bio": "Independent systems researcher."
     }
     ```
-  - `404 Not Found` (unclaimed DID), non-2xx status, invalid handle payload, or
-    network/TLS timeout: log at debug/warn level and skip without mutating
+    (`claim_signature` is a nullable 128-char lowercase hex Ed25519 signature; see §6.6.1.)
+  - `404 Not Found` (unclaimed DID), non-2xx status, invalid handle payload, invalid `claim_signature`, or
+    network/TLS timeout: fail closed, log at debug/warn level, and skip without mutating
     `vault.json`.
-- **Local Commit & Propagation:** When `200 OK` returns a valid claimed
+- **Verification, Overwrite Guard, Local Commit & Propagation:** When `200 OK` returns a valid claimed
   `handle`:
   1. Normalize `handle` (trim, strip leading `@`, lowercase ASCII, validate
      `^[a-z0-9_-]{3,32}(\[[1-9][0-9]*\])?$` and length `<= 48`) and derive
      DNS-safe `nip05` (`[\[\]]+` → `_`, trim trailing `_`, append `@iyou.me`).
-  2. If the persona's stored metadata changed, atomically write `vault.json`
-     (staging file + `sync_all()` + rename).
-  3. Emit the local Tauri event `profile://changed` so the `iyou_home` UI
+  2. Enforce **fail-closed `claim_signature` verification and local overwrite
+     protection** (§6.6.2): verify non-null `claim_signature` against
+     `profile.did` (`did:key:z6Mk...`), and never allow an unsigned row
+     (`claim_signature == null`) to overwrite an existing differing
+     `profile.handle` in `vault.json`.
+  3. If the persona's stored metadata changed and passed verification/overwrite
+     guards, atomically write `vault.json` (staging file + `sync_all()` +
+     rename).
+  4. Emit the local Tauri event `profile://changed` so the `iyou_home` UI
      refreshes immediately.
-  4. Broadcast `profile_sync` over Port `9001` (`wss://home.iyou.me:9001`) to
+  5. Broadcast `profile_sync` over Port `9001` (`wss://home.iyou.me:9001`) to
      all connected satellite tabs.
+
+### 6.6 Self-Verifying Handle Claims (`claim_signature`), Overwrite Protection & DB Hardening (v1.3.0)
+
+To ensure that a compromised registrar database or rogue admin cannot silently
+hijack or reassign a user's sovereign `@handle` inside `iyou_home`, v1.3.0
+introduces cryptographic self-verifying handle claim proofs, fail-closed
+overwrite guards, and strict Postgres/admin hardening.
+
+#### 6.6.1 Canonical Claim Payload & Ed25519 Proof (`claim_signature`)
+
+- **Canonical UTF-8 Signing Payload:** When claiming or updating `@handle` on
+  `iyou_link` (or signing a handle claim inside `iyou_home`), the user's
+  enclave signs the exact canonical UTF-8 byte sequence:
+  ```text
+  iyou-handle-claim/v1:<did>:<normalized_handle>:<nip05>
+  ```
+  Example:
+  ```text
+  iyou-handle-claim/v1:did:key:z6Mk…primary:dcbyers13[1]:dcbyers13_1@iyou.me
+  ```
+- **Cryptographic Algorithm & Encoding:**
+  - Keypair: the target non-L0 persona's Ed25519 key (`did:key:z6Mk...`,
+    `level >= 1 && derivation_index >= 1 && !is_system_reserved`). Level 0
+    Anchor keys **MUST NEVER** sign handle claim payloads.
+  - Encoding: raw 64-byte Ed25519 signature encoded as **lowercase hexadecimal**
+    (exact length **128 characters**, matching `^[0-9a-f]{128}$`).
+- **Registrar Persistence & API Exposure (`iyou_link`):**
+  - `iyou_link` persists `claim_signature` (nullable text/varchar(128)) on
+    `UserLinkDeck`.
+  - `iyou_link` returns `claim_signature` (`string | null`) in **both**:
+    1. `GET https://link.iyou.me/api/deck/by-did/<did>/`
+    2. `GET https://link.iyou.me/@<handle>` (when requested with
+       `Accept: application/json`)
+
+#### 6.6.2 Fail-Closed Verification & Local Overwrite Guard (`iyou_home`)
+
+During `reconcile_handles_with_registrar` (`GET /api/deck/by-did/<did>/`),
+`iyou_home` enforces two strict security invariants before mutating
+`vault.json`:
+
+1. **Fail-Closed Ed25519 Verification:** Whenever the registrar response
+   includes a non-null `claim_signature`, `iyou_home` **MUST** decode the
+   Ed25519 public key from `profile.did` (`did:key:z6Mk...`), reconstruct
+   `iyou-handle-claim/v1:<profile.did>:<normalized_handle>:<derived_nip05>`,
+   and verify the 64-byte signature via `did_rust`.
+   - If the hex encoding is malformed, wrong length, or signature verification
+     fails, `iyou_home` **MUST fail closed**: reject the registrar record, make
+     zero mutations to `vault.json`, emit no `profile_sync`, and record a
+     security warning.
+2. **Local Overwrite Guard:** If `profile.handle` is already populated in local
+   `vault.json` with a **different** value than the registrar's returned
+   `handle`, `reconcile_handles_with_registrar` **MUST NOT** silently overwrite
+   it with an unsigned registrar row (`claim_signature == null`).
+   - Only a **cryptographically valid `claim_signature`** verified against
+     `profile.did` — or an explicit user-initiated sync/edit inside
+     `iyou_home` — may replace an existing local `profile.handle`.
+   - An unsigned registrar row (`claim_signature == null`) may hydrate a
+     previously unset local handle (`profile.handle == None`) for backward
+     compatibility, but can never clobber an already-populated local handle.
+
+#### 6.6.3 Database & Admin Hardening (`SovereignModelAdmin` & Least-Privilege Roles)
+
+To harden `iyou_link` and satellite `UserLinkDeck` caches against credential
+abuse, accidental admin edits, and destructive SQL execution (see
+`docs/strategy/IMMEDIATE_INTEGRITY_EXECUTION_PLAN.md` §2.2):
+
+1. **Read-Only Django Admin (`SovereignModelAdmin`):** `UserLinkDeck` in
+   `iyou_link` (and satellite caches) **MUST** inherit from
+   `SovereignModelAdmin`, enforcing:
+   - `readonly_fields` protecting `user_sub`, `handle`, `nip05`,
+     `claim_signature`, and `created_at`.
+   - `actions = None` (disabling bulk admin actions that could bypass
+     `save_model()` immutability enforcement).
+2. **Least-Privilege Runtime Postgres Role:** Runtime application database
+   credentials for `iyou_link` and satellites **MUST** be restricted strictly
+   to DML privileges (`SELECT`, `INSERT`, `UPDATE`, `DELETE`) on application
+   tables — with **no** `DROP`, `TRUNCATE`, `ALTER`, table ownership, or
+   superuser privileges (`NOSUPERUSER NOCREATEDB NOCREATEROLE`). Schema
+   migrations execute out-of-band under a separate migration role.
 
 ---
 
@@ -530,9 +618,11 @@ sequenceDiagram
     H->>H: filter personas: level >= 1 && derivation_index >= 1 && !is_system_reserved
     Note over H: Level 0 Anchor DID is NEVER queried
     H->>L: Non-blocking GET https://link.iyou.me/api/deck/by-did/<did>/
-    L-->>H: 200 OK {did, handle: "dcbyers13[1]", ...}
+    L-->>H: 200 OK {did, handle: "dcbyers13[1]", nip05, claim_signature}
     H->>H: normalize handle (regex ≤48) → derive nip05 = dcbyers13_1@iyou.me
-    H->>V: atomic write to vault.json (if changed)
+    H->>H: verify Ed25519 claim_signature vs profile.did (fail closed on bad sig)
+    H->>H: overwrite guard — reject unsigned row if local handle already differs
+    H->>V: atomic write to vault.json (if changed & verified)
     H-->>U: emit Tauri event profile://changed
     H-->>S: broadcast profile_sync over wss://home.iyou.me:9001
 ```
@@ -684,6 +774,23 @@ relaxing the Level 0 air-gap invariant (see `SOVEREIGN_ENCLAVE_CORE_SPEC.md`
   optional `personas[].handle` and `personas[].nip05` strictly for non-L0
   personas; `import_mobile_delta` validates L1/L2+ handles, re-derives
   DNS-safe `nip05`, enforces the L0 air-gap, and rebroadcasts `profile_sync`.
+- **AC-14 (Self-verifying `claim_signature` proof):** `iyou_link` persists
+  128-char lowercase hex Ed25519 `claim_signature` over
+  `iyou-handle-claim/v1:<did>:<normalized_handle>:<nip05>` on `UserLinkDeck`
+  and exposes `claim_signature` (nullable) on both `GET /api/deck/by-did/<did>/`
+  and `GET /@<handle>` (`Accept: application/json`).
+- **AC-15 (Fail-closed verification & overwrite guard):** When
+  `reconcile_handles_with_registrar` receives a non-null `claim_signature`, an
+  invalid Ed25519 signature against `profile.did` fails closed with zero vault
+  mutation. When local `profile.handle` is already set to a different value,
+  an unsigned row (`claim_signature == null`) MUST NOT overwrite it; only a
+  valid `claim_signature` or explicit user-initiated edit inside `iyou_home`
+  may replace it.
+- **AC-16 (DB & admin hardening):** `UserLinkDeck` inherits
+  `SovereignModelAdmin` (`readonly_fields` on `user_sub`, `handle`, `nip05`,
+  `claim_signature`, `created_at`; `actions = None`), and runtime Postgres
+  roles hold only `SELECT, INSERT, UPDATE, DELETE` (no `DROP`, `TRUNCATE`,
+  `ALTER`, or superuser privileges).
 
 ### 10.2 Test Matrix
 
@@ -702,6 +809,9 @@ relaxing the Level 0 air-gap invariant (see `SOVEREIGN_ENCLAVE_CORE_SPEC.md`
 | T-11 | `iyou_link` offline push | claim handle in `iyou_link` with `:9001` down | claim succeeds in `iyou_link`; `bridge_client.js` fails silently | AC-11 |
 | T-12 | `by-did` pull & L0 guard | `enclave_unlock` with L0, L1, L2 personas | HTTP `GET /api/deck/by-did/<did>/` issued only for L1/L2 (never L0); updates `vault.json`, emits `profile://changed`, broadcasts `profile_sync` | AC-12 |
 | T-13 | Mobile pairing & delta sync | `PairingManifestV2` export + `import_mobile_delta` with L2 handle `dcbyers13[1]` | L0 omitted from manifest; L2 handle validated, `nip05 == "dcbyers13_1@iyou.me"`, `profile_sync` rebroadcast | AC-13 |
+| T-14 | Signed handle claim proof | Ed25519 sign `iyou-handle-claim/v1:<did>:<handle>:<nip05>` | `iyou_link` persists 128-hex `claim_signature` and returns it on `/api/deck/by-did/<did>/` and `/@<handle>` JSON | AC-14 |
+| T-15 | Fail-closed sig & overwrite guard | Tampered `claim_signature`; unsigned row vs existing local handle | Invalid sig rejected (no write); unsigned row does not clobber existing local handle; valid signed row replaces it | AC-15 |
+| T-16 | Admin & DB privilege audit | Django admin edit attempt on `UserLinkDeck`; runtime DB `DROP`/`TRUNCATE`/`ALTER` test | Admin rejects mutation (`readonly_fields`, `actions = None`); Postgres denies DDL/superuser commands | AC-16 |
 
 ---
 
@@ -744,3 +854,9 @@ relaxing the Level 0 air-gap invariant (see `SOVEREIGN_ENCLAVE_CORE_SPEC.md`
   added two-way push/pull reconciliation wire contracts (§6.5, §7.2) with strict
   Level 0 exclusion; added mobile `PairingManifestV2` & `import_mobile_delta`
   parity (§9.2).
+- **2026-12-01 (v1.3.0):** Added self-verifying Ed25519 handle claim proofs
+  (`claim_signature` over `iyou-handle-claim/v1:<did>:<normalized_handle>:<nip05>`,
+  128-char lowercase hex, exposed on `/api/deck/by-did/<did>/` and `/@<handle>`
+  JSON), fail-closed signature verification and local handle overwrite guard in
+  `iyou_home`'s `reconcile_handles_with_registrar`, and `SovereignModelAdmin` /
+  least-privilege DML-only Postgres role hardening (§6.6, AC-14–AC-16).
