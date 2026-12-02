@@ -29,7 +29,6 @@ import TrustAssets from "../TrustAssets";
 import PairQrModal from "../pairing/PairQrModal";
 import RootCustodyWarningGate from "../pairing/RootCustodyWarningGate";
 import EnclaveSegmentedPill from "../ui/EnclaveSegmentedPill";
-import InfoTooltip from "../ui/InfoTooltip";
 import { useSimpleMode } from "../../context/SimpleModeContext";
 
 interface ProjectZeroProps {
@@ -132,18 +131,6 @@ export default function ProjectZero({
       unlistenEnclaveUnlocked?.();
     };
   }, [fetchData]);
-
-  const anchorCount = profiles.filter(
-    (p) => p.level === 0 || p.derivation_index === 0 || p.is_system_reserved,
-  ).length;
-  const personaCount = profiles.filter(
-    (p) => (p.level === 1 || p.derivation_index === 1) && !p.is_system_reserved,
-  ).length;
-  const burnerCount = profiles.filter(
-    (p) =>
-      p.level >= 2 ||
-      (p.derivation_index >= 2 && !p.is_system_reserved && p.level !== 0),
-  ).length;
 
   return (
     <div className="component-container">
@@ -311,51 +298,6 @@ export default function ProjectZero({
             <span>👑</span>
             <span>Claim Custody</span>
           </button>
-        </div>
-
-        {/* Row 3: Full-width 4-stat Metrics Bar */}
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(4, 1fr)",
-            background: "rgba(0, 0, 0, 0.25)",
-            padding: "0.75rem 1rem",
-            borderRadius: "10px",
-            border: "1px solid rgba(255, 255, 255, 0.15)",
-            width: "100%",
-            boxSizing: "border-box",
-            textAlign: "center",
-          }}
-        >
-          <div>
-            <div style={{ fontSize: "1.2rem", fontWeight: 700 }}>{anchorCount}</div>
-            <div style={{ fontSize: "0.75rem", color: "#c7d2fe", marginTop: "0.1rem" }}>
-              {simpleMode ? "Master Key (L0)" : "Anchor (L0)"}
-            </div>
-          </div>
-          <div style={{ borderLeft: "1px solid rgba(255,255,255,0.15)" }}>
-            <div style={{ fontSize: "1.2rem", fontWeight: 700 }}>{personaCount}</div>
-            <div style={{ fontSize: "0.75rem", color: "#c7d2fe", marginTop: "0.1rem" }}>
-              {simpleMode ? "Main Profile (L1)" : "Primary (L1)"}
-            </div>
-          </div>
-          <div style={{ borderLeft: "1px solid rgba(255,255,255,0.15)" }}>
-            <div style={{ fontSize: "1.2rem", fontWeight: 700 }}>{burnerCount}</div>
-            <div style={{ fontSize: "0.75rem", color: "#c7d2fe", marginTop: "0.1rem", display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
-              <span>{simpleMode ? "Disposable Profiles (L2+)" : "Burners (L2+)"}</span>
-              <InfoTooltip
-                label="Disposable Profiles (L2+)"
-                placement="bottom"
-                content="Level 2+ personas are cryptographically isolated from your Level 0 Anchor and Level 1 Primary Persona. Create or discard them anytime without linking identities."
-              />
-            </div>
-          </div>
-          <div style={{ borderLeft: "1px solid rgba(255,255,255,0.15)" }}>
-            <div style={{ fontSize: "1.2rem", fontWeight: 700 }}>{contacts.length}</div>
-            <div style={{ fontSize: "0.75rem", color: "#c7d2fe", marginTop: "0.1rem" }}>
-              {simpleMode ? "Saved Contacts" : "Contacts"}
-            </div>
-          </div>
         </div>
       </div>
 

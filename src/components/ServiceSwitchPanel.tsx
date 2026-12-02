@@ -30,7 +30,7 @@ import { useSimpleMode } from "../context/SimpleModeContext";
 import EnclaveSegmentedPill from "./ui/EnclaveSegmentedPill";
 
 type ServiceStatus = "running" | "stopped" | "starting";
-type SubView = "daemons" | "media" | "community" | "invites" | "admin";
+type SubView = "services" | "media" | "invites";
 
 interface SyncStatus {
   last_synced_at: number;
@@ -77,7 +77,8 @@ const AUTO_START_DEFAULTS: Record<string, boolean> = {
 
 export default function ServiceSwitchPanel() {
   const { simpleMode } = useSimpleMode();
-  const [subView, setSubView] = useState<"daemons" | "media" | "community" | "invites" | "admin">("daemons");
+  const [subView, setSubView] = useState<SubView>("services");
+  const [adminAuthorized, setAdminAuthorized] = useState(false);
   const [serviceStatus, setServiceStatus] = useState<
     Record<string, ServiceStatus>
   >({
@@ -99,12 +100,14 @@ export default function ServiceSwitchPanel() {
   useEffect(() => {
     const loadSettings = async () => {
       try {
-        const [settings, statuses, tls] = await Promise.all([
+        const [settings, statuses, tls, adminProbe] = await Promise.all([
           invoke<Record<string, boolean>>("get_auto_start_settings"),
           invoke<Record<string, ServiceStatus>>("get_service_statuses"),
           invoke<TlsStatus>("get_tls_status").catch(() => null),
+          invoke<{ authorized?: boolean }>("admin_probe", { satelliteId: "" }).catch(() => null),
         ]);
         if (tls) setTlsStatus(tls);
+        setAdminAuthorized(Boolean(adminProbe?.authorized));
         setAutoStart((prev) => {
           const merged = { ...prev };
           for (const svc of SERVICES) {
@@ -204,16 +207,9 @@ export default function ServiceSwitchPanel() {
         Services
       </h2>
 
-      {/* 1. Collapsible Sovereignty HUD (Default Collapsed) */}
-      <SovereigntyStatusPanel onServiceToggled={refreshServices} defaultExpanded={false} />
-
-      {/* 2. Hero Section: Elevated Sovereign Ecosystem Footprint Grid */}
-      <SovereignFootprint />
-
-      {/* 3. Sub-View Selector Tabs */}
+      {/* 1. Consolidated 3-Tab Sub-View Selector */}
       <div
         style={{
-          marginTop: "1.5rem",
           marginBottom: "1.25rem",
           borderBottom: "1px solid var(--border-card)",
           paddingBottom: "0.75rem",
@@ -227,19 +223,35 @@ export default function ServiceSwitchPanel() {
           value={subView}
           onChange={(val) => setSubView(val)}
           options={[
-            { value: "daemons", label: "Daemons & Protocols", icon: "⚙️" },
-            { value: "media", label: "Offline Media Vault", icon: "🗄️" },
-            { value: "community", label: "Governance & Audit", icon: "🏛️" },
-            { value: "invites", label: "Invites & Referrals", icon: "📨" },
-            { value: "admin", label: "Satellite Admin", icon: "🛡️" },
+            {
+              value: "services",
+              label: simpleMode ? "Services" : "Services & Sync",
+              icon: "⚙️",
+            },
+            {
+              value: "media",
+              label: simpleMode ? "Saved Media" : "Media & Audit",
+              icon: "🗄️",
+            },
+            {
+              value: "invites",
+              label: simpleMode ? "Invites" : "Invites & Admin",
+              icon: "📨",
+            },
           ]}
         />
       </div>
 
-      {/* 4. Conditional Sub-Views */}
-      {subView === "daemons" && (
+      {/* 2. Conditional Sub-Views */}
+      {subView === "services" && (
         <>
-          <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+          {/* Collapsible Sovereignty HUD (Default Collapsed) */}
+          <SovereigntyStatusPanel onServiceToggled={refreshServices} defaultExpanded={false} />
+
+          {/* Elevated Sovereign Ecosystem Footprint Grid */}
+          <SovereignFootprint />
+
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem", marginTop: "1.5rem" }}>
             {SERVICES.map((svc) => {
               const status = serviceStatus[svc.name] || "stopped";
               const friendlyName =
@@ -474,13 +486,71 @@ export default function ServiceSwitchPanel() {
         </>
       )}
 
-      {subView === "media" && <BlossomBrowser />}
+      {subView === "media" && (
+        <>
+          <BlossomBrowser />
+          {!simpleMode && (
+            <details
+              data-testid="governance-auditor-disclosure"
+              style={{
+                marginTop: "1.25rem",
+                background: "var(--surface-card)",
+                border: "1px solid var(--border-card)",
+                borderRadius: "10px",
+                padding: "0.85rem 1.1rem",
+              }}
+            >
+              <summary
+                style={{
+                  cursor: "pointer",
+                  fontWeight: 600,
+                  fontSize: "0.92rem",
+                  color: "var(--text-primary)",
+                  userSelect: "none",
+                }}
+              >
+                🔍 Poll &amp; Merkle Snapshot Auditor
+              </summary>
+              <div style={{ marginTop: "1rem" }}>
+                <GovernanceAuditor />
+              </div>
+            </details>
+          )}
+        </>
+      )}
 
-      {subView === "community" && <GovernanceAuditor />}
-
-      {subView === "invites" && <InviteManager />}
-
-      {subView === "admin" && <AdminPanel />}
+      {subView === "invites" && (
+        <>
+          <InviteManager />
+          {(adminAuthorized || !simpleMode) && (
+            <details
+              data-testid="satellite-admin-disclosure"
+              style={{
+                marginTop: "1.25rem",
+                background: "var(--surface-card)",
+                border: "1px solid var(--border-card)",
+                borderRadius: "10px",
+                padding: "0.85rem 1.1rem",
+              }}
+            >
+              <summary
+                style={{
+                  cursor: "pointer",
+                  fontWeight: 600,
+                  fontSize: "0.92rem",
+                  color: "var(--text-primary)",
+                  userSelect: "none",
+                }}
+              >
+                🛡️ Satellite Admin &amp; Moderation
+              </summary>
+              <div style={{ marginTop: "1rem" }}>
+                <AdminPanel />
+              </div>
+            </details>
+          )}
+        </>
+      )}
     </>
   );
 }

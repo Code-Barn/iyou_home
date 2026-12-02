@@ -30,7 +30,6 @@ import ServiceSwitchPanel from "./components/ServiceSwitchPanel";
 import KeysManager from "./components/KeysManager";
 import DeveloperTools from "./components/DeveloperTools";
 import TrustAssets from "./components/TrustAssets";
-import GovernanceAuditor from "./components/GovernanceAuditor";
 import WsSignPopup from "./components/WsSignPopup";
 import ProjectZero from "./components/enclave/ProjectZero";
 import { openExternalUrl, getChatAppUrl } from "./lib/externalLauncher";
@@ -42,7 +41,6 @@ type TabId =
   | "assets"
   | "vault"
   | "services"
-  | "governance"
   | "devtools"
   | "signer";
 
@@ -574,7 +572,6 @@ function App() {
             />
           )}
           {activeTab === "services" && <ServiceSwitchPanel />}
-          {activeTab === "governance" && <GovernanceAuditor />}
           {(activeTab === "devtools" || activeTab === "signer") && showDevMode && (
             <DeveloperTools activeProfile={activeProfile} />
           )}
