@@ -16,6 +16,7 @@
  */
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -60,6 +61,10 @@ export default function KeysManager({
   const [dependentsCount, setDependentsCount] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [showWipeConfirmModal, setShowWipeConfirmModal] = useState(false);
+  const [wipeConfirmInput, setWipeConfirmInput] = useState("");
+  const [wipeErrorMsg, setWipeErrorMsg] = useState<string | null>(null);
+  const [wipeStatusMsg, setWipeStatusMsg] = useState<string | null>(null);
 
   // App Lock settings
   const [appPrefs, setAppPrefs] = useState<UserPreferences | null>(propPrefs ?? null);
@@ -352,21 +357,58 @@ export default function KeysManager({
   };
 
   // --- Vault Wipe & Reset ---
+  const handleOpenWipeModal = () => {
+    setWipeConfirmInput("");
+    setWipeErrorMsg(null);
+    setWipeStatusMsg(null);
+    setShowWipeConfirmModal(true);
+  };
+
+  const handleCloseWipeModal = () => {
+    if (isGenerating) return;
+    setShowWipeConfirmModal(false);
+    setWipeConfirmInput("");
+    setWipeErrorMsg(null);
+  };
+
   const handleWipeAndReset = async () => {
-    if (
-      !window.confirm(
-        "⚠️ Are you absolutely sure you want to wipe and reset your enclave vault? This will permanently erase your local personas, contacts, and credentials unless you have an offline backup.",
-      )
-    ) {
+    if (wipeConfirmInput.trim() !== "WIPE VAULT") {
+      setWipeErrorMsg('Type "WIPE VAULT" exactly to confirm factory reset.');
       return;
     }
     setIsGenerating(true);
     setError(null);
+    setWipeErrorMsg(null);
+    setWipeStatusMsg(null);
     try {
-      await invoke("generate_did");
+      const res = await invoke<{
+        status?: string;
+        primary_did?: string;
+        active_profile?: Profile;
+        preferences?: UserPreferences;
+      }>("wipe_and_regenerate_vault");
+      if (res?.preferences) {
+        setAppPrefs(res.preferences);
+        onLockSettingsChange?.(res.preferences);
+      }
+      if (res?.active_profile) {
+        propSetActiveProfile?.(res.active_profile);
+      }
       await fetchData();
+      setShowWipeConfirmModal(false);
+      setWipeConfirmInput("");
+      setWipeStatusMsg(
+        res?.primary_did
+          ? `Vault wiped and regenerated with fresh identity (${res.primary_did.slice(0, 22)}…).`
+          : "Vault wiped and regenerated with fresh sovereign keys.",
+      );
     } catch (err: any) {
-      setError(err.toString());
+      const msg = err?.message ?? String(err);
+      setWipeErrorMsg(
+        msg.includes("ERR_ENCLAVE_LOCKED")
+          ? "Unlock your enclave before wiping and regenerating the vault."
+          : `Vault wipe failed: ${msg}`,
+      );
     } finally {
       setIsGenerating(false);
     }
@@ -571,8 +613,14 @@ export default function KeysManager({
       }
     } catch (err: any) {
       const errMsg = err?.message || String(err);
-      if (errMsg.includes("LAErrorBiometryNotEnrolled")) {
+      if (errMsg.includes("ERR_BIOMETRIC_NOT_ENROLLED") || errMsg.includes("LAErrorBiometryNotEnrolled")) {
         setLockErrorMessage("Biometric enrollment failed: Touch ID is not enrolled on this Mac. Please configure Touch ID in System Settings.");
+      } else if (errMsg.includes("ERR_BIOMETRIC_CANCELLED")) {
+        setLockErrorMessage("Biometric enrollment was cancelled.");
+      } else if (errMsg.includes("ERR_BIOMETRIC_UNAVAILABLE")) {
+        setLockErrorMessage("Biometric hardware is unavailable on this device.");
+      } else if (errMsg.includes("ERR_BIOMETRIC_LOCKOUT")) {
+        setLockErrorMessage("Touch ID is temporarily locked out. Unlock your Mac with your login password and try again.");
       } else {
         setLockErrorMessage(`Biometric enrollment failed: ${errMsg}`);
       }
@@ -1544,7 +1592,7 @@ export default function KeysManager({
             <button
               type="button"
               data-testid="regenerate-vault-btn"
-              onClick={handleWipeAndReset}
+              onClick={handleOpenWipeModal}
               disabled={isGenerating}
               className="btn-destructive bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900 font-medium rounded-lg transition-colors"
               style={{
@@ -1554,6 +1602,23 @@ export default function KeysManager({
             >
               {isGenerating ? "Wiping & Regenerating..." : "Wipe & Regenerate Vault"}
             </button>
+            {wipeStatusMsg && (
+              <div
+                data-testid="wipe-vault-status"
+                style={{
+                  marginTop: "0.65rem",
+                  padding: "0.5rem 0.75rem",
+                  borderRadius: "6px",
+                  background: "rgba(16, 185, 129, 0.12)",
+                  border: "1px solid rgba(16, 185, 129, 0.35)",
+                  color: "var(--status-unlocked, #10b981)",
+                  fontSize: "0.8rem",
+                  fontWeight: 600,
+                }}
+              >
+                {wipeStatusMsg}
+              </div>
+            )}
 
             {/* Binary Rollback Section */}
             <div style={{ marginTop: "1rem", paddingTop: "0.75rem", borderTop: "1px solid rgba(220, 38, 38, 0.2)" }}>
@@ -2116,6 +2181,131 @@ export default function KeysManager({
           </div>
         </div>
       )}
+
+      {/* ========== Wipe & Regenerate Vault Confirmation Modal (portaled to document.body) ========== */}
+      {showWipeConfirmModal &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="modal-overlay"
+            data-testid="wipe-vault-modal"
+            onClick={handleCloseWipeModal}
+          >
+            <div
+              className="modal-content"
+              onClick={(e) => e.stopPropagation()}
+              style={{ maxWidth: "480px" }}
+            >
+              <h3 style={{ color: "#dc2626", marginTop: 0 }}>
+                {"\u26A0\uFE0F"} Wipe &amp; Regenerate Vault
+              </h3>
+              <div
+                style={{
+                  background: "rgba(220, 38, 38, 0.08)",
+                  border: "1px solid rgba(220, 38, 38, 0.35)",
+                  borderRadius: "8px",
+                  padding: "0.75rem 1rem",
+                  marginBottom: "1rem",
+                  fontSize: "0.85rem",
+                  color: "var(--status-danger, #dc2626)",
+                  lineHeight: "1.5",
+                }}
+              >
+                This permanently erases your local Level 0 Anchor, all personas, saved contacts,
+                paired companions, and app lock settings, then generates a brand-new sovereign
+                identity. Ensure you have an offline Master Seed or <code>.iyoubackup</code>{" "}
+                archive before proceeding.
+              </div>
+              <div className="form-group" style={{ marginBottom: "1rem" }}>
+                <label
+                  htmlFor="wipe-vault-confirm-input"
+                  style={{
+                    display: "block",
+                    fontSize: "0.82rem",
+                    fontWeight: 600,
+                    marginBottom: "0.35rem",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  Type <code>WIPE VAULT</code> to confirm:
+                </label>
+                <input
+                  id="wipe-vault-confirm-input"
+                  type="text"
+                  data-testid="wipe-vault-confirm-input"
+                  value={wipeConfirmInput}
+                  onChange={(e) => {
+                    setWipeConfirmInput(e.target.value);
+                    setWipeErrorMsg(null);
+                  }}
+                  placeholder="WIPE VAULT"
+                  disabled={isGenerating}
+                  autoFocus
+                  style={{
+                    width: "100%",
+                    padding: "0.55rem 0.75rem",
+                    borderRadius: "6px",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-primary)",
+                    fontFamily: "var(--font-mono, monospace)",
+                    fontSize: "0.9rem",
+                    boxSizing: "border-box",
+                  }}
+                />
+              </div>
+              {wipeErrorMsg && (
+                <div
+                  data-testid="wipe-vault-error"
+                  style={{
+                    marginBottom: "0.85rem",
+                    padding: "0.5rem 0.75rem",
+                    borderRadius: "6px",
+                    background: "rgba(220, 38, 38, 0.1)",
+                    border: "1px solid rgba(220, 38, 38, 0.35)",
+                    color: "var(--status-danger, #dc2626)",
+                    fontSize: "0.82rem",
+                    fontWeight: 600,
+                  }}
+                >
+                  {wipeErrorMsg}
+                </div>
+              )}
+              <div style={{ display: "flex", gap: "0.75rem", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  data-testid="cancel-wipe-vault-btn"
+                  onClick={handleCloseWipeModal}
+                  disabled={isGenerating}
+                  className="btn-secondary bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-medium rounded-lg transition-colors"
+                  style={{ fontSize: "0.85rem", padding: "0.45rem 0.9rem" }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  data-testid="confirm-wipe-vault-btn"
+                  onClick={handleWipeAndReset}
+                  disabled={isGenerating || wipeConfirmInput.trim() !== "WIPE VAULT"}
+                  className="btn-destructive bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900 font-medium rounded-lg transition-colors"
+                  style={{
+                    fontSize: "0.85rem",
+                    padding: "0.45rem 1rem",
+                    fontWeight: 600,
+                    opacity: isGenerating || wipeConfirmInput.trim() !== "WIPE VAULT" ? 0.5 : 1,
+                    cursor:
+                      isGenerating || wipeConfirmInput.trim() !== "WIPE VAULT"
+                        ? "not-allowed"
+                        : "pointer",
+                  }}
+                >
+                  {isGenerating ? "Wiping & Regenerating..." : "Wipe & Regenerate Vault"}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {/* ========== Update Vetting Modal ========== */}
       <UpdateVettingModal

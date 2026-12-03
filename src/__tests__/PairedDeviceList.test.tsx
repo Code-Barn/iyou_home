@@ -72,14 +72,23 @@ describe("PairedDeviceList (OMNI-ENCLAVE-SPEC-V1 §5.5)", () => {
     expect(screen.getByTestId("path-compromise-btn")).toBeInTheDocument();
   });
 
-  it("invokes pair_remove_device when Remove button is clicked on revoked device", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("uses inline two-step confirmation (no window.confirm) to invoke pair_remove_device", async () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
     const onChanged = vi.fn();
 
     render(<PairedDeviceList devices={devices} onChanged={onChanged} />);
 
-    const removeBtn = screen.getByTestId("remove-device-btn");
-    fireEvent.click(removeBtn);
+    // Step 1: clicking Remove reveals Confirm Revoke / Cancel without calling window.confirm
+    fireEvent.click(screen.getByTestId("remove-device-btn"));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(mockInvoke).not.toHaveBeenCalled();
+
+    const confirmBtn = screen.getByTestId("confirm-remove-device-btn");
+    expect(screen.getByTestId("cancel-remove-device-btn")).toBeInTheDocument();
+
+    // Step 2: clicking Confirm Revoke invokes pair_remove_device
+    fireEvent.click(confirmBtn);
 
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("pair_remove_device", {
@@ -87,5 +96,21 @@ describe("PairedDeviceList (OMNI-ENCLAVE-SPEC-V1 §5.5)", () => {
       });
       expect(onChanged).toHaveBeenCalled();
     });
+    expect(alertSpy).not.toHaveBeenCalled();
+  });
+
+  it("displays an inline error banner instead of window.alert when pair_remove_device fails", async () => {
+    const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => {});
+    mockInvoke.mockRejectedValueOnce(new Error("ERR_ENCLAVE_LOCKED"));
+
+    render(<PairedDeviceList devices={devices} onChanged={vi.fn()} />);
+
+    fireEvent.click(screen.getByTestId("remove-device-btn"));
+    fireEvent.click(screen.getByTestId("confirm-remove-device-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("remove-device-error")).toHaveTextContent(/ERR_ENCLAVE_LOCKED/);
+    });
+    expect(alertSpy).not.toHaveBeenCalled();
   });
 });

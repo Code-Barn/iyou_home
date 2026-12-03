@@ -18,12 +18,11 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { sha256Hex } from "../../lib/appLock";
-import { DEFAULT_PRF_SALT, getOrRegisterPrfSeed, webauthnPrfSupported } from "../../lib/webauthnPrf";
 
 interface AppLockOverlayProps {
   /** SHA-256 of the registered 6-digit PIN, or null when unset. */
   pinHash: string | null;
-  /** SHA-256 of the WebAuthn PRF seed, or null when not enrolled. */
+  /** Biometric enrollment marker or legacy PRF hash, or null when not enrolled. */
   prfHash: string | null;
   /** Configured inactivity auto-lock in minutes (0 = never). */
   autoLockMinutes: number;
@@ -31,6 +30,23 @@ interface AppLockOverlayProps {
   lockMode?: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase";
   /** Invoked once the user authenticates successfully. */
   onUnlock: () => void;
+}
+
+function formatNativeBiometricError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes("ERR_BIOMETRIC_CANCELLED")) {
+    return "Touch ID / biometric verification was cancelled. Try again or use another unlock option.";
+  }
+  if (raw.includes("ERR_BIOMETRIC_NOT_ENROLLED") || raw.includes("LAErrorBiometryNotEnrolled")) {
+    return "Touch ID is not enrolled on this Mac. Configure Touch ID in System Settings or unlock with PIN / Master Seed.";
+  }
+  if (raw.includes("ERR_BIOMETRIC_UNAVAILABLE")) {
+    return "Biometric hardware is currently unavailable. Unlock with your PIN or Master Seed recovery below.";
+  }
+  if (raw.includes("ERR_BIOMETRIC_LOCKOUT")) {
+    return "Touch ID is temporarily locked out. Unlock macOS with your login password, or use PIN / Master Seed below.";
+  }
+  return raw || "Biometric verification failed. Please try again.";
 }
 
 export default function AppLockOverlay({
@@ -45,22 +61,43 @@ export default function AppLockOverlay({
   const [busy, setBusy] = useState(false);
   const [biometricBusy, setBiometricBusy] = useState(false);
   const [biometricPassed2FA, setBiometricPassed2FA] = useState(false);
+  const [showPinFallback, setShowPinFallback] = useState(false);
+
+  // Non-bricking Master Seed recovery state
+  const [seedInput, setSeedInput] = useState("");
+  const [seedBusy, setSeedBusy] = useState(false);
+  const [seedError, setSeedError] = useState<string | null>(null);
+
   const inputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
-
   const isPassphraseOnly = lockMode === "passphrase_only";
+  const isTwoFactor = lockMode === "biometric_plus_passphrase";
+  const isBiometricOnly = lockMode === "biometric_only";
+  const hasPin = typeof pinHash === "string" && pinHash.length > 0;
   const biometricAvailable =
-    !isPassphraseOnly && (typeof prfHash === "string" && prfHash.length > 0);
+    !isPassphraseOnly && typeof prfHash === "string" && prfHash.length > 0;
+
+  // Determine whether the 6-digit PIN form should be visible right now:
+  // - passphrase_only: always show PIN form
+  // - biometric_plus_passphrase: show PIN form only after Step 1 biometrics succeed (or if biometrics aren't enrolled)
+  // - biometric_only: hide PIN form by default when biometrics are enrolled; reveal only if user clicks "Use PIN instead"
+  const showPinForm =
+    isPassphraseOnly ||
+    (isTwoFactor && (biometricPassed2FA || !biometricAvailable)) ||
+    (isBiometricOnly && (!biometricAvailable || showPinFallback));
+
+  useEffect(() => {
+    if (showPinForm) {
+      inputRef.current?.focus();
+    }
+  }, [showPinForm, biometricPassed2FA]);
 
   const handleUnlock = async () => {
     if (busy) return;
     setBusy(true);
     setError(null);
     try {
-      if (lockMode === "biometric_plus_passphrase" && !biometricPassed2FA) {
+      if (isTwoFactor && !biometricPassed2FA) {
         setError("Biometric authentication required before PIN entry (2FA).");
         return;
       }
@@ -75,12 +112,12 @@ export default function AppLockOverlay({
       try {
         await invoke("enclave_unlock", {
           credential: pin,
-          biometricVerified: lockMode === "biometric_plus_passphrase" ? biometricPassed2FA : false,
+          biometricVerified: isTwoFactor ? biometricPassed2FA : false,
         });
         onUnlock();
         return;
       } catch (backendErr: any) {
-        setError(backendErr?.message ?? "Unlock failed");
+        setError(backendErr?.message ?? String(backendErr) ?? "Unlock failed");
       }
     } finally {
       setBusy(false);
@@ -93,60 +130,59 @@ export default function AppLockOverlay({
     setError(null);
     try {
       if (!prfHash) {
-        setError("Biometrics are not enrolled. Use your PIN instead.");
+        setError("Biometrics are not enrolled. Use your PIN or Master Seed recovery below.");
         return;
       }
-      try {
-        const success = await invoke<boolean>("verify_biometric_auth", {
-          reason: "Unlock iyou_home App Lock",
-        });
-        if (success) {
-          if (lockMode === "biometric_plus_passphrase") {
-            setBiometricPassed2FA(true);
-            setError(null);
-            inputRef.current?.focus();
-            return;
-          }
-          await invoke("enclave_unlock", {
-            credential: null,
-            biometricVerified: true,
-          });
-          onUnlock();
+      // Invoke native OS biometrics directly (macOS LocalAuthentication LAContext with
+      // automatic macOS user-password failover). Never fall through to browser WebAuthn
+      // PRF on native enrollments, which throws NotAllowedError in WKWebView `.app` bundles.
+      const success = await invoke<boolean>("verify_biometric_auth", {
+        reason: "Unlock iyou_home App Lock",
+      });
+      if (success) {
+        if (isTwoFactor) {
+          setBiometricPassed2FA(true);
+          setError(null);
           return;
         }
-      } catch (invokeErr: any) {
-        // If native invocation fails, try WebAuthn PRF fallback if supported
-        if (webauthnPrfSupported()) {
-          const result = await getOrRegisterPrfSeed(DEFAULT_PRF_SALT);
-          const digest = await sha256Hex(result.prfSeedHex);
-          if (digest === prfHash) {
-            if (lockMode === "biometric_plus_passphrase") {
-              setBiometricPassed2FA(true);
-              setError(null);
-              inputRef.current?.focus();
-              return;
-            }
-            await invoke("enclave_unlock", {
-              credential: null,
-              biometricVerified: true,
-            });
-            onUnlock();
-            return;
-          }
-        }
-        throw invokeErr;
+        await invoke("enclave_unlock", {
+          credential: null,
+          biometricVerified: true,
+        });
+        onUnlock();
+        return;
       }
-      setError("Biometric verification failed. Use your PIN instead.");
-    } catch (err: any) {
-      setError(err?.message ?? String(err));
+      setError("Biometric verification failed. Please try again.");
+    } catch (err: unknown) {
+      setError(formatNativeBiometricError(err));
     } finally {
       setBiometricBusy(false);
+    }
+  };
+
+  const handleSeedRecovery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (seedBusy || !seedInput.trim()) return;
+    setSeedBusy(true);
+    setSeedError(null);
+    setError(null);
+    try {
+      await invoke("enclave_unlock_with_seed", {
+        seedInput: seedInput.trim(),
+      });
+      setSeedInput("");
+      onUnlock();
+    } catch (err: unknown) {
+      setSeedError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSeedBusy(false);
     }
   };
 
   return (
     <div
       className="app-lock-overlay"
+      data-testid="app-lock-overlay"
       style={{
         position: "fixed",
         inset: 0,
@@ -195,85 +231,155 @@ export default function AppLockOverlay({
             : "Unlock to continue."}
         </p>
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleUnlock();
-          }}
-        >
-          <label
-            style={{
-              display: "block",
-              fontSize: "0.78rem",
-              color: "#a5b4fc",
-              marginBottom: "0.35rem",
-              textAlign: "left",
-            }}
-          >
-            Enter your 6-digit PIN
-          </label>
-          <input
-            ref={inputRef}
-            type="password"
-            inputMode="numeric"
-            autoComplete="current-password"
-            maxLength={6}
-            value={pin}
-            onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))}
-            placeholder="••••••"
-            disabled={busy}
-            style={{
-              width: "100%",
-              padding: "0.75rem",
-              borderRadius: "8px",
-              border: "1px solid #6366f1",
-              background: "#0f172a",
-              color: "#fff",
-              textAlign: "center",
-              fontSize: "1.5rem",
-              letterSpacing: "0.5em",
-            }}
-          />
-          <button
-            type="submit"
-            disabled={busy || pin.length !== 6}
-            style={{
-              width: "100%",
-              marginTop: "0.75rem",
-              background: "#6366f1",
-              color: "#fff",
-              border: "none",
-              fontWeight: 700,
-              padding: "0.75rem",
-              borderRadius: "8px",
-              opacity: busy || pin.length !== 6 ? 0.5 : 1,
-              cursor: busy || pin.length !== 6 ? "not-allowed" : "pointer",
-            }}
-          >
-            {busy ? "Checking…" : "Unlock"}
-          </button>
-        </form>
+        {/* Primary Biometric Action for biometric_only & Step 1 of biometric_plus_passphrase */}
+        {biometricAvailable && (!isTwoFactor || !biometricPassed2FA) && (
+          <div style={{ marginBottom: showPinForm ? "1rem" : "0.25rem" }}>
+            {isTwoFactor && (
+              <p
+                data-testid="two-factor-step1-hint"
+                style={{
+                  fontSize: "0.8rem",
+                  color: "#c7d2fe",
+                  margin: "0 0 0.75rem 0",
+                }}
+              >
+                Step 1 of 2: Verify with Touch ID / Biometrics first.
+              </p>
+            )}
+            <button
+              type="button"
+              data-testid="biometric-unlock-btn"
+              onClick={handleBiometric}
+              disabled={biometricBusy}
+              style={{
+                width: "100%",
+                background: "#6366f1",
+                border: "none",
+                color: "#fff",
+                fontWeight: 700,
+                padding: "0.8rem",
+                borderRadius: "8px",
+                cursor: biometricBusy ? "not-allowed" : "pointer",
+                opacity: biometricBusy ? 0.65 : 1,
+                fontSize: "0.95rem",
+              }}
+            >
+              {biometricBusy ? "Verifying…" : "\uD83D\uDC64 Unlock with Touch ID / Biometrics"}
+            </button>
+          </div>
+        )}
 
-        {biometricAvailable && (
-          <button
-            onClick={handleBiometric}
-            disabled={biometricBusy}
+        {/* Step 2 badge when 2FA biometrics succeeded */}
+        {isTwoFactor && biometricPassed2FA && (
+          <div
+            data-testid="two-factor-step2-badge"
             style={{
-              width: "100%",
+              marginBottom: "0.9rem",
+              padding: "0.5rem 0.75rem",
+              borderRadius: "8px",
+              background: "rgba(16, 185, 129, 0.16)",
+              border: "1px solid rgba(16, 185, 129, 0.45)",
+              color: "#6ee7b7",
+              fontSize: "0.82rem",
+              fontWeight: 600,
+            }}
+          >
+            {"\u2713"} Biometrics verified — Step 2 of 2: enter your 6-digit PIN
+          </div>
+        )}
+
+        {/* 6-digit PIN Form (hidden by default in biometric_only when biometrics are enrolled) */}
+        {showPinForm && (
+          <form
+            data-testid="pin-unlock-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleUnlock();
+            }}
+          >
+            <label
+              style={{
+                display: "block",
+                fontSize: "0.78rem",
+                color: "#a5b4fc",
+                marginBottom: "0.35rem",
+                textAlign: "left",
+              }}
+            >
+              Enter your 6-digit PIN
+            </label>
+            <input
+              ref={inputRef}
+              type="password"
+              inputMode="numeric"
+              autoComplete="current-password"
+              maxLength={6}
+              value={pin}
+              onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))}
+              placeholder="••••••"
+              disabled={busy}
+              style={{
+                width: "100%",
+                padding: "0.75rem",
+                borderRadius: "8px",
+                border: "1px solid #6366f1",
+                background: "#0f172a",
+                color: "#fff",
+                textAlign: "center",
+                fontSize: "1.5rem",
+                letterSpacing: "0.5em",
+                boxSizing: "border-box",
+              }}
+            />
+            <button
+              type="submit"
+              disabled={busy || pin.length !== 6}
+              style={{
+                width: "100%",
+                marginTop: "0.75rem",
+                background: "#6366f1",
+                color: "#fff",
+                border: "none",
+                fontWeight: 700,
+                padding: "0.75rem",
+                borderRadius: "8px",
+                opacity: busy || pin.length !== 6 ? 0.5 : 1,
+                cursor: busy || pin.length !== 6 ? "not-allowed" : "pointer",
+              }}
+            >
+              {busy ? "Checking…" : "Unlock"}
+            </button>
+          </form>
+        )}
+
+        {/* Subtle PIN fallback toggle in biometric_only mode (only when a PIN is configured) */}
+        {isBiometricOnly && biometricAvailable && hasPin && (
+          <button
+            type="button"
+            data-testid="toggle-pin-fallback-btn"
+            onClick={() => {
+              setShowPinFallback((prev) => !prev);
+              setError(null);
+            }}
+            style={{
               marginTop: "0.75rem",
               background: "transparent",
-              border: "1px solid #a5b4fc",
-              color: "#e0e7ff",
-              padding: "0.75rem",
-              borderRadius: "8px",
+              border: "none",
+              color: "#a5b4fc",
+              fontSize: "0.82rem",
+              textDecoration: "underline",
+              cursor: "pointer",
+              padding: "0.25rem 0.5rem",
             }}
           >
-            {biometricBusy ? "Verifying…" : "\uD83D\uDC64 Use Biometrics / Passkey"}
+            {showPinFallback ? "Hide PIN input" : "Use PIN instead"}
           </button>
         )}
 
         {error && (
           <div
+            data-testid="app-lock-error"
+            role="alert"
             style={{
               marginTop: "1rem",
               background: "#fef2f2",
@@ -287,6 +393,101 @@ export default function AppLockOverlay({
             {error}
           </div>
         )}
+
+        {/* Non-bricking Master Seed Recovery Disclosure */}
+        <details
+          data-testid="seed-recovery-disclosure"
+          style={{
+            marginTop: "1.25rem",
+            paddingTop: "0.85rem",
+            borderTop: "1px solid rgba(199, 210, 254, 0.2)",
+            textAlign: "left",
+          }}
+        >
+          <summary
+            style={{
+              cursor: "pointer",
+              fontSize: "0.8rem",
+              color: "#a5b4fc",
+              textAlign: "center",
+              userSelect: "none",
+            }}
+          >
+            Trouble unlocking? Recover with Master Seed
+          </summary>
+          <form onSubmit={handleSeedRecovery} style={{ marginTop: "0.75rem" }}>
+            <label
+              htmlFor="seed-recovery-input"
+              style={{
+                display: "block",
+                fontSize: "0.76rem",
+                color: "#c7d2fe",
+                marginBottom: "0.35rem",
+              }}
+            >
+              Enter your Base58 or 64-char hex Master Seed:
+            </label>
+            <input
+              id="seed-recovery-input"
+              type="password"
+              data-testid="seed-recovery-input"
+              value={seedInput}
+              onChange={(e) => {
+                setSeedInput(e.target.value);
+                setSeedError(null);
+              }}
+              placeholder="Paste Master Seed…"
+              disabled={seedBusy}
+              style={{
+                width: "100%",
+                padding: "0.6rem 0.75rem",
+                borderRadius: "8px",
+                border: "1px solid rgba(199, 210, 254, 0.35)",
+                background: "#0f172a",
+                color: "#fff",
+                fontFamily: "monospace",
+                fontSize: "0.85rem",
+                boxSizing: "border-box",
+              }}
+            />
+            {seedError && (
+              <div
+                data-testid="seed-recovery-error"
+                style={{
+                  marginTop: "0.5rem",
+                  background: "#fef2f2",
+                  border: "1px solid #fecaca",
+                  color: "#b91c1c",
+                  borderRadius: "6px",
+                  padding: "0.5rem 0.75rem",
+                  fontSize: "0.8rem",
+                }}
+              >
+                {seedError}
+              </div>
+            )}
+            <button
+              type="submit"
+              data-testid="seed-recovery-submit"
+              disabled={seedBusy || !seedInput.trim()}
+              style={{
+                width: "100%",
+                marginTop: "0.6rem",
+                background: "rgba(199, 210, 254, 0.14)",
+                border: "1px solid rgba(199, 210, 254, 0.4)",
+                color: "#e0e7ff",
+                fontWeight: 600,
+                padding: "0.6rem",
+                borderRadius: "8px",
+                fontSize: "0.82rem",
+                cursor: seedBusy || !seedInput.trim() ? "not-allowed" : "pointer",
+                opacity: seedBusy || !seedInput.trim() ? 0.55 : 1,
+              }}
+            >
+              {seedBusy ? "Verifying Master Seed…" : "Unlock with Master Seed"}
+            </button>
+          </form>
+        </details>
       </div>
     </div>
   );

@@ -508,6 +508,169 @@ fn enclave_unlock(
     Ok(true)
 }
 
+fn verify_seed_against_vault(vault: &vault::VaultStore, seed_input: &str) -> Result<[u8; 32], String> {
+    let candidate = vault::parse_root_seed(seed_input)?;
+    let stored = vault::decode_root_seed(vault)?;
+    if stored.len() != 32 {
+        return Err("Stored vault root seed has invalid length".to_string());
+    }
+    // Constant-time byte comparison to avoid timing leaks on recovery seed checks.
+    let mut diff: u8 = 0;
+    for (a, b) in candidate.iter().zip(stored.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err("Recovery seed does not match this enclave's Master Seed".to_string());
+    }
+    Ok(candidate)
+}
+
+#[tauri::command]
+fn enclave_unlock_with_seed(
+    app: AppHandle,
+    state: State<'_, ServiceState>,
+    seed_input: String,
+) -> Result<(), String> {
+    let vault = vault::load_vault(&app).map_err(|e| e.to_string())?;
+    let verified_seed = verify_seed_against_vault(&vault, &seed_input)?;
+
+    state.enclave_locked.store(false, Ordering::SeqCst);
+    if let Ok(mut buf) = state.secure_seed_buffer.lock() {
+        *buf = Some(Zeroizing::new(verified_seed));
+    }
+    if let Some(primary) = vault.public_persona() {
+        if let Ok(mut active) = state.active_did.lock() {
+            *active = Some(primary.did.clone());
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut ts) = state.last_unlocked_at.lock() {
+        *ts = Some(now);
+    }
+    let _ = app.emit("enclave-unlocked", ());
+
+    // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation against iyou_link
+    // for non-L0 personas (strictly excludes Level 0 Master Root Anchor).
+    let reconcile_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = reconcile_handles_with_registrar(&reconcile_app).await;
+    });
+    Ok(())
+}
+
+fn wipe_and_regenerate_vault_at_dir(
+    data_dir: &std::path::Path,
+    enclave_locked: bool,
+) -> Result<(vault::VaultStore, UserPreferences), String> {
+    if enclave_locked {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave must be unlocked before wiping the vault".to_string());
+    }
+
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("Failed to prepare enclave data directory: {}", e))?;
+
+    for filename in [
+        "vault.json",
+        "contacts.json",
+        "paired_devices.json",
+        "pairing.json",
+        "persona_cache.json",
+    ] {
+        let target = data_dir.join(filename);
+        match std::fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to remove {}: {}", filename, e)),
+        }
+    }
+
+    // Reset lock and onboarding flags while preserving theme and simple_mode preferences.
+    let prefs_path = data_dir.join("preferences.json");
+    let mut prefs: UserPreferences = std::fs::read_to_string(&prefs_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    prefs.app_lock_enabled = false;
+    prefs.app_lock_pin_hash = None;
+    prefs.app_lock_prf_hash = None;
+    prefs.seed_backup_confirmed = false;
+    let prefs_json = serde_json::to_string(&prefs)
+        .map_err(|e| format!("Failed to serialize reset preferences: {}", e))?;
+    std::fs::write(&prefs_path, prefs_json)
+        .map_err(|e| format!("Failed to write reset preferences: {}", e))?;
+
+    let new_vault = vault::load_or_bootstrap_vault_at_path(&data_dir.join("vault.json"))
+        .map_err(|e| e.to_string())?;
+    Ok((new_vault, prefs))
+}
+
+#[tauri::command]
+fn wipe_and_regenerate_vault(
+    app: AppHandle,
+    state: State<'_, ServiceState>,
+) -> Result<serde_json::Value, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave must be unlocked before wiping the vault".to_string());
+    }
+
+    // Zeroize active in-memory root seed and clear active DID before wiping disk state.
+    if let Ok(mut buf) = state.secure_seed_buffer.lock() {
+        *buf = None;
+    }
+    if let Ok(mut active) = state.active_did.lock() {
+        *active = None;
+    }
+
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let (new_vault, reset_prefs) = wipe_and_regenerate_vault_at_dir(&data_dir, false)?;
+
+    // Refresh cold-boot persona cache for the freshly generated vault.
+    let _ = vault::refresh_persona_cache_from_vault(&app, &new_vault);
+
+    // Re-hydrate in-memory seed buffer and active Level 1 DID for the unlocked session.
+    if let Ok(seed) = vault::decode_root_seed(&new_vault) {
+        if seed.len() == 32 {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&seed);
+            if let Ok(mut buf) = state.secure_seed_buffer.lock() {
+                *buf = Some(Zeroizing::new(arr));
+            }
+        }
+    }
+
+    let anchor_did = new_vault
+        .profiles
+        .iter()
+        .find(|p| p.is_anchor())
+        .map(|p| p.did.clone())
+        .unwrap_or_default();
+    let primary_profile = new_vault
+        .public_persona()
+        .cloned()
+        .ok_or_else(|| "Freshly regenerated vault missing Level 1 public persona".to_string())?;
+    let primary_did = primary_profile.did.clone();
+
+    if let Ok(mut active) = state.active_did.lock() {
+        *active = Some(primary_did.clone());
+    }
+
+    let _ = app.emit("profile://changed", &primary_profile);
+
+    Ok(serde_json::json!({
+        "status": "wiped",
+        "anchor_did": anchor_did,
+        "primary_did": primary_did,
+        "active_profile": primary_profile,
+        "preferences": reset_prefs,
+    }))
+}
+
 #[tauri::command]
 fn get_enclave_status(
     app: AppHandle,
@@ -5259,6 +5422,8 @@ pub fn run() {
             get_enclave_lock_status,
             enclave_lock,
             enclave_unlock,
+            enclave_unlock_with_seed,
+            wipe_and_regenerate_vault,
             get_enclave_status,
             revoke_contact_attestation,
         ]);
@@ -6171,5 +6336,127 @@ mod tests {
             "signed VP should wrap the linked L1 credential: {}",
             after["vp"]
         );
+    }
+
+    #[test]
+    fn test_wipe_and_regenerate_vault_rejects_locked_and_rotates_dids_when_unlocked() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "iyou_wipe_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp enclave dir");
+
+        // Seed an existing vault, auxiliary enclave files, and preferences.
+        let initial_vault =
+            vault::load_or_bootstrap_vault_at_path(&tmp_dir.join("vault.json"))
+                .expect("bootstrap initial vault");
+        let old_anchor_did = initial_vault
+            .profiles
+            .iter()
+            .find(|p| p.is_anchor())
+            .expect("initial anchor")
+            .did
+            .clone();
+        let old_primary_did = initial_vault
+            .public_persona()
+            .expect("initial primary")
+            .did
+            .clone();
+
+        std::fs::write(tmp_dir.join("contacts.json"), b"{\"contacts\":[]}").unwrap();
+        std::fs::write(tmp_dir.join("paired_devices.json"), b"[]").unwrap();
+        std::fs::write(tmp_dir.join("pairing.json"), b"{\"devices\":[]}").unwrap();
+        std::fs::write(tmp_dir.join("persona_cache.json"), b"[]").unwrap();
+
+        let mut prefs = UserPreferences::default();
+        prefs.appearance = "daylight".to_string();
+        prefs.simple_mode = true;
+        prefs.app_lock_enabled = true;
+        prefs.app_lock_pin_hash = Some("abc123pinhash".to_string());
+        prefs.app_lock_prf_hash = Some("native_biometrics_enrolled".to_string());
+        prefs.seed_backup_confirmed = true;
+        std::fs::write(
+            tmp_dir.join("preferences.json"),
+            serde_json::to_string(&prefs).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Fail closed when enclave is locked.
+        let locked_err = wipe_and_regenerate_vault_at_dir(&tmp_dir, true).unwrap_err();
+        assert!(
+            locked_err.contains("ERR_ENCLAVE_LOCKED"),
+            "expected ERR_ENCLAVE_LOCKED, got: {}",
+            locked_err
+        );
+        assert!(tmp_dir.join("contacts.json").exists());
+        let still_old =
+            vault::load_vault_from_path(&tmp_dir.join("vault.json")).expect("vault untouched");
+        assert_eq!(
+            still_old.public_persona().unwrap().did,
+            old_primary_did
+        );
+
+        // 2. Wipe & regenerate when unlocked.
+        let (fresh_vault, reset_prefs) =
+            wipe_and_regenerate_vault_at_dir(&tmp_dir, false).expect("wipe should succeed");
+        let new_anchor_did = fresh_vault
+            .profiles
+            .iter()
+            .find(|p| p.is_anchor())
+            .expect("fresh anchor")
+            .did
+            .clone();
+        let new_primary_did = fresh_vault
+            .public_persona()
+            .expect("fresh primary")
+            .did
+            .clone();
+
+        assert_ne!(new_anchor_did, old_anchor_did, "L0 Anchor DID must regenerate");
+        assert_ne!(new_primary_did, old_primary_did, "L1 Primary DID must regenerate");
+        assert!(!tmp_dir.join("contacts.json").exists());
+        assert!(!tmp_dir.join("paired_devices.json").exists());
+        assert!(!tmp_dir.join("pairing.json").exists());
+        assert!(!tmp_dir.join("persona_cache.json").exists());
+
+        // Lock & onboarding flags cleared; appearance & simple_mode preserved.
+        assert!(!reset_prefs.app_lock_enabled);
+        assert!(reset_prefs.app_lock_pin_hash.is_none());
+        assert!(reset_prefs.app_lock_prf_hash.is_none());
+        assert!(!reset_prefs.seed_backup_confirmed);
+        assert_eq!(reset_prefs.appearance, "daylight");
+        assert!(reset_prefs.simple_mode);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_enclave_unlock_with_seed_verifies_matching_and_rejects_wrong_seed() {
+        let mock_vault = build_signed_claim_test_vault();
+        let expected_seed = vault::decode_root_seed(&mock_vault).expect("decode seed");
+        let expected_hex = hex::encode(&expected_seed);
+
+        // Matching Base58 seed unlocks cleanly
+        let ok_b58 = verify_seed_against_vault(&mock_vault, &mock_vault.root_seed_base58)
+            .expect("matching base58 seed must pass");
+        assert_eq!(ok_b58.as_slice(), expected_seed.as_slice());
+
+        // Matching hex seed unlocks cleanly
+        let ok_hex = verify_seed_against_vault(&mock_vault, &expected_hex)
+            .expect("matching hex seed must pass");
+        assert_eq!(ok_hex.as_slice(), expected_seed.as_slice());
+
+        // Wrong valid 32-byte seed fails closed
+        let wrong_hex = hex::encode([0x99u8; 32]);
+        let wrong_err = verify_seed_against_vault(&mock_vault, &wrong_hex).unwrap_err();
+        assert!(
+            wrong_err.contains("does not match"),
+            "expected mismatch error, got: {}",
+            wrong_err
+        );
+
+        // Empty or malformed input fails closed
+        assert!(verify_seed_against_vault(&mock_vault, "").is_err());
+        assert!(verify_seed_against_vault(&mock_vault, "not-a-valid-seed").is_err());
     }
 }

@@ -50,6 +50,9 @@ interface Props {
 export default function PairedDeviceList({ devices, onChanged }: Props) {
   const { simpleMode } = useSimpleMode();
   const [selectedDeviceForRevoke, setSelectedDeviceForRevoke] = useState<PairedDeviceRecord | null>(null);
+  const [confirmingRemoveId, setConfirmingRemoveId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [removeError, setRemoveError] = useState<string | null>(null);
   const activeCount = devices.filter((d) => !d.revoked_at).length;
 
   if (devices.length === 0) {
@@ -70,20 +73,40 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
   }
 
   const handleRemove = async (device: PairedDeviceRecord) => {
-    const ok = window.confirm(
-      `Permanently remove "${device.device_name}" from the device list? This will erase the record.`
-    );
-    if (!ok) return;
+    setRemoveError(null);
+    setRemovingId(device.device_id);
     try {
       await invoke("pair_remove_device", { deviceId: device.device_id });
+      setConfirmingRemoveId(null);
       onChanged();
     } catch (err: unknown) {
-      window.alert(`Remove device failed: ${err}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      setRemoveError(`Remove "${device.device_name}" failed: ${msg}`);
+    } finally {
+      setRemovingId(null);
     }
   };
 
   return (
     <div style={{ overflowX: "auto" }}>
+      {removeError && (
+        <div
+          data-testid="remove-device-error"
+          role="alert"
+          style={{
+            marginBottom: "0.65rem",
+            padding: "0.5rem 0.75rem",
+            borderRadius: "6px",
+            background: "rgba(220, 38, 38, 0.1)",
+            border: "1px solid rgba(220, 38, 38, 0.35)",
+            color: "var(--status-danger, #dc2626)",
+            fontSize: "0.8rem",
+            fontWeight: 600,
+          }}
+        >
+          {removeError}
+        </div>
+      )}
       <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.83rem" }}>
         <thead>
           <tr style={{ textAlign: "left" }}>
@@ -157,27 +180,75 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
                 </td>
                 <td style={{ ...tdStyle, textAlign: "right" }}>
                   {revoked ? (
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem" }}>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap", justifyContent: "flex-end" }}>
                       <span style={{ color: "var(--color-text-muted)", fontSize: "0.75rem" }}>
                         {formatPairedDate(d.revoked_at || 0)}
                       </span>
-                      <button
-                        type="button"
-                        data-testid="remove-device-btn"
-                        onClick={() => handleRemove(d)}
-                        style={{
-                          background: "#fef2f2",
-                          border: "1px solid #fca5a5",
-                          color: "#b91c1c",
-                          fontSize: "0.75rem",
-                          padding: "3px 8px",
-                          borderRadius: "4px",
-                          fontWeight: 600,
-                          cursor: "pointer",
-                        }}
-                      >
-                        Remove
-                      </button>
+                      {confirmingRemoveId === d.device_id ? (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="confirm-remove-device-btn"
+                            disabled={removingId === d.device_id}
+                            onClick={() => handleRemove(d)}
+                            style={{
+                              background: "#dc2626",
+                              border: "1px solid #b91c1c",
+                              color: "#fff",
+                              fontSize: "0.75rem",
+                              padding: "3px 8px",
+                              borderRadius: "4px",
+                              fontWeight: 600,
+                              cursor: removingId === d.device_id ? "not-allowed" : "pointer",
+                              opacity: removingId === d.device_id ? 0.6 : 1,
+                            }}
+                          >
+                            {removingId === d.device_id ? "Removing…" : "Confirm Revoke"}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="cancel-remove-device-btn"
+                            disabled={removingId === d.device_id}
+                            onClick={() => {
+                              setConfirmingRemoveId(null);
+                              setRemoveError(null);
+                            }}
+                            style={{
+                              background: "var(--surface-subtle)",
+                              border: "1px solid var(--border-card)",
+                              color: "var(--text-secondary)",
+                              fontSize: "0.75rem",
+                              padding: "3px 8px",
+                              borderRadius: "4px",
+                              fontWeight: 600,
+                              cursor: "pointer",
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="remove-device-btn"
+                          onClick={() => {
+                            setRemoveError(null);
+                            setConfirmingRemoveId(d.device_id);
+                          }}
+                          style={{
+                            background: "rgba(239, 68, 68, 0.12)",
+                            border: "1px solid rgba(239, 68, 68, 0.35)",
+                            color: "var(--status-danger, #dc2626)",
+                            fontSize: "0.75rem",
+                            padding: "3px 8px",
+                            borderRadius: "4px",
+                            fontWeight: 600,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Remove
+                        </button>
+                      )}
                     </div>
                   ) : (
                     <button

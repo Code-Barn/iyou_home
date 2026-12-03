@@ -502,6 +502,7 @@ function App() {
             pinHash={prefs?.app_lock_pin_hash ?? null}
             prfHash={prefs?.app_lock_prf_hash ?? null}
             autoLockMinutes={prefs?.inactivity_timeout_minutes ?? 15}
+            lockMode={prefs?.enclave_lock_mode ?? "biometric_only"}
             onUnlock={unlockApp}
           />
         )}
