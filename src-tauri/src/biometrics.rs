@@ -57,11 +57,16 @@ pub async fn verify_biometric_auth(reason: String) -> Result<bool, String> {
                     "Biometric authentication failed".to_string()
                 };
 
-                // -7 corresponds to LAErrorBiometryNotEnrolled
-                if error_code == -7 {
-                    Err(format!("LAErrorBiometryNotEnrolled: {}", err_msg))
-                } else {
-                    Err(err_msg)
+                // Map macOS LocalAuthentication LAError codes to structured prefixes.
+                // -2 = UserCancel, -4 = SystemCancel, -5 = PasscodeNotSet,
+                // -6 = BiometryNotAvailable, -7 = BiometryNotEnrolled,
+                // -8 = BiometryLockout, -9 = AppCancel.
+                match error_code {
+                    -2 | -4 | -9 => Err(format!("ERR_BIOMETRIC_CANCELLED: {}", err_msg)),
+                    -7 => Err(format!("ERR_BIOMETRIC_NOT_ENROLLED: {}", err_msg)),
+                    -6 | -5 => Err(format!("ERR_BIOMETRIC_UNAVAILABLE: {}", err_msg)),
+                    -8 => Err(format!("ERR_BIOMETRIC_LOCKOUT: {}", err_msg)),
+                    _ => Err(format!("ERR_BIOMETRIC_FAILED: {}", err_msg)),
                 }
             }
         })

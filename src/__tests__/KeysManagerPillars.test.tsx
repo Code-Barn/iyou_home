@@ -76,6 +76,28 @@ const { mockInvoke, mockWriteText, mockDialogOpen, mockDialogSave, state } = vi.
         return Promise.resolve();
       case "revoke_all_sessions":
         return Promise.resolve("OK");
+      case "wipe_and_regenerate_vault":
+        return Promise.resolve({
+          status: "wiped",
+          anchor_did: "did:key:z6MkFreshAnchorWiped",
+          primary_did: "did:key:z6MkFreshPrimaryWiped12345",
+          active_profile: {
+            profile_id: "primary",
+            profile_name: "Primary Persona",
+            derivation_index: 1,
+            did: "did:key:z6MkFreshPrimaryWiped12345",
+            nostr_pubkey_hex: "b".repeat(64),
+            level: 1,
+            active: true,
+          },
+          preferences: {
+            ...DEFAULT_USER_PREFERENCES,
+            app_lock_enabled: false,
+            app_lock_pin_hash: null,
+            app_lock_prf_hash: null,
+            seed_backup_confirmed: false,
+          },
+        });
       case "list_dependents":
         return Promise.resolve(state.dependents);
       case "set_update_preferences":
@@ -500,6 +522,63 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
       expect(screen.getByText("Backups, Updates & Safety")).toBeInTheDocument();
       expect(screen.getByText("Save your data to an encrypted file, check for updates, and restore.")).toBeInTheDocument();
       expect(screen.getByText("• Download encrypted backup copy")).toBeInTheDocument();
+    });
+
+    it("opens portaled WIPE VAULT modal (without window.confirm) and invokes wipe_and_regenerate_vault", async () => {
+      const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+      const onLockSettingsChange = vi.fn();
+      const setActiveProfile = vi.fn();
+
+      render(
+        <KeysManager
+          prefs={defaultPrefs}
+          onLockSettingsChange={onLockSettingsChange}
+          setActiveProfile={setActiveProfile}
+        />,
+      );
+
+      const pillar3 = await screen.findByTestId("pillar-redundancy-updates");
+      fireEvent.click(pillar3);
+
+      const wipeBtn = await screen.findByTestId("regenerate-vault-btn");
+      fireEvent.click(wipeBtn);
+
+      expect(confirmSpy).not.toHaveBeenCalled();
+
+      const modal = await screen.findByTestId("wipe-vault-modal");
+      expect(modal.parentElement).toBe(document.body);
+
+      const confirmBtn = screen.getByTestId("confirm-wipe-vault-btn");
+      expect(confirmBtn).toBeDisabled();
+
+      const confirmInput = screen.getByTestId("wipe-vault-confirm-input");
+      fireEvent.change(confirmInput, { target: { value: "wipe vault" } });
+      expect(confirmBtn).toBeDisabled();
+
+      fireEvent.change(confirmInput, { target: { value: "WIPE VAULT" } });
+      expect(confirmBtn).not.toBeDisabled();
+
+      fireEvent.click(confirmBtn);
+
+      await waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledWith("wipe_and_regenerate_vault");
+        expect(onLockSettingsChange).toHaveBeenCalledWith(
+          expect.objectContaining({
+            app_lock_enabled: false,
+            app_lock_pin_hash: null,
+            app_lock_prf_hash: null,
+            seed_backup_confirmed: false,
+          }),
+        );
+        expect(setActiveProfile).toHaveBeenCalledWith(
+          expect.objectContaining({ did: "did:key:z6MkFreshPrimaryWiped12345" }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("wipe-vault-modal")).not.toBeInTheDocument();
+        expect(screen.getByTestId("wipe-vault-status")).toHaveTextContent(/Vault wiped and regenerated/i);
+      });
     });
   });
 });

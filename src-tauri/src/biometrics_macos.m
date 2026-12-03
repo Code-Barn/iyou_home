@@ -26,58 +26,122 @@ void free_biometric_error_string(char* ptr) {
     }
 }
 
+static int evaluate_la_policy(
+    LAPolicy policy,
+    NSString *reason,
+    NSString **error_msg_out,
+    NSInteger *error_code_out
+) {
+    LAContext *context = [[LAContext alloc] init];
+    NSError *canEvalError = nil;
+    if (![context canEvaluatePolicy:policy error:&canEvalError]) {
+        if (error_code_out != NULL) {
+            *error_code_out = canEvalError != nil ? canEvalError.code : LAErrorBiometryNotAvailable;
+        }
+        if (error_msg_out != NULL) {
+            *error_msg_out = canEvalError != nil
+                ? [canEvalError localizedDescription]
+                : @"Biometric authentication is not available on this device";
+        }
+        return -1;
+    }
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL authSuccess = NO;
+    __block NSString *authErrorMsg = nil;
+    __block NSInteger authErrorCode = 0;
+
+    [context evaluatePolicy:policy
+            localizedReason:reason
+                      reply:^(BOOL success, NSError * _Nullable evalError) {
+        authSuccess = success;
+        if (evalError != nil) {
+            authErrorMsg = [evalError localizedDescription];
+            authErrorCode = evalError.code;
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+
+    if (authSuccess) {
+        if (error_code_out != NULL) {
+            *error_code_out = 0;
+        }
+        return 0;
+    }
+
+    if (error_code_out != NULL) {
+        *error_code_out = authErrorCode;
+    }
+    if (error_msg_out != NULL) {
+        *error_msg_out = authErrorMsg != nil ? authErrorMsg : @"Biometric authentication failed";
+    }
+    return -1;
+}
+
 int verify_biometric_auth_macos(const char* reason_str, char** error_out, int* error_code_out) {
     @autoreleasepool {
-        LAContext *context = [[LAContext alloc] init];
-        NSError *error = nil;
         NSString *reason = (reason_str != NULL && strlen(reason_str) > 0)
             ? [NSString stringWithUTF8String:reason_str]
             : @"Authenticate with Touch ID";
 
-        // Check if biometrics (Touch ID / Apple Watch) can be evaluated
-        if (![context canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&error]) {
-            if (error_code_out != NULL) {
-                *error_code_out = error != nil ? (int)error.code : (int)LAErrorBiometryNotAvailable;
-            }
-            if (error_out != NULL) {
-                NSString *desc = error != nil ? [error localizedDescription] : @"Touch ID / Biometrics not available on this device";
-                *error_out = strdup([desc UTF8String]);
-            }
-            return -1;
-        }
+        NSString *bioErrorMsg = nil;
+        NSInteger bioErrorCode = 0;
 
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block BOOL authSuccess = NO;
-        __block NSString *authErrorMsg = nil;
-        __block NSInteger authErrorCode = 0;
-
-        [context evaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics
-                localizedReason:reason
-                          reply:^(BOOL success, NSError * _Nullable evalError) {
-            authSuccess = success;
-            if (evalError != nil) {
-                authErrorMsg = [evalError localizedDescription];
-                authErrorCode = evalError.code;
-            }
-            dispatch_semaphore_signal(sem);
-        }];
-
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-
-        if (authSuccess) {
+        // First try strict biometrics (Touch ID / Apple Watch).
+        if (evaluate_la_policy(
+                LAPolicyDeviceOwnerAuthenticationWithBiometrics,
+                reason,
+                &bioErrorMsg,
+                &bioErrorCode) == 0) {
             if (error_code_out != NULL) {
                 *error_code_out = 0;
             }
             return 0;
-        } else {
+        }
+
+        // Respect explicit user/system cancellation without re-prompting.
+        if (bioErrorCode == LAErrorUserCancel ||
+            bioErrorCode == LAErrorSystemCancel ||
+            bioErrorCode == LAErrorAppCancel) {
             if (error_code_out != NULL) {
-                *error_code_out = (int)authErrorCode;
+                *error_code_out = (int)bioErrorCode;
             }
             if (error_out != NULL) {
-                NSString *desc = authErrorMsg != nil ? authErrorMsg : @"Biometric authentication failed";
+                NSString *desc = bioErrorMsg != nil ? bioErrorMsg : @"Biometric authentication was cancelled";
                 *error_out = strdup([desc UTF8String]);
             }
             return -1;
         }
+
+        // If Touch ID is unavailable, not enrolled, locked out, or user selected
+        // password fallback (e.g. clamshell mode or ad-hoc .app rebuild), fall over
+        // to LAPolicyDeviceOwnerAuthentication (Touch ID + macOS user password).
+        NSString *fallbackErrorMsg = nil;
+        NSInteger fallbackErrorCode = 0;
+        if (evaluate_la_policy(
+                LAPolicyDeviceOwnerAuthentication,
+                reason,
+                &fallbackErrorMsg,
+                &fallbackErrorCode) == 0) {
+            if (error_code_out != NULL) {
+                *error_code_out = 0;
+            }
+            return 0;
+        }
+
+        NSInteger reportedCode = fallbackErrorCode != 0 ? fallbackErrorCode : bioErrorCode;
+        NSString *reportedMsg = fallbackErrorMsg != nil
+            ? fallbackErrorMsg
+            : (bioErrorMsg != nil ? bioErrorMsg : @"Biometric authentication failed");
+
+        if (error_code_out != NULL) {
+            *error_code_out = (int)reportedCode;
+        }
+        if (error_out != NULL) {
+            *error_out = strdup([reportedMsg UTF8String]);
+        }
+        return -1;
     }
 }
