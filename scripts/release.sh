@@ -30,6 +30,7 @@
 #   ./scripts/release.sh --patch-idp    # synchronize fallback tag, checksums, IPFS CID & magnet in iyou_idp
 #   ./scripts/release.sh --no-wait-windows # trigger/skip waiting for Windows CI
 #   ./scripts/release.sh --no-seed # skip seed-box rsync + transmission registration
+#   ./scripts/release.sh --mac-only # build/publish macOS only (sets SKIP_LINUX=1 SKIP_WINDOWS=1)
 #
 # Idempotent: safe to re-run when a release tag already exists (it will
 # re-upload and clobber assets). Requires: gh CLI (authenticated), ssh dc13
@@ -93,6 +94,137 @@ fi
 
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
+
+# ---------------------------------------------------------------- SSH transport resolvers
+# Self-contained SSH / rsync / scp transport resolvers so releases keep working
+# if Tailscale drops direct 100.64.0.x routes on macOS without mutating ~/.ssh/config.
+DC13_SSH_RESOLVED=""
+DC13_SSH_CMD=(ssh -o BatchMode=yes dc13)
+DC13_SCP_CMD=(scp -o BatchMode=yes)
+DC13_RSYNC_RSH="ssh -o BatchMode=yes"
+DC13_SSH_TARGET="dc13"
+DC13_SSH_LABEL="dc13"
+
+resolve_dc13_ssh() {
+  if [[ "$DC13_SSH_RESOLVED" == "ok" ]]; then
+    return 0
+  elif [[ "$DC13_SSH_RESOLVED" == "fail" ]]; then
+    return 1
+  fi
+
+  if ssh -o BatchMode=yes -o ConnectTimeout=3 dc13 true 2>/dev/null; then
+    DC13_SSH_CMD=(ssh -o BatchMode=yes dc13)
+    DC13_SCP_CMD=(scp -o BatchMode=yes)
+    DC13_RSYNC_RSH="ssh -o BatchMode=yes"
+    DC13_SSH_TARGET="dc13"
+    DC13_SSH_LABEL="dc13 (direct)"
+    DC13_SSH_RESOLVED="ok"
+    return 0
+  fi
+
+  local dc13_key="${HOME}/.ssh/dc13_id_ed25519"
+  if ssh -o BatchMode=yes -o ConnectTimeout=4 \
+      -J k3s -p 2222 -i "$dc13_key" -o IdentitiesOnly=yes \
+      dc13@192.168.1.8 true 2>/dev/null; then
+    printf '  └─ Direct Tailnet dc13 unreachable; falling back to ProxyJump k3s (192.168.1.8:2222)\n'
+    DC13_SSH_CMD=(ssh -o BatchMode=yes -J k3s -p 2222 -i "$dc13_key" -o IdentitiesOnly=yes dc13@192.168.1.8)
+    DC13_SCP_CMD=(scp -o BatchMode=yes -J k3s -P 2222 -i "$dc13_key" -o IdentitiesOnly=yes)
+    DC13_RSYNC_RSH="ssh -o BatchMode=yes -J k3s -p 2222 -i ${dc13_key} -o IdentitiesOnly=yes"
+    DC13_SSH_TARGET="dc13@192.168.1.8"
+    DC13_SSH_LABEL="dc13@192.168.1.8 via ProxyJump k3s (192.168.1.8:2222)"
+    DC13_SSH_RESOLVED="ok"
+    return 0
+  fi
+
+  DC13_SSH_RESOLVED="fail"
+  return 1
+}
+
+dc13_fetch() {
+  local remote_glob="$1"
+  local dest_dir="$2"
+  if command -v rsync >/dev/null 2>&1; then
+    if rsync -a -e "$DC13_RSYNC_RSH" "${DC13_SSH_TARGET}:${remote_glob}" "$dest_dir/" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  "${DC13_SCP_CMD[@]}" "${DC13_SSH_TARGET}:${remote_glob}" "$dest_dir/"
+}
+
+QNAP_SSH_RESOLVED=""
+QNAP_SSH_CMD=()
+QNAP_SCP_CMD=(scp -o BatchMode=yes)
+QNAP_RSYNC_RSH="ssh -o BatchMode=yes"
+QNAP_SSH_TARGET=""
+QNAP_SSH_LABEL=""
+QNAP_GIT_TARGET=""
+
+resolve_qnap_ssh() {
+  local host="${1:-${SEED_HOST:-qnap}}"
+  if [[ "$QNAP_SSH_RESOLVED" == "ok:${host}" ]]; then
+    return 0
+  elif [[ "$QNAP_SSH_RESOLVED" == "fail:${host}" ]]; then
+    return 1
+  fi
+
+  if ssh -q -o BatchMode=yes -o ConnectTimeout=3 "$host" true 2>/dev/null; then
+    QNAP_SSH_CMD=(ssh -o BatchMode=yes "$host")
+    QNAP_SCP_CMD=(scp -o BatchMode=yes)
+    QNAP_RSYNC_RSH="ssh -o BatchMode=yes"
+    QNAP_SSH_TARGET="$host"
+    QNAP_SSH_LABEL="$host (direct)"
+    QNAP_GIT_TARGET="ssh://iyou@${host}/share/homes/iyou/repos/iyou_home.git"
+    QNAP_SSH_RESOLVED="ok:${host}"
+    return 0
+  fi
+
+  # Non-fatal LAN / ProxyJump fallbacks when default 'qnap' Tailnet alias is unreachable
+  if [[ "$host" == "qnap" ]]; then
+    local qnap_key="${HOME}/.ssh/qnap_id_ed25519"
+    if ssh -q -o BatchMode=yes -o ConnectTimeout=4 qnap-lan true 2>/dev/null; then
+      printf '  └─ Direct Tailnet qnap unreachable; falling back to qnap-lan\n'
+      QNAP_SSH_CMD=(ssh -o BatchMode=yes qnap-lan)
+      QNAP_SCP_CMD=(scp -o BatchMode=yes)
+      QNAP_RSYNC_RSH="ssh -o BatchMode=yes"
+      QNAP_SSH_TARGET="qnap-lan"
+      QNAP_SSH_LABEL="qnap-lan"
+      QNAP_GIT_TARGET="ssh://qnap-lan/share/homes/iyou/repos/iyou_home.git"
+      QNAP_SSH_RESOLVED="ok:${host}"
+      return 0
+    fi
+
+    if ssh -q -o BatchMode=yes -o ConnectTimeout=4 \
+        -J nuc13 -p 2222 -i "$qnap_key" -o IdentitiesOnly=yes \
+        iyou@192.168.1.2 true 2>/dev/null; then
+      printf '  └─ Direct Tailnet qnap unreachable; falling back to ProxyJump nuc13 (192.168.1.2:2222)\n'
+      QNAP_SSH_CMD=(ssh -o BatchMode=yes -J nuc13 -p 2222 -i "$qnap_key" -o IdentitiesOnly=yes iyou@192.168.1.2)
+      QNAP_SCP_CMD=(scp -o BatchMode=yes -J nuc13 -P 2222 -i "$qnap_key" -o IdentitiesOnly=yes)
+      QNAP_RSYNC_RSH="ssh -o BatchMode=yes -J nuc13 -p 2222 -i ${qnap_key} -o IdentitiesOnly=yes"
+      QNAP_SSH_TARGET="iyou@192.168.1.2"
+      QNAP_SSH_LABEL="iyou@192.168.1.2 via ProxyJump nuc13 (192.168.1.2:2222)"
+      QNAP_GIT_TARGET="ssh://iyou@192.168.1.2:2222/share/homes/iyou/repos/iyou_home.git"
+      QNAP_SSH_RESOLVED="ok:${host}"
+      return 0
+    fi
+
+    if ssh -q -o BatchMode=yes -o ConnectTimeout=4 \
+        -J k3s -p 2222 -i "$qnap_key" -o IdentitiesOnly=yes \
+        iyou@192.168.1.2 true 2>/dev/null; then
+      printf '  └─ Direct Tailnet qnap unreachable; falling back to ProxyJump k3s (192.168.1.2:2222)\n'
+      QNAP_SSH_CMD=(ssh -o BatchMode=yes -J k3s -p 2222 -i "$qnap_key" -o IdentitiesOnly=yes iyou@192.168.1.2)
+      QNAP_SCP_CMD=(scp -o BatchMode=yes -J k3s -P 2222 -i "$qnap_key" -o IdentitiesOnly=yes)
+      QNAP_RSYNC_RSH="ssh -o BatchMode=yes -J k3s -p 2222 -i ${qnap_key} -o IdentitiesOnly=yes"
+      QNAP_SSH_TARGET="iyou@192.168.1.2"
+      QNAP_SSH_LABEL="iyou@192.168.1.2 via ProxyJump k3s (192.168.1.2:2222)"
+      QNAP_GIT_TARGET="ssh://iyou@192.168.1.2:2222/share/homes/iyou/repos/iyou_home.git"
+      QNAP_SSH_RESOLVED="ok:${host}"
+      return 0
+    fi
+  fi
+
+  QNAP_SSH_RESOLVED="fail:${host}"
+  return 1
+}
 
 # Locate iyou_idp repository directory
 find_idp_dir() {
@@ -1258,9 +1390,9 @@ printf "__IPFS_PINNED__%s\n" "$PINNED"
 '
 
   local ipfs_out=""
-  if ssh -o BatchMode=yes -o ConnectTimeout=5 dc13 'export PATH="$PATH:/usr/local/bin"; command -v ipfs' >/dev/null 2>&1; then
-    log "Importing payload to IPFS via runner dc13 (adds + pins)..."
-    ipfs_out="$(tar "${ipfs_tar_flags[@]}" -czf - -C "$RELEASE_DIR" . | ssh -o BatchMode=yes dc13 "sh -c '$ipfs_import'")"
+  if resolve_dc13_ssh && "${DC13_SSH_CMD[@]}" 'export PATH="$PATH:/usr/local/bin"; command -v ipfs' >/dev/null 2>&1; then
+    log "Importing payload to IPFS via runner ${DC13_SSH_LABEL} (adds + pins)..."
+    ipfs_out="$(tar "${ipfs_tar_flags[@]}" -czf - -C "$RELEASE_DIR" . | "${DC13_SSH_CMD[@]}" "sh -c '$ipfs_import'")"
   elif command -v ipfs >/dev/null 2>&1; then
     log "Importing payload to local IPFS node (adds + pins)..."
     ipfs_out="$(tar "${ipfs_tar_flags[@]}" -czf - -C "$RELEASE_DIR" . | sh -c "$ipfs_import")"
@@ -1438,15 +1570,15 @@ seed_qnap_torrent() {
     return 0
   fi
 
-  # Check SSH connectivity to QNAP in batch mode with short timeout
-  if ! ssh -q -o ConnectTimeout=3 -o BatchMode=yes "$SEED_HOST" exit 2>/dev/null; then
-    warn "Cannot connect via SSH to '$SEED_HOST' (BatchMode failed or host unreachable)."
+  # Check SSH connectivity to QNAP (direct Tailnet with automatic LAN/ProxyJump fallback)
+  if ! resolve_qnap_ssh "$SEED_HOST"; then
+    warn "Cannot connect via SSH to '$SEED_HOST' (BatchMode failed across direct and ProxyJump fallbacks)."
     warn "Skipping QNAP seeding. To debug: ssh $SEED_HOST"
     SEED_STATUS="skipped (SSH to $SEED_HOST unreachable)"
     return 0
   fi
 
-  log "Connected to $SEED_HOST via SSH. Detecting active torrent client and directories..."
+  log "Connected to ${QNAP_SSH_LABEL} via SSH. Detecting active torrent client and directories..."
 
   # Run remote client detection on QNAP
   local detect_script='
@@ -1543,7 +1675,7 @@ echo "TR_REMOTE=$TR_REMOTE"
 '
 
   local detect_output
-  detect_output="$(ssh "$SEED_HOST" "sh -s" <<< "$detect_script")"
+  detect_output="$("${QNAP_SSH_CMD[@]}" "sh -s" <<< "$detect_script")"
 
   local remote_engine="" remote_data_dir="" remote_watch_dir="" remote_tr_remote=""
   while IFS='=' read -r k v; do
@@ -1556,7 +1688,7 @@ echo "TR_REMOTE=$TR_REMOTE"
   done <<< "$detect_output"
 
   log "QNAP Torrent Client Resolution:"
-  printf '  Target Host       : %s\n' "$SEED_HOST"
+  printf '  Target Host       : %s\n' "$QNAP_SSH_LABEL"
   printf '  Engine            : %s\n' "${remote_engine:-generic / watch-folder}"
   printf '  Data Directory    : %s\n' "$remote_data_dir"
   printf '  Watch Directory   : %s\n' "$remote_watch_dir"
@@ -1565,7 +1697,7 @@ echo "TR_REMOTE=$TR_REMOTE"
   local target_payload_dir="$remote_data_dir/iyou_home_${VERSION}"
   local target_symlink_dir="$remote_data_dir/iyou-home_${VERSION}"
 
-  ssh "$SEED_HOST" "mkdir -p '$target_payload_dir' '$remote_watch_dir'"
+  "${QNAP_SSH_CMD[@]}" "mkdir -p '$target_payload_dir' '$remote_watch_dir'"
 
   local payload_human="" payload_bytes=""
   if command -v du >/dev/null 2>&1; then
@@ -1575,11 +1707,11 @@ echo "TR_REMOTE=$TR_REMOTE"
     payload_bytes="$(find "$RELEASE_DIR" -type f -exec stat -f%z {} + 2>/dev/null | awk '{s+=$1} END {print s}' || true)"
   fi
 
-  log "Syncing release payload to ${SEED_HOST}:${target_payload_dir} (Payload size: ${payload_human:-~116MB})..."
+  log "Syncing release payload to ${QNAP_SSH_LABEL}:${target_payload_dir} (Payload size: ${payload_human:-~116MB})..."
 
   local sync_success=0
   if command -v rsync >/dev/null 2>&1; then
-    if rsync -avP --delete "$RELEASE_DIR/" "$SEED_HOST:$target_payload_dir/"; then
+    if rsync -avP --delete -e "$QNAP_RSYNC_RSH" "$RELEASE_DIR/" "${QNAP_SSH_TARGET}:$target_payload_dir/"; then
       sync_success=1
     else
       warn "rsync failed, falling back to scp..."
@@ -1587,22 +1719,22 @@ echo "TR_REMOTE=$TR_REMOTE"
   fi
 
   if [[ "$sync_success" != "1" ]]; then
-    if scp -r "$RELEASE_DIR/"* "$SEED_HOST:$target_payload_dir/"; then
+    if "${QNAP_SCP_CMD[@]}" -r "$RELEASE_DIR/"* "${QNAP_SSH_TARGET}:$target_payload_dir/"; then
       sync_success=1
     else
-      warn "Failed to transfer payload to $SEED_HOST:$target_payload_dir"
-      SEED_STATUS="failed (transfer failed to $SEED_HOST)"
+      warn "Failed to transfer payload to ${QNAP_SSH_LABEL}:$target_payload_dir"
+      SEED_STATUS="failed (transfer failed to ${QNAP_SSH_LABEL})"
       return 0
     fi
   fi
 
   # Ensure symlink iyou-home_${VERSION} -> iyou_home_${VERSION} for torrent client match
-  ssh "$SEED_HOST" "ln -sfn '$target_payload_dir' '$target_symlink_dir'"
+  "${QNAP_SSH_CMD[@]}" "ln -sfn '$target_payload_dir' '$target_symlink_dir'"
   log "[OK] Verified data symlink: ${target_symlink_dir} -> ${target_payload_dir}"
 
   # Stage .torrent into watch directory if distinct
   if [[ "$remote_watch_dir" != "$target_payload_dir" && "$remote_watch_dir" != "$remote_data_dir" ]]; then
-    ssh "$SEED_HOST" "cp '$target_payload_dir/iyou-home_${VERSION}.torrent' '$remote_watch_dir/' 2>/dev/null || true"
+    "${QNAP_SSH_CMD[@]}" "cp '$target_payload_dir/iyou-home_${VERSION}.torrent' '$remote_watch_dir/' 2>/dev/null || true"
     log "[OK] Staged .torrent into watch directory: $remote_watch_dir/iyou-home_${VERSION}.torrent"
   fi
 
@@ -1613,7 +1745,7 @@ echo "TR_REMOTE=$TR_REMOTE"
     log "Registering and verifying torrent in Transmission via ${tr_bin}..."
 
     local activation_output
-    activation_output="$(ssh "$SEED_HOST" "sh -s -- '$tr_bin' '$remote_data_dir' '$target_payload_dir' '$target_payload_dir/iyou-home_${VERSION}.torrent' '$VERSION' '${BTIH:-}'" << 'EOF'
+    activation_output="$("${QNAP_SSH_CMD[@]}" "sh -s -- '$tr_bin' '$remote_data_dir' '$target_payload_dir' '$target_payload_dir/iyou-home_${VERSION}.torrent' '$VERSION' '${BTIH:-}'" << 'EOF'
 export PATH="/opt/bin:/opt/sbin:/usr/local/bin:/usr/bin:/bin:$PATH"
 TR_BIN="$1"
 DATA_DIR="$2"
@@ -1740,6 +1872,7 @@ for arg in "$@"; do
     --skip-mac) SKIP_MAC=1 ;;
     --skip-linux) SKIP_LINUX=1 ;;
     --skip-windows) SKIP_WINDOWS=1 ;;
+    --mac-only) SKIP_LINUX=1; SKIP_WINDOWS=1 ;;
     --skip-upload) SKIP_UPLOAD=1 ;;
     --idp-path) prev="--idp-path" ;;
     --idp-path=*) IDP_PATH="${arg#*=}" ;;
@@ -1758,7 +1891,7 @@ for arg in "$@"; do
     continue
   fi
   case "$arg" in
-    --no-seed|--skip-seed|--seed-qnap|--seed|--dry-run|--no-wait-windows|--sync-windows|--patch-idp|--package-only|--skip-build|--skip-bump|--skip-mac|--skip-linux|--skip-windows|--skip-upload)
+    --no-seed|--skip-seed|--seed-qnap|--seed|--dry-run|--no-wait-windows|--sync-windows|--patch-idp|--package-only|--skip-build|--skip-bump|--skip-mac|--skip-linux|--skip-windows|--mac-only|--skip-upload)
       continue
       ;;
     --idp-path)
@@ -1794,6 +1927,7 @@ if [[ "${BUMP_ARG}" == "--help" || "${BUMP_ARG}" == "-h" ]]; then
   echo "  --patch-idp    Synchronize fallback tag, checksums, IPFS CID & magnet in iyou_idp"
   echo "  --no-wait-windows  Dispatch Windows build without blocking on completion"
   echo "  --no-seed      Skip rsync to the seed box and transmission registration"
+  echo "  --mac-only     Build macOS only (sets SKIP_LINUX=1 and SKIP_WINDOWS=1; skips dc13)"
   echo "  --idp-path DIR Explicit path to iyou_idp repository"
   echo ""
   echo "Environment variables:"
@@ -1847,82 +1981,39 @@ REPO="Code-Barn/iyou_home"
 RELEASE_DIR=""
 mkdir -p "$ROOT/release-artifacts"
 
-# ---------------------------------------------------------------- version bump
+# Validate bump / mode argument before running pre-flight or mutating files
+WILL_BUMP=0
 case "$BUMP_ARG" in
   current|none|0|--current|--skip-bump)
-    log "Releasing currently committed version without bumping"
     ;;
   --package-only|--skip-build)
-    log "Package-only mode: no version bump and no rebuilds — staging existing bundles"
     PACKAGE_ONLY=1
     ;;
   --sync-windows)
-    log "Windows synchronization mode: fetching fresh Windows binary from GitHub CI"
     SYNC_WINDOWS_ONLY=1
     ;;
   --patch-idp)
-    log "IdP patch mode: synchronizing fallback tag, IPFS CID, and checksums in iyou_idp"
     PATCH_IDP_ONLY=1
     ;;
   patch|minor|major|[0-9]*)
-    if [[ "${DRY_RUN:-0}" == "1" ]]; then
-      log "[DRY-RUN] Skipping version bump commit."
-    else
-      log "Bumping version ($BUMP_ARG)..."
-      [[ -z "$(git status --porcelain)" ]] || fail "git working tree is dirty; commit or stash before bumping version"
-
-      CURRENT_VERSION="$(node -p "require('./package.json').version")"
-      log "Current version: ${CURRENT_VERSION}"
-
-      # 1. Update package.json & package-lock.json
-      npm version "$BUMP_ARG" --no-git-tag-version >/dev/null
-      NEW_VERSION="$(node -p "require('./package.json').version")"
-      [[ "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "non-SemVer version '$NEW_VERSION' produced by npm version"
-      log "New version: ${NEW_VERSION}"
-
-      # 2. Update src-tauri/tauri.conf.json
-      node -e '
-        const fs = require("fs");
-        const p = "src-tauri/tauri.conf.json";
-        const conf = JSON.parse(fs.readFileSync(p, "utf8"));
-        conf.version = process.argv[1];
-        fs.writeFileSync(p, JSON.stringify(conf, null, 4) + "\n");
-      ' "$NEW_VERSION"
-
-      # 3. Update src-tauri/Cargo.toml
-      node -e '
-        const fs = require("fs");
-        const p = "src-tauri/Cargo.toml";
-        let content = fs.readFileSync(p, "utf8");
-        content = content.replace(/(\[package\][\s\S]*?version\s*=\s*")[^"]+(")/, `$1${process.argv[1]}$2`);
-        fs.writeFileSync(p, content);
-      ' "$NEW_VERSION"
-
-      # 4. Update src-tauri/Cargo.lock
-      # Use metadata generation to cleanly sync Cargo.lock without redundant dev profile compilation
-      cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 >/dev/null 2>&1 || cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
-
-      # 5. Commit the 5 manifests
-      git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
-      git commit -m "chore(release): bump version to v${NEW_VERSION}"
-      log "Committed version bump to v${NEW_VERSION}"
-    fi
+    WILL_BUMP=1
     ;;
   *)
     fail "unrecognized bump argument '$BUMP_ARG' (expected: patch, minor, major, explicit X.Y.Z, current, or flag)"
     ;;
 esac
 
-# ---------------------------------------------------------------- pre-flight
+# ---------------------------------------------------------------- pre-flight (before any version bump)
 log "Pre-flight checks"
 
-VERSION="$(node -p "require('./package.json').version")"
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "non-SemVer version '$VERSION' in package.json"
-log "Version: ${VERSION} (tag v${VERSION})"
+git rev-parse --git-dir >/dev/null
+command -v gh >/dev/null || fail "gh CLI not found"
+gh auth status >/dev/null 2>&1 || fail "gh not authenticated"
+command -v node >/dev/null || fail "node not found"
 
-RELEASE_DIR="$ROOT/release-artifacts/iyou_home_${VERSION}"
-mkdir -p "$RELEASE_DIR"
-log "Release payload dir: ${RELEASE_DIR}"
+CURRENT_VERSION="$(node -p "require('./package.json').version")"
+[[ "$CURRENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "non-SemVer version '$CURRENT_VERSION' in package.json"
+log "Current version: ${CURRENT_VERSION} (remote: ${REMOTE} -> ${REPO})"
 
 if [[ "${DRY_RUN:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
   [[ -z "$(git status --porcelain)" ]] || fail "git working tree is dirty; commit or stash before releasing"
@@ -1930,22 +2021,23 @@ if [[ "${DRY_RUN:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS
   if [[ "$CURRENT_BRANCH" != "main" && "${ALLOW_NON_MAIN:-0}" != "1" ]]; then
     fail "Releases must be built and published from 'main' (current branch: '${CURRENT_BRANCH:-detached}'). Merge '$CURRENT_BRANCH' into 'main' before releasing, or pass ALLOW_NON_MAIN=1 to override."
   fi
-fi
-git rev-parse --git-dir >/dev/null
-
-command -v gh >/dev/null || fail "gh CLI not found"
-gh auth status >/dev/null 2>&1 || fail "gh not authenticated"
-command -v node >/dev/null || fail "node not found"
-
-if [[ "${DRY_RUN:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
   command -v cargo >/dev/null || fail "cargo not found"
-  if [[ "${SKIP_LINUX:-0}" != "1" && "${PACKAGE_ONLY:-0}" != "1" ]]; then
-    ssh -o BatchMode=yes -o ConnectTimeout=15 dc13 "true" || fail "ssh dc13 unreachable"
+fi
+
+# Verify dc13 SSH transport (with automatic ProxyJump k3s fallback) BEFORE mutating manifests
+if [[ "${SKIP_LINUX:-0}" != "1" && "${PACKAGE_ONLY:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
+  log "Checking Linux builder reachability (dc13)..."
+  if resolve_dc13_ssh; then
+    log "Linux builder reachable: ${DC13_SSH_LABEL}"
+  elif [[ "${DRY_RUN:-0}" == "1" ]]; then
+    warn "[DRY-RUN] dc13 unreachable (tried direct dc13 and ProxyJump k3s -> 192.168.1.8:2222). Use --mac-only if dc13 is down for maintenance."
+  else
+    fail "ssh dc13 unreachable (tried direct dc13 and ProxyJump k3s -> 192.168.1.8:2222). Pass --mac-only or SKIP_LINUX=1 to release macOS only."
   fi
 fi
 
-# Verify libs/did_rust submodule pin is pushed to GitHub so Windows CI checkout does not fail
-if [[ "${DRY_RUN:-0}" != "1" && "${SKIP_UPLOAD:-0}" != "1" && "${SKIP_WINDOWS:-0}" != "1" ]]; then
+# Verify libs/did_rust submodule pin is pushed to GitHub BEFORE bumping so Windows CI checkout does not fail
+if [[ "${DRY_RUN:-0}" != "1" && "${SKIP_UPLOAD:-0}" != "1" && "${SKIP_WINDOWS:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
   DID_PIN="$(git rev-parse HEAD:libs/did_rust 2>/dev/null || true)"
   if [[ -n "$DID_PIN" ]]; then
     log "Checking libs/did_rust submodule pin reachability on GitHub ($DID_PIN)..."
@@ -1956,6 +2048,74 @@ if [[ "${DRY_RUN:-0}" != "1" && "${SKIP_UPLOAD:-0}" != "1" && "${SKIP_WINDOWS:-0
     log "libs/did_rust submodule pin is verified on GitHub."
   fi
 fi
+
+# ---------------------------------------------------------------- version bump
+if [[ "$WILL_BUMP" == "1" ]]; then
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    log "[DRY-RUN] Skipping version bump commit."
+  else
+    log "Bumping version ($BUMP_ARG)..."
+    [[ -z "$(git status --porcelain)" ]] || fail "git working tree is dirty; commit or stash before bumping version"
+
+    # 1. Update package.json & package-lock.json
+    npm version "$BUMP_ARG" --no-git-tag-version >/dev/null
+    NEW_VERSION="$(node -p "require('./package.json').version")"
+    [[ "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "non-SemVer version '$NEW_VERSION' produced by npm version"
+    log "New version: ${NEW_VERSION}"
+
+    # 2. Update src-tauri/tauri.conf.json
+    node -e '
+      const fs = require("fs");
+      const p = "src-tauri/tauri.conf.json";
+      const conf = JSON.parse(fs.readFileSync(p, "utf8"));
+      conf.version = process.argv[1];
+      fs.writeFileSync(p, JSON.stringify(conf, null, 4) + "\n");
+    ' "$NEW_VERSION"
+
+    # 3. Update src-tauri/Cargo.toml
+    node -e '
+      const fs = require("fs");
+      const p = "src-tauri/Cargo.toml";
+      let content = fs.readFileSync(p, "utf8");
+      content = content.replace(/(\[package\][\s\S]*?version\s*=\s*")[^"]+(")/, `$1${process.argv[1]}$2`);
+      fs.writeFileSync(p, content);
+    ' "$NEW_VERSION"
+
+    # 4. Update src-tauri/Cargo.lock
+    # Use metadata generation to cleanly sync Cargo.lock without redundant dev profile compilation
+    cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 >/dev/null 2>&1 || cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
+
+    # 5. Commit the 5 manifests
+    git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+    git commit -m "chore(release): bump version to v${NEW_VERSION}"
+    log "Committed version bump to v${NEW_VERSION}"
+  fi
+else
+  case "$BUMP_ARG" in
+    current|none|0|--current|--skip-bump)
+      log "Releasing currently committed version without bumping"
+      ;;
+    --package-only|--skip-build)
+      log "Package-only mode: no version bump and no rebuilds — staging existing bundles"
+      ;;
+    --sync-windows)
+      log "Windows synchronization mode: fetching fresh Windows binary from GitHub CI"
+      ;;
+    --patch-idp)
+      log "IdP patch mode: synchronizing fallback tag, IPFS CID, and checksums in iyou_idp"
+      ;;
+  esac
+fi
+
+VERSION="$(node -p "require('./package.json').version")"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "non-SemVer version '$VERSION' in package.json"
+log "Target release version: ${VERSION} (tag v${VERSION})"
+
+RELEASE_DIR="$ROOT/release-artifacts/iyou_home_${VERSION}"
+if [[ "${DRY_RUN:-0}" != "1" ]]; then
+  mkdir -p "$RELEASE_DIR"
+fi
+log "Release payload dir: ${RELEASE_DIR}"
 
 # If user invoked specifically with --patch-idp
 if [[ "${PATCH_IDP_ONLY:-0}" == "1" ]]; then
@@ -1979,10 +2139,10 @@ if [[ "${DRY_RUN:-0}" == "1" ]]; then
   log "DRY RUN MODE: Evaluating alignment, Windows status, checksums, and modal updates"
   check_remote_windows_status
   auto_patch_idp
-  if ssh -q -o ConnectTimeout=3 -o BatchMode=yes "$SEED_HOST" exit 2>/dev/null; then
-    log "[DRY-RUN] SSH to $SEED_HOST succeeded. QNAP seeding would be active."
+  if resolve_qnap_ssh "$SEED_HOST"; then
+    log "[DRY-RUN] SSH to ${QNAP_SSH_LABEL} succeeded. QNAP seeding would be active."
   else
-    warn "[DRY-RUN] SSH to $SEED_HOST unreachable in BatchMode."
+    warn "[DRY-RUN] SSH to $SEED_HOST unreachable in BatchMode (tried direct and ProxyJump fallbacks)."
   fi
   print_release_summary
   log "Dry run complete. No mutations performed."
@@ -2039,7 +2199,7 @@ if [[ "${SKIP_LINUX:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" ]]; then
   if [[ "${PACKAGE_ONLY:-0}" == "1" ]]; then
     log "Package-only: skipping dc13 Linux build; keeping any previously staged .deb/.AppImage"
   else
-    log "Building Linux bundles on dc13 (streaming repository, clean build)"
+    log "Building Linux bundles on ${DC13_SSH_LABEL} (streaming repository, clean build)"
 
     tar_flags=(--exclude='.git' --exclude='node_modules' --exclude='src-tauri/target' --exclude='dist')
     if tar --version 2>/dev/null | head -n1 | grep -qi bsdtar; then
@@ -2048,12 +2208,12 @@ if [[ "${SKIP_LINUX:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" ]]; then
 
     remote_cmd='set -euo pipefail; export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games"; mkdir -p "$HOME/build-cache/target"; export CARGO_TARGET_DIR="$HOME/build-cache/target"; rm -rf ~/build-runner; mkdir -p ~/build-runner; tar -xzf - -C ~/build-runner; cd ~/build-runner; ln -sfn "$HOME/build-cache/target" src-tauri/target; npm ci; npm run tauri build; ls -1 "$CARGO_TARGET_DIR/release/bundle/deb/"*.deb "$CARGO_TARGET_DIR/release/bundle/appimage/"*.AppImage'
 
-    tar "${tar_flags[@]}" -czf - -C "$ROOT" . | ssh -o BatchMode=yes dc13 "$remote_cmd"
+    tar "${tar_flags[@]}" -czf - -C "$ROOT" . | "${DC13_SSH_CMD[@]}" "$remote_cmd"
 
     mkdir -p "$RELEASE_DIR"
-    scp "dc13:~/build-cache/target/release/bundle/deb/"*.deb "$RELEASE_DIR/" 2>/dev/null || scp "dc13:~/build-runner/src-tauri/target/release/bundle/deb/"*.deb "$RELEASE_DIR/"
-    scp "dc13:~/build-cache/target/release/bundle/appimage/"*.AppImage "$RELEASE_DIR/" 2>/dev/null || scp "dc13:~/build-runner/src-tauri/target/release/bundle/appimage/"*.AppImage "$RELEASE_DIR/"
-    scp "dc13:~/build-cache/target/release/bundle/rpm/"*.rpm "$RELEASE_DIR/" 2>/dev/null || scp "dc13:~/build-runner/src-tauri/target/release/bundle/rpm/"*.rpm "$RELEASE_DIR/" 2>/dev/null || true
+    dc13_fetch "~/build-cache/target/release/bundle/deb/*.deb" "$RELEASE_DIR" 2>/dev/null || dc13_fetch "~/build-runner/src-tauri/target/release/bundle/deb/*.deb" "$RELEASE_DIR"
+    dc13_fetch "~/build-cache/target/release/bundle/appimage/*.AppImage" "$RELEASE_DIR" 2>/dev/null || dc13_fetch "~/build-runner/src-tauri/target/release/bundle/appimage/*.AppImage" "$RELEASE_DIR"
+    dc13_fetch "~/build-cache/target/release/bundle/rpm/*.rpm" "$RELEASE_DIR" 2>/dev/null || dc13_fetch "~/build-runner/src-tauri/target/release/bundle/rpm/*.rpm" "$RELEASE_DIR" 2>/dev/null || true
 
     log "Linux bundles staged: .deb, .AppImage (+ .rpm)"
   fi
@@ -2081,10 +2241,9 @@ if [[ "${SKIP_UPLOAD:-0}" != "1" ]]; then
   git push "$REMOTE" "refs/tags/v${VERSION}:refs/tags/v${VERSION}" || log "tag already present on remote"
 
   # Best-effort mirror push to QNAP backup repository (non-fatal, avoids offline mirror blockers)
-  qnap_target="ssh://iyou@qnap:/share/homes/iyou/repos/iyou_home.git"
-  if ssh -o BatchMode=yes -o ConnectTimeout=3 qnap true >/dev/null 2>&1; then
-    log "Mirroring release commit and tag to QNAP backup repository..."
-    git push --quiet "$qnap_target" HEAD "refs/tags/v${VERSION}:refs/tags/v${VERSION}" 2>/dev/null || \
+  if resolve_qnap_ssh qnap; then
+    log "Mirroring release commit and tag to QNAP backup repository (${QNAP_SSH_LABEL})..."
+    GIT_SSH_COMMAND="$QNAP_RSYNC_RSH" git push --quiet "$QNAP_GIT_TARGET" HEAD "refs/tags/v${VERSION}:refs/tags/v${VERSION}" 2>/dev/null || \
       warn "Failed to mirror release to QNAP backup repo; continuing release."
   else
     log "QNAP host unreachable via SSH; skipping backup mirror push."
