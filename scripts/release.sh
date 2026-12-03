@@ -26,20 +26,27 @@
 #   ./scripts/release.sh --dry-run # test/evaluate commit alignment & preview modal updates
 #   ./scripts/release.sh --sync-windows # download & verify Windows binary from GitHub CI,
 #                                  # regenerate checksums/torrent, upload, and seed
+#   ./scripts/release.sh --sync-linux   # download & verify Linux bundles from dc13 GitHub CI,
+#                                  # regenerate checksums/torrent, upload, and seed
+#   ./scripts/release.sh --ci-linux     # build Linux on self-hosted dc13 GitHub Actions runner (default)
+#   ./scripts/release.sh --local-linux  # fallback: build Linux by streaming source over SSH to dc13
 #   ./scripts/release.sh --seed-qnap # seed release payload to QNAP NAS via SSH
 #   ./scripts/release.sh --patch-idp    # synchronize fallback tag, checksums, IPFS CID & magnet in iyou_idp
 #   ./scripts/release.sh --no-wait-windows # trigger/skip waiting for Windows CI
+#   ./scripts/release.sh --no-wait-linux   # trigger/skip waiting for Linux CI
 #   ./scripts/release.sh --no-seed # skip seed-box rsync + transmission registration
 #   ./scripts/release.sh --mac-only # build/publish macOS only (sets SKIP_LINUX=1 SKIP_WINDOWS=1)
 #
 # Idempotent: safe to re-run when a release tag already exists (it will
-# re-upload and clobber assets). Requires: gh CLI (authenticated), ssh dc13
-# (runner reachable), node/npm, and the Tauri toolchain on the local machine.
+# re-upload and clobber assets). Requires: gh CLI (authenticated), node/npm,
+# and the Tauri toolchain on the local machine (plus ssh dc13 if using --local-linux).
 #
 # Env overrides:
 #   BUMP=patch|minor|major|current|X.Y.Z (alternative to CLI argument)
 #   SKIP_MAC=1      skip the local macOS build
-#   SKIP_LINUX=1    skip the remote dc13 Linux build
+#   SKIP_LINUX=1    skip Linux builds (both GitHub Actions dc13 CI and SSH)
+#   LOCAL_LINUX=1   build Linux via SSH streaming to dc13 instead of build-linux.yml CI
+#   NO_WAIT_LINUX=1 dispatch/trigger Linux CI asynchronously without blocking/waiting
 #   SKIP_WINDOWS=1  skip the Windows NSIS GitHub Actions build dispatch / sync
 #   SKIP_UPLOAD=1   skip tagging + GitHub release publish (staging only)
 #   ALLOW_NON_MAIN=1 permit release build from branches other than main
@@ -1124,6 +1131,245 @@ print(f"{run_id}|{run_status}|{run_conclusion}|{1 if run_matches else 0}")
   log "Updated local Windows cache at $ROOT/release-artifacts/windows/$win_exe_name"
 }
 
+# Inspect and evaluate remote Linux CI runs (self-hosted dc13) and release status
+check_remote_linux_status() {
+  local target_tag="v${VERSION}"
+  local head_commit
+  head_commit="$(git rev-parse HEAD 2>/dev/null || true)"
+  local tag_commit
+  tag_commit="$(git rev-parse -q --verify "refs/tags/${target_tag}^{commit}" 2>/dev/null || git rev-parse -q --verify "${target_tag}^{commit}" 2>/dev/null || true)"
+
+  log "Linux CI Alignment Check (Target: ${target_tag}, Workflow: build-linux.yml on dc13)"
+  printf '  Local HEAD commit  : %s\n' "${head_commit}"
+  printf '  Target Tag commit  : %s\n' "${tag_commit:-[tag not present locally]}"
+
+  local release_json
+  release_json="$(gh release view "$target_tag" --repo "$REPO" --json tagName,targetCommitish,assets 2>/dev/null || true)"
+  local rel_deb_digest="" rel_app_digest="" rel_rpm_present="no"
+  if [[ -n "$release_json" ]]; then
+    local linux_remote
+    linux_remote="$($PYTHON_BIN -c '
+import sys, json
+data = json.loads(sys.argv[1])
+deb = app = ""
+rpm = "no"
+for a in data.get("assets", []):
+    name = a.get("name", "")
+    digest = a.get("digest", "")
+    if digest.startswith("sha256:"):
+        digest = digest[7:]
+    if name.endswith(".deb"):
+        deb = digest or "present"
+    elif name.endswith(".AppImage"):
+        app = digest or "present"
+    elif name.endswith(".rpm"):
+        rpm = "yes"
+print(f"{deb}|{app}|{rpm}")
+' "$release_json" 2>/dev/null || echo "||no")"
+    IFS='|' read -r rel_deb_digest rel_app_digest rel_rpm_present <<< "$linux_remote"
+    printf '  Remote Release     : Present (Tag: %s)\n' "$target_tag"
+    printf '  Remote Linux .deb  : %s\n' "${rel_deb_digest:-Missing from release assets}"
+    printf '  Remote AppImage    : %s\n' "${rel_app_digest:-Missing from release assets}"
+    printf '  Remote Linux .rpm  : %s\n' "$rel_rpm_present"
+  else
+    printf '  Remote Release     : Tag %s not created yet on GitHub\n' "$target_tag"
+  fi
+
+  local runs_json
+  runs_json="$(gh run list --workflow build-linux.yml --repo "$REPO" -L 10 --json databaseId,headSha,event,headBranch,status,conclusion,createdAt,url 2>/dev/null || echo "[]")"
+
+  $PYTHON_BIN - "$runs_json" "$target_tag" "${tag_commit:-}" "$head_commit" << 'PYEOF'
+import sys, json
+
+runs = json.loads(sys.argv[1])
+target_tag = sys.argv[2]
+tag_commit = sys.argv[3]
+head_commit = sys.argv[4]
+
+print(f"\n  GitHub Actions Workflow: build-linux.yml (Recent Runs: {len(runs)})")
+matched_run = None
+for r in runs:
+    branch = r.get("headBranch") or ""
+    sha = r.get("headSha") or ""
+    match_tag = (branch == target_tag)
+    match_tag_sha = bool(tag_commit and sha.startswith(tag_commit))
+    match_head_sha = bool(head_commit and sha.startswith(head_commit))
+    if (match_tag or match_tag_sha or match_head_sha) and not matched_run:
+        matched_run = r
+    star = "*" if (matched_run and matched_run["databaseId"] == r["databaseId"]) else " "
+    print(f"  {star} Run {r['databaseId']}: event={r.get('event')} branch={branch} status={r.get('status')} conclusion={r.get('conclusion')} commit={sha[:7]} (match_tag={match_tag}, match_tag_sha={match_tag_sha}, match_head_sha={match_head_sha})")
+
+if matched_run:
+    sha = matched_run.get("headSha", "")[:7]
+    print(f"\n  [ALIGNMENT] Active Linux Run ID: {matched_run['databaseId']}")
+    print(f"              Status={matched_run.get('status')} Conclusion={matched_run.get('conclusion')} Commit={sha}")
+    if matched_run.get("status") == "completed" and matched_run.get("conclusion") == "success":
+        print("              [OK] Remote Linux bundles match target tag/commit.")
+    elif matched_run.get("status") in ("in_progress", "queued"):
+        print("              [WAIT] Linux bundles are CURRENTLY COMPILING on self-hosted dc13 runner.")
+    else:
+        print(f"              [WARN] Linux build concluded with: {matched_run.get('conclusion')}")
+else:
+    print(f"\n  [ALIGNMENT] No build-linux.yml run found yet for tag '{target_tag}' or commit '{head_commit[:7]}'.")
+PYEOF
+}
+
+# Synchronize Linux .deb / .AppImage / .rpm bundles from self-hosted dc13 GitHub Actions runner
+sync_linux_bundles() {
+  log "Synchronizing Linux bundles from self-hosted dc13 GitHub Actions runner (build-linux.yml)"
+
+  check_remote_linux_status
+
+  local target_tag="v${VERSION}"
+  local head_commit
+  head_commit="$(git rev-parse HEAD 2>/dev/null || true)"
+  local tag_commit
+  tag_commit="$(git rev-parse -q --verify "refs/tags/${target_tag}^{commit}" 2>/dev/null || git rev-parse -q --verify "${target_tag}^{commit}" 2>/dev/null || true)"
+
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    log "[DRY-RUN] Skipping remote Linux workflow dispatch and asset download."
+    return 0
+  fi
+
+  local release_json
+  release_json="$(gh release view "$target_tag" --repo "$REPO" --json tagName,targetCommitish,assets 2>/dev/null || true)"
+  local has_remote_deb=0 has_remote_app=0
+  if [[ -n "$release_json" ]]; then
+    echo "$release_json" | grep -q "_amd64\.deb" && has_remote_deb=1 || true
+    echo "$release_json" | grep -q "_amd64\.AppImage" && has_remote_app=1 || true
+  fi
+
+  local eval_linux_run
+  eval_linux_run() {
+    local rjson
+    rjson="$(gh run list --workflow build-linux.yml --repo "$REPO" -L 10 --json databaseId,headSha,event,headBranch,status,conclusion,createdAt 2>/dev/null || echo "[]")"
+    $PYTHON_BIN -c '
+import sys, json
+runs = json.loads(sys.argv[1])
+target_tag = sys.argv[2]
+tag_commit = sys.argv[3]
+head_commit = sys.argv[4]
+run_id = run_status = run_conclusion = ""
+run_matches = False
+for r in runs:
+    branch = r.get("headBranch") or ""
+    sha = r.get("headSha") or ""
+    if branch == target_tag or (tag_commit and sha.startswith(tag_commit)) or (head_commit and sha.startswith(head_commit)):
+        run_id = str(r.get("databaseId"))
+        run_status = r.get("status") or ""
+        run_conclusion = r.get("conclusion") or ""
+        run_matches = True
+        break
+print(f"{run_id}|{run_status}|{run_conclusion}|{1 if run_matches else 0}")
+' "$rjson" "$target_tag" "${tag_commit:-}" "$head_commit" 2>/dev/null || echo "|||0"
+  }
+
+  local run_id="" run_status="" run_conclusion="" run_matches="0"
+  IFS='|' read -r run_id run_status run_conclusion run_matches <<< "$(eval_linux_run)"
+
+  # Give GitHub a few seconds to register the tag-push-triggered build-linux.yml run
+  if [[ "$run_matches" != "1" && "${SKIP_UPLOAD:-0}" != "1" ]]; then
+    log "Waiting briefly for tag-triggered build-linux.yml run on dc13..."
+    for _ in {1..5}; do
+      sleep 3
+      IFS='|' read -r run_id run_status run_conclusion run_matches <<< "$(eval_linux_run)"
+      if [[ "$run_matches" == "1" ]]; then
+        break
+      fi
+    done
+  fi
+
+  if [[ "$has_remote_deb" == "1" && "$has_remote_app" == "1" && "$run_matches" == "1" && "$run_status" == "completed" && "$run_conclusion" == "success" ]]; then
+    log "[OK] Verified Linux .deb and .AppImage are already attached to release '${target_tag}'."
+  elif [[ "$run_status" == "in_progress" || "$run_status" == "queued" ]]; then
+    if [[ "${NO_WAIT_LINUX:-0}" == "1" ]]; then
+      warn "NO_WAIT_LINUX=1 — Linux build $run_id is currently $run_status on dc13. Proceeding without waiting."
+      return 0
+    else
+      log "Awaiting in-progress Linux build on dc13 runner (Run ID: $run_id)..."
+      gh run watch "$run_id" --repo "$REPO" --exit-status || fail "GitHub Actions Linux build (Run ID: $run_id) failed! Re-run with --local-linux to fall back to SSH streaming."
+      log "[OK] Linux CI build finished successfully on dc13."
+    fi
+  else
+    if [[ "${SKIP_UPLOAD:-0}" == "1" && -z "$release_json" ]]; then
+      warn "SKIP_UPLOAD=1 and tag '${target_tag}' is not published yet; cannot trigger build-linux.yml remotely. Use --local-linux for offline/local staging."
+      return 0
+    fi
+
+    log "Dispatching Linux build on self-hosted dc13 runner (build-linux.yml) for tag '${target_tag}'..."
+    gh workflow run build-linux.yml --repo "$REPO" -f tag="${target_tag}"
+
+    if [[ "${NO_WAIT_LINUX:-0}" == "1" ]]; then
+      warn "NO_WAIT_LINUX=1 — Dispatched Linux build. Proceeding without waiting."
+      return 0
+    fi
+
+    log "Waiting for dispatched build-linux.yml run to register..."
+    local new_run_id=""
+    for _ in {1..15}; do
+      sleep 3
+      new_run_id="$(gh run list --workflow build-linux.yml --repo "$REPO" -L 3 --json databaseId,createdAt --jq '.[0].databaseId' 2>/dev/null || true)"
+      if [[ -n "$new_run_id" && "$new_run_id" != "$run_id" ]]; then
+        break
+      fi
+    done
+
+    if [[ -n "$new_run_id" && "$new_run_id" != "$run_id" ]]; then
+      log "Watching Linux build on dc13 runner (Run ID: $new_run_id)..."
+      gh run watch "$new_run_id" --repo "$REPO" --exit-status || fail "GitHub Actions Linux build ($new_run_id) failed! Re-run with --local-linux to fall back to SSH streaming."
+      log "[OK] Linux CI build completed successfully."
+    else
+      log "Polling release view for Linux .deb/.AppImage assets..."
+      local attempts=0
+      while (( attempts < 120 )); do
+        sleep 10
+        (( attempts++ ))
+        local names
+        names="$(gh release view "$target_tag" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+        if echo "$names" | grep -q "_amd64\.deb" && echo "$names" | grep -q "_amd64\.AppImage"; then
+          log "[OK] Linux bundles detected on release '${target_tag}'."
+          break
+        fi
+      done
+    fi
+  fi
+
+  # Download fresh Linux bundles & SHA256SUMS_LINUX.txt from GitHub Release
+  mkdir -p "$RELEASE_DIR"
+  log "Downloading fresh Linux bundles from GitHub release '${target_tag}'..."
+  gh release download "$target_tag" --repo "$REPO" --pattern "iyou-home_${VERSION}*_amd64.deb" --dir "$RELEASE_DIR" --clobber 2>/dev/null \
+    || gh release download "$target_tag" --repo "$REPO" --pattern "*_amd64.deb" --dir "$RELEASE_DIR" --clobber
+  gh release download "$target_tag" --repo "$REPO" --pattern "iyou-home_${VERSION}*_amd64.AppImage" --dir "$RELEASE_DIR" --clobber 2>/dev/null \
+    || gh release download "$target_tag" --repo "$REPO" --pattern "*_amd64.AppImage" --dir "$RELEASE_DIR" --clobber
+  gh release download "$target_tag" --repo "$REPO" --pattern "iyou-home-${VERSION}*.rpm" --dir "$RELEASE_DIR" --clobber 2>/dev/null \
+    || gh release download "$target_tag" --repo "$REPO" --pattern "*.rpm" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
+  gh release download "$target_tag" --repo "$REPO" --pattern "SHA256SUMS_LINUX.txt" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
+
+  local deb_file app_file
+  deb_file="$(find "$RELEASE_DIR" -maxdepth 1 -type f \( -name "iyou-home_${VERSION}*_amd64.deb" -o -name '*_amd64.deb' \) -print -quit 2>/dev/null || true)"
+  app_file="$(find "$RELEASE_DIR" -maxdepth 1 -type f \( -name "iyou-home_${VERSION}*_amd64.AppImage" -o -name '*_amd64.AppImage' \) -print -quit 2>/dev/null || true)"
+  [[ -n "$deb_file" && -f "$deb_file" ]] || fail "Failed to locate downloaded Linux .deb in $RELEASE_DIR"
+  [[ -n "$app_file" && -f "$app_file" ]] || fail "Failed to locate downloaded Linux .AppImage in $RELEASE_DIR"
+
+  if [[ -f "$RELEASE_DIR/SHA256SUMS_LINUX.txt" ]]; then
+    log "Verifying downloaded Linux bundles against SHA256SUMS_LINUX.txt..."
+    local expected_hash fname actual_hash
+    while read -r expected_hash fname; do
+      [[ -n "$expected_hash" && -n "$fname" ]] || continue
+      fname="${fname#\*}"
+      if [[ -f "$RELEASE_DIR/$fname" ]]; then
+        actual_hash="$(${HASH_TOOL} "$RELEASE_DIR/$fname" | awk '{print $1}')"
+        if [[ "$actual_hash" != "$expected_hash" ]]; then
+          fail "Integrity check failed for $fname: $actual_hash != $expected_hash (SHA256SUMS_LINUX.txt)"
+        fi
+        log "[OK] Verified $fname ($actual_hash)"
+      fi
+    done < "$RELEASE_DIR/SHA256SUMS_LINUX.txt"
+  fi
+
+  log "Linux bundles staged from CI: $(basename "$deb_file"), $(basename "$app_file")"
+}
+
 # Fallback find_windows_exe respecting macOS invariants
 find_windows_exe() {
   if [[ -n "${WINDOWS_EXE:-}" && -f "$WINDOWS_EXE" ]]; then
@@ -1454,6 +1700,7 @@ publish_release_assets() {
     "$RELEASE_DIR/iyou-home_${VERSION}_x64-setup.exe"
     "$RELEASE_DIR"/iyou-home-*.rpm
     "$RELEASE_DIR/SHA256SUMS.txt"
+    "$RELEASE_DIR/SHA256SUMS_LINUX.txt"
     "$RELEASE_DIR/SHA256SUMS_WINDOWS.txt"
     "$RELEASE_DIR/iyou-home_${VERSION}.torrent"
     "$RELEASE_DIR/MIRRORS.txt"
@@ -1526,7 +1773,7 @@ EOF
 # would advertise no way to reach the P2P mirrors at all.
 #
 # This is required on the "release already exists" path, which is the normal
-# case: .github/workflows/release.yml uses softprops/action-gh-release@v2 on tag
+# case: .github/workflows/build-linux.yml uses softprops/action-gh-release@v2 on tag
 # push, so the release (and its auto-generated body) is created by CI before this
 # script runs. Without the sync, the magnet would essentially never be embedded.
 #
@@ -1847,8 +2094,11 @@ QNAP_TORRENT_WATCH_DIR="${QNAP_TORRENT_WATCH_DIR:-}"
 SKIP_SEED="${SKIP_SEED:-0}"
 REMOTE_TRANSMISSION_REMOTE="${REMOTE_TRANSMISSION_REMOTE:-transmission-remote}"
 DRY_RUN="${DRY_RUN:-0}"
+LOCAL_LINUX="${LOCAL_LINUX:-0}"
+NO_WAIT_LINUX="${NO_WAIT_LINUX:-0}"
 NO_WAIT_WINDOWS="${NO_WAIT_WINDOWS:-0}"
 SYNC_WINDOWS_ONLY="${SYNC_WINDOWS:-0}"
+SYNC_LINUX_ONLY="${SYNC_LINUX:-0}"
 PATCH_IDP_ONLY="${PATCH_IDP:-0}"
 SEED_QNAP_ONLY="${SEED_QNAP:-0}"
 IDP_PATH="${IDP_PATH:-}"
@@ -1866,7 +2116,11 @@ for arg in "$@"; do
     --seed-qnap|--seed) SEED_QNAP_ONLY=1 ;;
     --dry-run) DRY_RUN=1; SKIP_UPLOAD=1; SKIP_SEED=1 ;;
     --no-wait-windows) NO_WAIT_WINDOWS=1 ;;
+    --no-wait-linux) NO_WAIT_LINUX=1 ;;
     --sync-windows) SYNC_WINDOWS_ONLY=1 ;;
+    --sync-linux) SYNC_LINUX_ONLY=1 ;;
+    --ci-linux) LOCAL_LINUX=0 ;;
+    --local-linux) LOCAL_LINUX=1 ;;
     --patch-idp) PATCH_IDP_ONLY=1 ;;
     --package-only|--skip-build) PACKAGE_ONLY=1 ;;
     --skip-mac) SKIP_MAC=1 ;;
@@ -1881,7 +2135,7 @@ done
 
 # Resolve first positional argument that is not an auxiliary flag
 BUMP_ARG="${BUMP:-patch}"
-if [[ "${SYNC_WINDOWS_ONLY:-0}" == "1" || "${PATCH_IDP_ONLY:-0}" == "1" || "${SEED_QNAP_ONLY:-0}" == "1" || "${DRY_RUN:-0}" == "1" ]]; then
+if [[ "${SYNC_WINDOWS_ONLY:-0}" == "1" || "${SYNC_LINUX_ONLY:-0}" == "1" || "${PATCH_IDP_ONLY:-0}" == "1" || "${SEED_QNAP_ONLY:-0}" == "1" || "${DRY_RUN:-0}" == "1" ]]; then
   BUMP_ARG="${BUMP:-current}"
 fi
 prev=""
@@ -1891,7 +2145,7 @@ for arg in "$@"; do
     continue
   fi
   case "$arg" in
-    --no-seed|--skip-seed|--seed-qnap|--seed|--dry-run|--no-wait-windows|--sync-windows|--patch-idp|--package-only|--skip-build|--skip-bump|--skip-mac|--skip-linux|--skip-windows|--mac-only|--skip-upload)
+    --no-seed|--skip-seed|--seed-qnap|--seed|--dry-run|--no-wait-windows|--no-wait-linux|--sync-windows|--sync-linux|--ci-linux|--local-linux|--patch-idp|--package-only|--skip-build|--skip-bump|--skip-mac|--skip-linux|--skip-windows|--mac-only|--skip-upload)
       continue
       ;;
     --idp-path)
@@ -1922,9 +2176,13 @@ if [[ "${BUMP_ARG}" == "--help" || "${BUMP_ARG}" == "-h" ]]; then
   echo ""
   echo "Options:"
   echo "  --dry-run      Evaluate tag/commit alignment and preview modal updates without mutations"
+  echo "  --ci-linux     Build Linux bundles via self-hosted dc13 GitHub Actions runner (default)"
+  echo "  --local-linux  Fallback: stream source over SSH to dc13 to build Linux bundles"
+  echo "  --sync-linux   Download & verify Linux bundles from dc13 GitHub CI, regenerate checksums/torrent, upload, and seed"
   echo "  --sync-windows Download & verify Windows binary from GitHub CI, regenerate checksums/torrent, upload, and seed"
   echo "  --seed-qnap    Seed release payload to QNAP NAS via SSH"
   echo "  --patch-idp    Synchronize fallback tag, checksums, IPFS CID & magnet in iyou_idp"
+  echo "  --no-wait-linux    Trigger Linux CI build without blocking on completion"
   echo "  --no-wait-windows  Dispatch Windows build without blocking on completion"
   echo "  --no-seed      Skip rsync to the seed box and transmission registration"
   echo "  --mac-only     Build macOS only (sets SKIP_LINUX=1 and SKIP_WINDOWS=1; skips dc13)"
@@ -1934,7 +2192,9 @@ if [[ "${BUMP_ARG}" == "--help" || "${BUMP_ARG}" == "-h" ]]; then
   echo "  BUMP          Alternative to positional argument"
   echo "  ALLOW_NON_MAIN=1 Permit release builds from non-main branches"
   echo "  SKIP_MAC=1    Skip local macOS build"
-  echo "  SKIP_LINUX=1  Skip remote dc13 Linux build"
+  echo "  SKIP_LINUX=1  Skip Linux builds (both GitHub Actions dc13 CI and SSH)"
+  echo "  LOCAL_LINUX=1 Fallback to SSH streaming Linux build on dc13 (same as --local-linux)"
+  echo "  NO_WAIT_LINUX=1 Asynchronous Linux CI dispatch (same as --no-wait-linux)"
   echo "  SKIP_WINDOWS=1 Skip Windows NSIS GitHub Actions build dispatch / sync"
   echo "  SKIP_UPLOAD=1 Stage and checksum only (no tag, no push, no publish)"
   echo "  DRY_RUN=1     Dry-run mode (no remote modifications, no file overwrites)"
@@ -1992,6 +2252,9 @@ case "$BUMP_ARG" in
   --sync-windows)
     SYNC_WINDOWS_ONLY=1
     ;;
+  --sync-linux)
+    SYNC_LINUX_ONLY=1
+    ;;
   --patch-idp)
     PATCH_IDP_ONLY=1
     ;;
@@ -2015,7 +2278,7 @@ CURRENT_VERSION="$(node -p "require('./package.json').version")"
 [[ "$CURRENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "non-SemVer version '$CURRENT_VERSION' in package.json"
 log "Current version: ${CURRENT_VERSION} (remote: ${REMOTE} -> ${REPO})"
 
-if [[ "${DRY_RUN:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
+if [[ "${DRY_RUN:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SYNC_LINUX_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
   [[ -z "$(git status --porcelain)" ]] || fail "git working tree is dirty; commit or stash before releasing"
   CURRENT_BRANCH="$(git branch --show-current 2>/dev/null || true)"
   if [[ "$CURRENT_BRANCH" != "main" && "${ALLOW_NON_MAIN:-0}" != "1" ]]; then
@@ -2024,20 +2287,29 @@ if [[ "${DRY_RUN:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS
   command -v cargo >/dev/null || fail "cargo not found"
 fi
 
-# Verify dc13 SSH transport (with automatic ProxyJump k3s fallback) BEFORE mutating manifests
-if [[ "${SKIP_LINUX:-0}" != "1" && "${PACKAGE_ONLY:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
-  log "Checking Linux builder reachability (dc13)..."
-  if resolve_dc13_ssh; then
-    log "Linux builder reachable: ${DC13_SSH_LABEL}"
-  elif [[ "${DRY_RUN:-0}" == "1" ]]; then
-    warn "[DRY-RUN] dc13 unreachable (tried direct dc13 and ProxyJump k3s -> 192.168.1.8:2222). Use --mac-only if dc13 is down for maintenance."
+# Verify Linux build transport BEFORE mutating manifests
+if [[ "${SKIP_LINUX:-0}" != "1" && "${PACKAGE_ONLY:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SYNC_LINUX_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
+  if [[ "${LOCAL_LINUX:-0}" == "1" ]]; then
+    log "Linux build mode: SSH streaming fallback (--local-linux) -> checking dc13 reachability..."
+    if resolve_dc13_ssh; then
+      log "Linux builder reachable: ${DC13_SSH_LABEL}"
+    elif [[ "${DRY_RUN:-0}" == "1" ]]; then
+      warn "[DRY-RUN] dc13 unreachable (tried direct dc13 and ProxyJump k3s -> 192.168.1.8:2222). Use --ci-linux or --mac-only."
+    else
+      fail "ssh dc13 unreachable (tried direct dc13 and ProxyJump k3s -> 192.168.1.8:2222). Pass --ci-linux, --mac-only, or SKIP_LINUX=1."
+    fi
   else
-    fail "ssh dc13 unreachable (tried direct dc13 and ProxyJump k3s -> 192.168.1.8:2222). Pass --mac-only or SKIP_LINUX=1 to release macOS only."
+    log "Linux build mode: self-hosted dc13 GitHub Actions runner (build-linux.yml; pass --local-linux for SSH fallback)"
+    if resolve_dc13_ssh; then
+      log "dc13 SSH also reachable (IPFS pinning & fallback ready): ${DC13_SSH_LABEL}"
+    else
+      log "dc13 direct/ProxyJump SSH unreachable from this host; Linux will still build via GitHub Actions (build-linux.yml)."
+    fi
   fi
 fi
 
-# Verify libs/did_rust submodule pin is pushed to GitHub BEFORE bumping so Windows CI checkout does not fail
-if [[ "${DRY_RUN:-0}" != "1" && "${SKIP_UPLOAD:-0}" != "1" && "${SKIP_WINDOWS:-0}" != "1" && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
+# Verify libs/did_rust submodule pin is pushed to GitHub BEFORE bumping so Linux/Windows CI checkout does not fail
+if [[ "${DRY_RUN:-0}" != "1" && "${SKIP_UPLOAD:-0}" != "1" && ( "${SKIP_WINDOWS:-0}" != "1" || ( "${SKIP_LINUX:-0}" != "1" && "${LOCAL_LINUX:-0}" != "1" ) ) && "${PATCH_IDP_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SYNC_LINUX_ONLY:-0}" != "1" && "${SEED_QNAP_ONLY:-0}" != "1" ]]; then
   DID_PIN="$(git rev-parse HEAD:libs/did_rust 2>/dev/null || true)"
   if [[ -n "$DID_PIN" ]]; then
     log "Checking libs/did_rust submodule pin reachability on GitHub ($DID_PIN)..."
@@ -2101,6 +2373,9 @@ else
     --sync-windows)
       log "Windows synchronization mode: fetching fresh Windows binary from GitHub CI"
       ;;
+    --sync-linux)
+      log "Linux synchronization mode: fetching fresh Linux bundles from dc13 GitHub CI"
+      ;;
     --patch-idp)
       log "IdP patch mode: synchronizing fallback tag, IPFS CID, and checksums in iyou_idp"
       ;;
@@ -2136,8 +2411,13 @@ fi
 
 # If user invoked with --dry-run
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
-  log "DRY RUN MODE: Evaluating alignment, Windows status, checksums, and modal updates"
-  check_remote_windows_status
+  log "DRY RUN MODE: Evaluating alignment, Linux/Windows CI status, checksums, and modal updates"
+  if [[ "${SKIP_LINUX:-0}" != "1" && "${LOCAL_LINUX:-0}" != "1" ]]; then
+    check_remote_linux_status
+  fi
+  if [[ "${SKIP_WINDOWS:-0}" != "1" ]]; then
+    check_remote_windows_status
+  fi
   auto_patch_idp
   if resolve_qnap_ssh "$SEED_HOST"; then
     log "[DRY-RUN] SSH to ${QNAP_SSH_LABEL} succeeded. QNAP seeding would be active."
@@ -2151,18 +2431,18 @@ fi
 
 # ---------------------------------------------------------------- stage
 log "Staging directory: ${RELEASE_DIR}"
-if [[ "${PACKAGE_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" ]]; then
+if [[ "${PACKAGE_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SYNC_LINUX_ONLY:-0}" != "1" ]]; then
   if [[ "${SKIP_MAC:-0}" != "1" ]]; then
     rm -f "$RELEASE_DIR"/iyou-home_*_x64.dmg
   fi
   if [[ "${SKIP_LINUX:-0}" != "1" ]]; then
-    rm -f "$RELEASE_DIR"/iyou-home_*_amd64.deb "$RELEASE_DIR"/iyou-home_*_amd64.AppImage "$RELEASE_DIR"/iyou-home-*.rpm
+    rm -f "$RELEASE_DIR"/iyou-home_*_amd64.deb "$RELEASE_DIR"/iyou-home_*_amd64.AppImage "$RELEASE_DIR"/iyou-home-*.rpm "$RELEASE_DIR"/SHA256SUMS_LINUX.txt
   fi
   rm -f "$RELEASE_DIR"/SHA256SUMS.txt "$RELEASE_DIR"/MIRRORS.txt "$RELEASE_DIR"/iyou-home_*.torrent
 fi
 
 # ---------------------------------------------------------------- Mac build
-if [[ "${SKIP_MAC:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" ]]; then
+if [[ "${SKIP_MAC:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SYNC_LINUX_ONLY:-0}" != "1" ]]; then
   if [[ "${PACKAGE_ONLY:-0}" == "1" ]]; then
     log "Package-only: reusing existing macOS bundle (no rebuild)"
     staged_dmg="$RELEASE_DIR/iyou-home_${VERSION}_x64.dmg"
@@ -2195,18 +2475,18 @@ else
 fi
 
 # ---------------------------------------------------------------- Linux build
-if [[ "${SKIP_LINUX:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" ]]; then
+if [[ "${SKIP_LINUX:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SYNC_LINUX_ONLY:-0}" != "1" ]]; then
   if [[ "${PACKAGE_ONLY:-0}" == "1" ]]; then
-    log "Package-only: skipping dc13 Linux build; keeping any previously staged .deb/.AppImage"
-  else
-    log "Building Linux bundles on ${DC13_SSH_LABEL} (streaming repository, clean build)"
+    log "Package-only: skipping Linux build; keeping any previously staged .deb/.AppImage"
+  elif [[ "${LOCAL_LINUX:-0}" == "1" ]]; then
+    log "Building Linux bundles locally via SSH on ${DC13_SSH_LABEL} (--local-linux streaming fallback)"
 
     tar_flags=(--exclude='.git' --exclude='node_modules' --exclude='src-tauri/target' --exclude='dist')
     if tar --version 2>/dev/null | head -n1 | grep -qi bsdtar; then
       tar_flags+=(--no-xattrs)
     fi
 
-    remote_cmd='set -euo pipefail; export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games"; mkdir -p "$HOME/build-cache/target"; export CARGO_TARGET_DIR="$HOME/build-cache/target"; rm -rf ~/build-runner; mkdir -p ~/build-runner; tar -xzf - -C ~/build-runner; cd ~/build-runner; ln -sfn "$HOME/build-cache/target" src-tauri/target; npm ci; npm run tauri build; ls -1 "$CARGO_TARGET_DIR/release/bundle/deb/"*.deb "$CARGO_TARGET_DIR/release/bundle/appimage/"*.AppImage'
+    remote_cmd='set -euo pipefail; export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games"; mkdir -p "$HOME/build-cache/target"; export CARGO_TARGET_DIR="$HOME/build-cache/target"; rm -rf "$CARGO_TARGET_DIR/release/bundle"; rm -rf ~/build-runner; mkdir -p ~/build-runner; tar -xzf - -C ~/build-runner; cd ~/build-runner; ln -sfn "$HOME/build-cache/target" src-tauri/target; npm ci; npm run tauri build; ls -1 "$CARGO_TARGET_DIR/release/bundle/deb/"*.deb "$CARGO_TARGET_DIR/release/bundle/appimage/"*.AppImage'
 
     tar "${tar_flags[@]}" -czf - -C "$ROOT" . | "${DC13_SSH_CMD[@]}" "$remote_cmd"
 
@@ -2215,8 +2495,12 @@ if [[ "${SKIP_LINUX:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" ]]; then
     dc13_fetch "~/build-cache/target/release/bundle/appimage/*.AppImage" "$RELEASE_DIR" 2>/dev/null || dc13_fetch "~/build-runner/src-tauri/target/release/bundle/appimage/*.AppImage" "$RELEASE_DIR"
     dc13_fetch "~/build-cache/target/release/bundle/rpm/*.rpm" "$RELEASE_DIR" 2>/dev/null || dc13_fetch "~/build-runner/src-tauri/target/release/bundle/rpm/*.rpm" "$RELEASE_DIR" 2>/dev/null || true
 
-    log "Linux bundles staged: .deb, .AppImage (+ .rpm)"
+    log "Linux bundles staged via SSH: .deb, .AppImage (+ .rpm)"
+  else
+    log "Deferring Linux build to self-hosted dc13 GitHub Actions runner (build-linux.yml triggered on tag push)"
   fi
+elif [[ "${SYNC_LINUX_ONLY:-0}" == "1" ]]; then
+  log "Linux sync mode: skipping pre-tag build; will sync Linux bundles from GitHub CI"
 else
   log "Skipping dc13 Linux build"
   mkdir -p "$RELEASE_DIR"
@@ -2289,6 +2573,30 @@ if [[ "${SKIP_UPLOAD:-0}" != "1" ]]; then
   fi
 fi
 
+# ---------------------------------------------------------------- Linux CI Sync
+# Synchronize with the self-hosted dc13 GitHub Actions runner (build-linux.yml)
+# and download verified .deb, .AppImage, and .rpm bundles.
+if [[ "${SKIP_LINUX:-0}" != "1" && "${LOCAL_LINUX:-0}" != "1" && "${PACKAGE_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" ]]; then
+  sync_linux_bundles
+fi
+
+# If specifically invoked with --sync-linux, finalize checksums, torrent, mirrors, QNAP seed, and upload then exit
+if [[ "${SYNC_LINUX_ONLY:-0}" == "1" ]]; then
+  log "Linux synchronization complete. Updating master checksums, torrent, mirrors, QNAP seed, and GitHub release..."
+  generate_checksums
+  generate_bittorrent_and_mirrors
+  if [[ "${SKIP_SEED:-0}" != "1" ]]; then
+    seed_qnap_torrent
+  fi
+  if [[ "${SKIP_UPLOAD:-0}" != "1" ]]; then
+    publish_release_assets
+  fi
+  auto_patch_idp
+  print_release_summary
+  log "Linux synchronization and downstream release assets updated successfully."
+  exit 0
+fi
+
 # ---------------------------------------------------------------- Windows CI Sync
 # Synchronize with the GitHub Actions windows-latest runner and download the fresh .exe
 if [[ "${SKIP_WINDOWS:-0}" != "1" ]]; then
@@ -2321,7 +2629,7 @@ if [[ "${SKIP_MAC:-0}" != "1" ]]; then
   [[ -f "$RELEASE_DIR/iyou-home_${VERSION}_x64.dmg" ]] \
     || payload_missing+=("macOS .dmg (iyou-home_${VERSION}_x64.dmg)")
 fi
-if [[ "${SKIP_LINUX:-0}" != "1" ]]; then
+if [[ "${SKIP_LINUX:-0}" != "1" && "${NO_WAIT_LINUX:-0}" != "1" ]]; then
   [[ -n "$(find "$RELEASE_DIR" -maxdepth 1 -name "*.deb" 2>/dev/null | head -n1)" ]] \
     || payload_missing+=("Linux .deb")
   [[ -n "$(find "$RELEASE_DIR" -maxdepth 1 -name "*.AppImage" 2>/dev/null | head -n1)" ]] \

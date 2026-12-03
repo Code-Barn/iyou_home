@@ -12,36 +12,42 @@ the GitHub Release for every version tag — eliminating manual staging and the
 ```
 ┌────────────────────────── local (developer machine) ──────────────────────────┐
 │  scripts/release.sh                                                            │
-│   ├─ pre-flight    (clean git, SemVer, gh auth, ssh dc13)                      │
+│   ├─ pre-flight    (clean git, main branch, gh auth, submodule pin, SSH probe) │
+│   ├─ version bump  (atomic 5-manifest SemVer bump + chore(release) commit)     │
 │   ├─ macOS build   (npm run tauri build → .dmg → release-artifacts/)           │
-│   ├─ Linux build   (tar . | ssh dc13 → npm ci && tauri build → deb/AppImage)  │
-│   ├─ initial pub   (tag vX.Y.Z, gh release create/upload macOS & Linux)        │
-│   ├─ Windows sync  (gh run watch / gh release download --pattern "*.exe")     │
-│   ├─ checksums     (release-artifacts/SHA256SUMS.txt with all 4 platforms)    │
+│   ├─ initial pub   (tag vX.Y.Z, push tag → triggers dc13 + Windows CI)         │
+│   ├─ Linux sync    (gh run watch build-linux.yml / download .deb .AppImage .rpm│
+│   │                 — or --local-linux SSH streaming fallback to dc13)         │
+│   ├─ Windows sync  (gh run watch build-windows.yml / download *-setup.exe)     │
+│   ├─ checksums     (release-artifacts/SHA256SUMS.txt with all 4 platforms)     │
 │   ├─ mirrors       (BitTorrent .torrent, magnet URI & IPFS root CID)           │
 │   ├─ QNAP seed     (rsync payload, stage .torrent, transmission-remote 9091)   │
 │   ├─ final pub     (upload updated SHA256SUMS.txt, .torrent, MIRRORS.txt)      │
 │   ├─ patch IdP     (atomic SHA-256 update in iyou_idp _download_modal.html)    │
 │   └─ self-check    (curl HEAD each asset URL → [OK]/[FAIL])                    │
 └────────────────────────────────────────────────────────────────────────────────┘
-          │ ssh dc13 (self-hosted runner)       │ gh workflow dispatch / sync
+          │ push tag v* (or --local-linux SSH)  │ gh release / workflow dispatch
           ▼                                     ▼
-┌────────────────── dc13 metal runner ┐ ┌────────────── GitHub Actions (windows-latest) ─┐
-│  ~/build-runner/                    │ │  .github/workflows/build-windows.yml             │
-│  npm ci && npm run tauri build      │ │  npm ci && npm run tauri build -- --bundles nsis │
-│  → deb/*.deb, appimage/*.AppImage,  │ │  → bundle/nsis/*-setup.exe                       │
-│    rpm/*.rpm                        │ │  → SHA256SUMS_WINDOWS.txt (gh release upload)    │
-└─────────────────────────────────────┘ └─────────────────────────────────────────────────┘
+┌──────── dc13 self-hosted GitHub runner ──┐ ┌────────── GitHub Actions (windows-latest) ┐
+│  .github/workflows/build-linux.yml       │ │  .github/workflows/build-windows.yml      │
+│  runs-on: [self-hosted, linux, dc13,     │ │  npm ci && npm run tauri build            │
+│            tauri-builder]                │ │    -- --bundles nsis                      │
+│  CARGO_TARGET_DIR=/home/dc13/build-cache │ │  → bundle/nsis/*-setup.exe                │
+│  → deb/*.deb, appimage/*.AppImage,       │ │  → SHA256SUMS_WINDOWS.txt                 │
+│    rpm/*.rpm + SHA256SUMS_LINUX.txt      │ │                                           │
+└──────────────────────────────────────────┘ └───────────────────────────────────────────┘
 ```
 
 Linux bundles are produced on the sovereign self-hosted runner (`dc13`,
-`[self-hosted, linux, dc13, tauri-builder]`) matching `.github/workflows/release.yml`;
-macOS bundles are produced locally via `npm run tauri build`; Windows NSIS installer
-`.exe` bundles are compiled on GitHub Actions (`windows-latest`) via
-`.github/workflows/build-windows.yml`. The release script synchronizes with the Windows runner,
-downloads the verified `.exe` installer directly into the staging payload, computes all
-consolidated SHA-256 checksums, seeds the complete release bundle to the QNAP NAS via
-BitTorrent (`transmission-remote`), publishes final assets to GitHub Releases, and
+`[self-hosted, linux, dc13, tauri-builder]`) via `.github/workflows/build-linux.yml`
+triggered automatically on `v*` tag pushes (with `--local-linux` SSH streaming kept as an
+explicit fallback if GitHub Actions is unreachable); macOS bundles are produced locally via
+`npm run tauri build`; Windows NSIS installer `.exe` bundles are compiled on GitHub Actions
+(`windows-latest`) via `.github/workflows/build-windows.yml`. The release script synchronizes
+with both the `dc13` Linux runner (`sync_linux_bundles`) and the Windows runner
+(`sync_windows_exe`), downloads and verifies all installers directly into the staging payload,
+computes all consolidated SHA-256 checksums, seeds the complete release bundle to the QNAP NAS
+via BitTorrent (`transmission-remote`), publishes final assets to GitHub Releases, and
 automatically updates the verification table in `iyou_idp`'s `_download_modal.html`.
 
 ---
@@ -115,26 +121,33 @@ depend strictly on the canonical SemVer format.
 
 What it does, in order:
 
-1. **Version bump (automated)** — unless running `current`/`none`, checks that the working
+1. **Pre-flight (before any version bump)** — verifies clean working tree, `main` branch
+   (unless `ALLOW_NON_MAIN=1`), SemVer validity, `gh` auth, `node`, `cargo`, `libs/did_rust`
+   submodule pin reachability on GitHub, and Linux transport (`build-linux.yml` CI mode by
+   default, or `ssh dc13` with automatic `ProxyJump k3s` fallback when `--local-linux` is set).
+2. **Version bump (automated)** — unless running `current`/`none`, re-verifies that the working
    tree is clean, executes `npm version <target> --no-git-tag-version`, updates
-   `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, runs `cargo check` to update
-   `src-tauri/Cargo.lock`, and commits all 5 manifests with
+   `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, updates `src-tauri/Cargo.lock` via
+   `cargo metadata`, and commits all 5 manifests with
    `chore(release): bump version to v${NEW_VERSION}`.
-2. **Pre-flight** — verifies clean tree, extracts `VERSION` from `package.json`,
-   confirms `gh` auth, `node`, `cargo`, and `ssh dc13` connectivity.
 3. **macOS build** — `npm run tauri build`; stages the DMG as
    `release-artifacts/iyou-home_${VERSION}_x64.dmg`.
-4. **Linux build** — streams the repository (excluding `.git`, `node_modules`,
-   `src-tauri/target`, `dist`) to `dc13:~/build-runner/`, runs
-   `npm ci && npm run tauri build`, and pulls back `.deb`, `.AppImage` (and `.rpm`).
-   *Note:* the stream uses `--no-xattrs` on macOS `bsdtar` — without it the pipe
-   stalls on per-file extended-attribute headers.
-5. **Initial publish & Windows build dispatch** — tags `v${VERSION}`, publishes initial
-   macOS/Linux assets, and dispatches `.github/workflows/build-windows.yml` on GitHub Actions
-   `windows-latest` (unless `SKIP_WINDOWS=1`).
+4. **Initial publish & parallel CI dispatch** — pushes `HEAD` and tag `v${VERSION}`
+   (automatically triggering `.github/workflows/build-linux.yml` on self-hosted `dc13`) and
+   creates/updates the GitHub Release with macOS (and any `--local-linux`) assets (automatically
+   triggering `.github/workflows/build-windows.yml` on `windows-latest`).
+5. **Linux CI sync (`sync_linux_bundles`)** — monitors `.github/workflows/build-linux.yml`
+   running on self-hosted `dc13` (using the incremental Cargo cache at
+   `/home/dc13/build-cache/target`), downloads `.deb`, `.AppImage`, `.rpm`, and
+   `SHA256SUMS_LINUX.txt` into `release-artifacts/iyou_home_${VERSION}/`, and verifies every
+   bundle digest against `SHA256SUMS_LINUX.txt`.
+   *Fallback (`--local-linux` / `LOCAL_LINUX=1`):* if GitHub Actions is unreachable, streams
+   the repository over SSH (with automatic `ProxyJump k3s` fallback) to `dc13:~/build-runner/`,
+   runs `npm ci && npm run tauri build`, and pulls back `.deb`, `.AppImage`, and `.rpm`.
+   *(Note: macOS `bsdtar` passes `--no-xattrs` so the pipe does not stall on xattr headers.)*
 6. **Windows sync (`sync_windows_exe`)** — monitors the GitHub Actions Windows CI runner,
    downloads the freshly built `iyou-home_${VERSION}_x64-setup.exe` directly into the release
-   payload folder, and validates that its commit matches the release tag.
+   payload folder, and validates that its commit and SHA-256 match the release tag.
 7. **Checksums (`generate_checksums`)** — compiled *after* the Windows `.exe` is retrieved.
    Writes `release-artifacts/SHA256SUMS.txt` with verified SHA-256 digests
    across all 4 primary platforms (macOS DMG, Windows EXE, Debian DEB, AppImage) plus RPM.
@@ -170,12 +183,17 @@ What it does, in order:
 | Flag | Purpose |
 |---|---|
 | `--current` | Re-run pipeline for currently committed version without bumping |
+| `--ci-linux` | Build Linux bundles via self-hosted `dc13` GitHub Actions runner (`build-linux.yml`, default) |
+| `--local-linux` | Fallback: build Linux bundles by streaming source over SSH to `dc13` (useful if GitHub Actions is unreachable) |
+| `--sync-linux` | Download & verify Linux bundles from `dc13` GitHub Actions, re-hash, re-generate torrent, seed to QNAP, clobber release, and patch IdP modal |
 | `--sync-windows` | Download fresh Windows binary from GitHub Actions, re-hash, re-generate torrent, seed to QNAP, clobber release, and patch IdP modal |
 | `--seed-qnap` | Re-hash staged payload, generate `.torrent`, sync payload to QNAP via rsync, and verify 100% seeding in Transmission |
 | `--patch-idp` | Calculate SHA-256 digests of release payload and patch `_download_modal.html` in `iyou_idp` |
-| `--dry-run` | Inspect commit/tag alignment, check Windows build status, preview IdP modal diff, and test QNAP SSH reachability without making changes |
+| `--dry-run` | Inspect commit/tag alignment, check Linux/Windows CI build status, preview IdP modal diff, and test SSH reachability without making changes |
 | `--no-seed` / `--skip-seed` | Skip copying payload to QNAP and skip transmission registration |
+| `--no-wait-linux` | Trigger Linux CI build without blocking on completion |
 | `--no-wait-windows` | Dispatch Windows build on GitHub Actions without blocking on completion |
+| `--mac-only` | Build macOS only (`SKIP_LINUX=1 SKIP_WINDOWS=1`; skips `dc13`) |
 | `--package-only` | Stage already-built local bundles without triggering rebuilds |
 | `--idp-path DIR` | Explicit path to `iyou_idp` repository |
 
@@ -185,7 +203,9 @@ What it does, in order:
 |---|---|
 | `BUMP` | SemVer bump type: `patch` (default), `minor`, `major`, `X.Y.Z`, or `current`/`none` |
 | `SKIP_MAC=1` | skip the local macOS build (uses existing `release-artifacts` DMG) |
-| `SKIP_LINUX=1` | skip the remote dc13 Linux build |
+| `SKIP_LINUX=1` | skip Linux builds (both `build-linux.yml` CI and SSH streaming) |
+| `LOCAL_LINUX=1` | fallback to SSH streaming Linux build on `dc13` (same as `--local-linux`) |
+| `NO_WAIT_LINUX=1` | trigger Linux CI asynchronously without blocking (same as `--no-wait-linux`) |
 | `SKIP_WINDOWS=1` | skip the Windows NSIS GitHub Actions build dispatch |
 | `SKIP_UPLOAD=1` | stage + checksum only; no tag, no push, no publish |
 | `SKIP_SEED=1` | skip QNAP NAS payload transfer and transmission registration |
@@ -325,13 +345,19 @@ validation will abort.
 
 ## 6. Reference: GitHub Actions workflows
 
-- `.github/workflows/release.yml` mirrors the Linux half of this pipeline on
-  push of `v*` tags (self-hosted `dc13` runner, `npm ci`, `npm run tauri build`,
-  checksum staging, optional asset publish on tag push).
+- `.github/workflows/build-linux.yml` compiles Linux `.deb`, `.AppImage`, and `.rpm`
+  installers on the sovereign self-hosted `dc13` runner
+  (`[self-hosted, linux, dc13, tauri-builder]`) on `v*` tag pushes and `workflow_dispatch`,
+  reusing `/home/dc13/build-cache/target`, enforcing SEC-002 private-key checks, writing
+  `SHA256SUMS_LINUX.txt`, and attaching assets to the GitHub Release via
+  `softprops/action-gh-release@v2` (`permissions: contents: write`). Pass `--local-linux` to
+  `scripts/release.sh` to fall back to direct SSH streaming if GitHub Actions is unavailable.
 - `.github/workflows/build-windows.yml` compiles the native Windows standalone
-  installer (`.exe`) via NSIS on GitHub-hosted `windows-latest` runners, stages
-  TLS assets, computes SHA-256 sums, and uploads `iyou-home_<V>_x64-setup.exe` and
+  installer (`.exe`) via NSIS on GitHub-hosted `windows-latest` runners, enforces SEC-002
+  checks, computes SHA-256 sums, and uploads `iyou-home_<V>_x64-setup.exe` and
   `SHA256SUMS_WINDOWS.txt` to the release.
-- `scripts/release.sh` is the unified, interactive one-command entry point that
-  coordinates macOS local compilation, Linux dc13 streaming, GitHub release publishing,
-  and the Windows CI build dispatch.
+- `scripts/release.sh` is the unified one-command entry point that coordinates pre-bump
+  pre-flight validation, local macOS compilation, parallel `build-linux.yml` (`dc13`) and
+  `build-windows.yml` (`windows-latest`) synchronization (with `--local-linux` SSH streaming
+  and `ProxyJump k3s` fallbacks), P2P mirrors, QNAP seeding, GitHub Release publishing, and
+  `iyou_idp` fallback syncing.

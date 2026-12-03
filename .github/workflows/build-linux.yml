@@ -1,0 +1,114 @@
+name: Build Linux Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional release tag to build and attach Linux bundles to (e.g. v0.2.17)'
+        required: false
+        default: ''
+
+concurrency:
+  group: build-linux-${{ github.event.inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux:
+    name: Build Linux Packages on dc13
+    runs-on: [self-hosted, linux, dc13, tauri-builder]
+    permissions:
+      contents: write
+    env:
+      CARGO_TARGET_DIR: /home/dc13/build-cache/target
+      CI: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          submodules: recursive
+
+      - name: Verify Toolchain & Prepare Incremental Cargo Cache
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          mkdir -p "$CARGO_TARGET_DIR"
+          # Clear stale bundle installers from previous versions while keeping
+          # the incremental Cargo compilation cache intact.
+          rm -rf "$CARGO_TARGET_DIR/release/bundle"
+          rustc --version
+          cargo --version
+          node --version
+          npm --version
+
+      # SEC-002: no TLS private key material may be staged into the build tree.
+      - name: Assert No Key Material Is Staged (SEC-002)
+        run: |
+          if ls src-tauri/certs/*.key src-tauri/certs/*.pem 2>/dev/null | grep -q .; then
+            echo "SEC-002 violation: private key material present in src-tauri/certs/ before build"
+            exit 1
+          fi
+          echo "SEC-002: no key material staged; build will use an ephemeral in-memory authority"
+
+      - name: Install Frontend Dependencies
+        run: npm ci
+
+      - name: Build Tauri Linux Bundles
+        run: npm run tauri build
+
+      - name: Verify Release Binary Contains No Private Key (SEC-002)
+        run: |
+          ARTIFACT="$CARGO_TARGET_DIR/release/iyou-home"
+          if [ ! -f "$ARTIFACT" ]; then
+            echo "SEC-002: release binary not found at $ARTIFACT; skipping scan"
+            exit 0
+          fi
+          if strings "$ARTIFACT" | grep -A1 -i "BEGIN PRIVATE KEY" \
+               | grep -qE '^[A-Za-z0-9+/]{32,}={0,2}$'; then
+            echo "SEC-002 VIOLATION: PEM private-key block found in $ARTIFACT"
+            exit 1
+          fi
+          echo "SEC-002: no PEM private-key block in $(basename "$ARTIFACT")"
+
+      - name: Stage Linux Bundles & Generate SHA256SUMS_LINUX.txt
+        run: |
+          rm -rf release-artifacts
+          mkdir -p release-artifacts
+
+          shopt -s nullglob
+          deb_files=("$CARGO_TARGET_DIR"/release/bundle/deb/*.deb)
+          app_files=("$CARGO_TARGET_DIR"/release/bundle/appimage/*.AppImage)
+          rpm_files=("$CARGO_TARGET_DIR"/release/bundle/rpm/*.rpm)
+
+          if (( ${#deb_files[@]} == 0 )); then
+            echo "ERROR: No .deb bundle produced under $CARGO_TARGET_DIR/release/bundle/deb/"
+            exit 1
+          fi
+          if (( ${#app_files[@]} == 0 )); then
+            echo "ERROR: No .AppImage bundle produced under $CARGO_TARGET_DIR/release/bundle/appimage/"
+            exit 1
+          fi
+
+          cp "${deb_files[@]}" release-artifacts/
+          cp "${app_files[@]}" release-artifacts/
+          if (( ${#rpm_files[@]} > 0 )); then
+            cp "${rpm_files[@]}" release-artifacts/
+          fi
+
+          cd release-artifacts
+          sha256sum *.deb *.AppImage *.rpm 2>/dev/null > SHA256SUMS_LINUX.txt || sha256sum *.deb *.AppImage > SHA256SUMS_LINUX.txt
+          cat SHA256SUMS_LINUX.txt
+
+      - name: Publish Linux Release Assets
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          files: |
+            release-artifacts/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
