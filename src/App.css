@@ -533,9 +533,10 @@ body.daylight-theme .error-message {
 }
 
 .status-bar-logo {
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
+    width: 40px;
+    height: 40px;
+    border-radius: 9px;
+    object-fit: contain;
     flex-shrink: 0;
 }
 
