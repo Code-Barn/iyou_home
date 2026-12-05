@@ -80,7 +80,7 @@ export default function UpdateVettingModal({
     onClose();
   };
 
-  const diffUrl = `https://github.com/iyou-network/iyou_home/compare/v${updateMetadata.current_version}...v${updateMetadata.target_version}`;
+  const diffUrl = `https://github.com/Code-Barn/iyou_home/compare/v${updateMetadata.current_version}...v${updateMetadata.target_version}`;
   const commitTruncated = updateMetadata.git_commit_hash.slice(0, 8);
 
   const modalContent = (

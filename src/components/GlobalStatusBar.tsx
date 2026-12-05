@@ -65,6 +65,10 @@ export default function GlobalStatusBar({
   // Update check states
   const [availableUpdate, setAvailableUpdate] = useState<UpdateMetadata | null>(null);
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
+  const [updateCheckNotice, setUpdateCheckNotice] = useState<{
+    kind: "info" | "error";
+    message: string;
+  } | null>(null);
   const [enclaveStatus, setEnclaveStatus] = useState<EnclaveStatusPayload | null>(null);
 
   const isEffectiveLocked = Boolean(propIsLocked ?? enclaveStatus?.locked);
@@ -145,12 +149,30 @@ export default function GlobalStatusBar({
       const meta = await invoke<UpdateMetadata | null>("check_for_update_vetting", { force });
       if (meta) {
         setAvailableUpdate(meta);
+        setUpdateCheckNotice(null);
         if (force) setIsUpdateModalOpen(true);
+      } else if (force) {
+        setUpdateCheckNotice({
+          kind: "info",
+          message: `✓ iyou_home is up to date (v${appVersion}).`,
+        });
       }
-    } catch {
-      // silent
+    } catch (err: unknown) {
+      if (force) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setUpdateCheckNotice({
+          kind: "error",
+          message: `Update check failed: ${msg}`,
+        });
+      }
     }
-  }, []);
+  }, [appVersion]);
+
+  useEffect(() => {
+    if (!updateCheckNotice) return;
+    const timer = setTimeout(() => setUpdateCheckNotice(null), 6000);
+    return () => clearTimeout(timer);
+  }, [updateCheckNotice]);
 
   useEffect(() => {
     loadProfile();
@@ -498,6 +520,53 @@ export default function GlobalStatusBar({
           </button>
         </div>
       </div>
+
+      {/* Non-intrusive Update Check Feedback Banner (tray / app menu check) */}
+      {updateCheckNotice && (
+        <div
+          data-testid="update-check-toast"
+          role={updateCheckNotice.kind === "error" ? "alert" : "status"}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "0.75rem",
+            padding: "0.45rem 1.25rem",
+            fontSize: "0.82rem",
+            fontWeight: 600,
+            background:
+              updateCheckNotice.kind === "error"
+                ? "rgba(220, 38, 38, 0.12)"
+                : "rgba(16, 185, 129, 0.12)",
+            borderBottom:
+              updateCheckNotice.kind === "error"
+                ? "1px solid rgba(220, 38, 38, 0.35)"
+                : "1px solid rgba(16, 185, 129, 0.35)",
+            color:
+              updateCheckNotice.kind === "error"
+                ? "var(--status-danger, #dc2626)"
+                : "var(--status-unlocked, #10b981)",
+          }}
+        >
+          <span>{updateCheckNotice.message}</span>
+          <button
+            type="button"
+            aria-label="Dismiss update status"
+            onClick={() => setUpdateCheckNotice(null)}
+            style={{
+              background: "transparent",
+              border: "none",
+              color: "inherit",
+              cursor: "pointer",
+              fontSize: "0.85rem",
+              padding: "0.1rem 0.35rem",
+              lineHeight: 1,
+            }}
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* Quick Dispatch Modal */}
       <QuickDispatchModal

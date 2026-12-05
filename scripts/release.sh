@@ -64,6 +64,9 @@
 #   QNAP_TORRENT_DATA_DIR override target payload data directory on QNAP
 #   QNAP_TORRENT_WATCH_DIR override target .torrent watch directory on QNAP
 #   SKIP_SEED=1     skip rsync to the seed box and transmission-remote registration
+#   SKIP_UPDATER_SIGN=1 skip prompting/loading TAURI_SIGNING_PRIVATE_KEY for updater signatures
+#   TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PATH  minisign key for updater bundles (default: ~/.tauri/iyou_home_signer.key)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  optional password for encrypted minisign key
 #   REMOTE_TRANSMISSION_REMOTE=name|path  remote transmission-remote binary
 #                   (default: transmission-remote; Entware /opt/bin fallback)
 #
@@ -1090,11 +1093,14 @@ print(f"{run_id}|{run_status}|{run_conclusion}|{1 if run_matches else 0}")
     fi
   fi
 
-  # Download fresh .exe and SHA256SUMS_WINDOWS.txt from GitHub release
+  # Download fresh .exe, updater signatures/zips, and SHA256SUMS_WINDOWS.txt from GitHub release
   mkdir -p "$RELEASE_DIR"
   local win_exe_name="iyou-home_${VERSION}_x64-setup.exe"
   log "Downloading fresh Windows installer from GitHub release '${target_tag}'..."
   gh release download "$target_tag" --repo "$REPO" --pattern "*x64-setup.exe" --dir "$RELEASE_DIR" --clobber
+  gh release download "$target_tag" --repo "$REPO" --pattern "*.exe.sig" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
+  gh release download "$target_tag" --repo "$REPO" --pattern "*.nsis.zip" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
+  gh release download "$target_tag" --repo "$REPO" --pattern "*.nsis.zip.sig" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
   gh release download "$target_tag" --repo "$REPO" --pattern "SHA256SUMS_WINDOWS.txt" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
 
   # Normalize filename if needed
@@ -1343,6 +1349,9 @@ print(f"{run_id}|{run_status}|{run_conclusion}|{1 if run_matches else 0}")
     || gh release download "$target_tag" --repo "$REPO" --pattern "*_amd64.AppImage" --dir "$RELEASE_DIR" --clobber
   gh release download "$target_tag" --repo "$REPO" --pattern "iyou-home-${VERSION}*.rpm" --dir "$RELEASE_DIR" --clobber 2>/dev/null \
     || gh release download "$target_tag" --repo "$REPO" --pattern "*.rpm" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
+  gh release download "$target_tag" --repo "$REPO" --pattern "*.AppImage.tar.gz" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
+  gh release download "$target_tag" --repo "$REPO" --pattern "*.AppImage.tar.gz.sig" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
+  gh release download "$target_tag" --repo "$REPO" --pattern "*.AppImage.sig" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
   gh release download "$target_tag" --repo "$REPO" --pattern "SHA256SUMS_LINUX.txt" --dir "$RELEASE_DIR" --clobber 2>/dev/null || true
 
   local deb_file app_file
@@ -1403,7 +1412,7 @@ generate_checksums() {
     staged_files=(iyou-home_* iyou-home-*)
     hash_targets=()
     for f in "${staged_files[@]}"; do
-      [[ "$f" == *.torrent || "$f" == *.txt ]] && continue
+      [[ "$f" == *.torrent || "$f" == *.txt || "$f" == *.sig || "$f" == latest.json ]] && continue
       [[ -f "$f" ]] && hash_targets+=("$f")
     done
     if (( ${#hash_targets[@]} > 0 )); then
@@ -1500,7 +1509,7 @@ if os.path.isdir(release_dir):
     for f in sorted(os.listdir(release_dir)):
         full = os.path.join(release_dir, f)
         if os.path.isfile(full):
-            if (f.startswith(('iyou-home_', 'iyou-home-')) and not f.endswith(('.torrent', '.txt'))) or f.endswith(('.deb', '.AppImage', '.dmg', '.exe', '.rpm')):
+            if (f.startswith(('iyou-home_', 'iyou-home-')) and not f.endswith(('.torrent', '.txt', '.sig', '.json'))) or f.endswith(('.deb', '.AppImage', '.dmg', '.exe', '.rpm')):
                 files.append(f)
 
 if not files:
@@ -1690,21 +1699,143 @@ EOF
   cat "$RELEASE_DIR/MIRRORS.txt"
 }
 
+# Resolve Minisign private key for Tauri updater artifact signing (.sig)
+prepare_updater_signing_env() {
+  if [[ "${SKIP_UPDATER_SIGN:-0}" == "1" ]]; then
+    log "SKIP_UPDATER_SIGN=1 — skipping Tauri updater signing key setup."
+    return 0
+  fi
+
+  if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+    log "Tauri updater signing: using TAURI_SIGNING_PRIVATE_KEY from environment."
+    return 0
+  fi
+
+  local key_path="${TAURI_SIGNING_PRIVATE_KEY_PATH:-$HOME/.tauri/iyou_home_signer.key}"
+  if [[ -f "$key_path" ]]; then
+    export TAURI_SIGNING_PRIVATE_KEY_PATH="$key_path"
+    log "Tauri updater signing: using key at ${TAURI_SIGNING_PRIVATE_KEY_PATH}"
+    if [[ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD+x}" ]]; then
+      if [[ -r /dev/tty ]]; then
+        local signing_pw=""
+        read -rsp "Enter Tauri updater signing key password (leave blank if none): " signing_pw </dev/tty || signing_pw=""
+        printf '\n' >/dev/tty 2>/dev/null || true
+        export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$signing_pw"
+      else
+        export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+      fi
+    fi
+  else
+    warn "No Tauri updater signing key found at '${key_path}' and TAURI_SIGNING_PRIVATE_KEY is unset."
+    warn "Set TAURI_SIGNING_PRIVATE_KEY or TAURI_SIGNING_PRIVATE_KEY_PATH (or SKIP_UPDATER_SIGN=1) to emit signed .sig updater bundles."
+  fi
+}
+
+# Generate Tauri v2 latest.json updater manifest from signed artifacts in $RELEASE_DIR
+generate_updater_manifest() {
+  if [[ -z "$PYTHON_BIN" ]]; then
+    warn "Python interpreter not found; skipping latest.json updater manifest generation."
+    return 0
+  fi
+  if [[ ! -d "$RELEASE_DIR" ]]; then
+    return 0
+  fi
+
+  local host_arch
+  host_arch="$(uname -m 2>/dev/null || echo "x86_64")"
+  local head_sha
+  head_sha="$(git rev-parse HEAD 2>/dev/null || echo "release-head")"
+  local release_notes="${RELEASE_NOTES:-iyou_home v${VERSION} sovereign enclave release}"
+
+  log "Generating Tauri v2 updater manifest (${RELEASE_DIR}/latest.json)"
+  "$PYTHON_BIN" - "$RELEASE_DIR" "$VERSION" "$REPO" "$host_arch" "$head_sha" "$release_notes" << 'PYEOF'
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+release_dir, version, repo, host_arch, head_sha, notes = sys.argv[1:7]
+base_url = f"https://github.com/{repo}/releases/download/v{version}/"
+
+def find_signed_pair(candidates):
+    files = sorted(os.listdir(release_dir))
+    for suffix in candidates:
+        for fname in files:
+            if fname.endswith(suffix):
+                sig_path = os.path.join(release_dir, fname + ".sig")
+                if os.path.isfile(sig_path):
+                    with open(sig_path, "r", encoding="utf-8") as fh:
+                        sig = fh.read().strip()
+                    if sig:
+                        return fname, sig
+    return None, None
+
+platforms = {}
+
+# macOS (.app.tar.gz + .app.tar.gz.sig)
+mac_file, mac_sig = find_signed_pair([".app.tar.gz"])
+if mac_file and mac_sig:
+    mac_entry = {"signature": mac_sig, "url": base_url + mac_file}
+    if host_arch in ("arm64", "aarch64"):
+        platforms["darwin-aarch64"] = mac_entry
+    else:
+        platforms["darwin-x86_64"] = mac_entry
+
+# Linux (.AppImage.tar.gz + .sig, or Tauri v2 .AppImage + .AppImage.sig)
+linux_file, linux_sig = find_signed_pair([".AppImage.tar.gz", ".AppImage"])
+if linux_file and linux_sig:
+    platforms["linux-x86_64"] = {"signature": linux_sig, "url": base_url + linux_file}
+
+# Windows (.nsis.zip + .sig, or Tauri v2 -setup.exe + .sig)
+win_file, win_sig = find_signed_pair([".nsis.zip", "-setup.exe", ".exe"])
+if win_file and win_sig:
+    platforms["windows-x86_64"] = {"signature": win_sig, "url": base_url + win_file}
+
+manifest_path = os.path.join(release_dir, "latest.json")
+if not platforms:
+    if os.path.isfile(manifest_path):
+        os.remove(manifest_path)
+    print("[WARN] No signed updater artifacts (.sig) found in staging dir; skipping latest.json")
+    sys.exit(0)
+
+manifest = {
+    "version": version,
+    "notes": notes,
+    "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "git_commit": head_sha,
+    "platforms": platforms,
+}
+
+with open(manifest_path, "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2)
+    fh.write("\n")
+
+print(f"[OK] Generated {manifest_path} with platforms: {', '.join(sorted(platforms.keys()))}")
+PYEOF
+}
+
 # Upload final verified release assets to GitHub Release
 FINAL_RELEASE_ASSETS=()
 publish_release_assets() {
+  shopt -s nullglob
   local final_candidates=(
     "$RELEASE_DIR/iyou-home_${VERSION}_amd64.deb"
     "$RELEASE_DIR/iyou-home_${VERSION}_amd64.AppImage"
     "$RELEASE_DIR/iyou-home_${VERSION}_x64.dmg"
     "$RELEASE_DIR/iyou-home_${VERSION}_x64-setup.exe"
     "$RELEASE_DIR"/iyou-home-*.rpm
+    "$RELEASE_DIR"/*.app.tar.gz
+    "$RELEASE_DIR"/*.AppImage.tar.gz
+    "$RELEASE_DIR"/*.nsis.zip
+    "$RELEASE_DIR"/*.sig
+    "$RELEASE_DIR/latest.json"
     "$RELEASE_DIR/SHA256SUMS.txt"
     "$RELEASE_DIR/SHA256SUMS_LINUX.txt"
     "$RELEASE_DIR/SHA256SUMS_WINDOWS.txt"
     "$RELEASE_DIR/iyou-home_${VERSION}.torrent"
     "$RELEASE_DIR/MIRRORS.txt"
   )
+  shopt -u nullglob
   FINAL_RELEASE_ASSETS=()
   for a in "${final_candidates[@]}"; do
     [[ -f "$a" ]] && FINAL_RELEASE_ASSETS+=("$a")
@@ -2458,12 +2589,29 @@ if [[ "${SKIP_MAC:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SYNC_LIN
     fi
   else
     log "Building macOS bundle (local)"
+    prepare_updater_signing_env
     npm run tauri build
     dmg="$(find src-tauri/target/release/bundle/dmg -maxdepth 1 -name '*.dmg' -print -quit 2>/dev/null || true)"
     [[ -n "$dmg" && -f "$dmg" ]] || fail "no .dmg produced under src-tauri/target/release/bundle/dmg/"
     mkdir -p "$RELEASE_DIR"
     cp "$dmg" "$RELEASE_DIR/iyou-home_${VERSION}_x64.dmg"
     log "macOS bundle staged: iyou-home_${VERSION}_x64.dmg"
+
+    # Stage Tauri v2 macOS updater archive (.app.tar.gz) & Minisign signature (.sig)
+    mac_arch_suffix="$(uname -m 2>/dev/null || echo "x64")"
+    [[ "$mac_arch_suffix" == "arm64" ]] && mac_arch_suffix="aarch64"
+    [[ "$mac_arch_suffix" == "x86_64" ]] && mac_arch_suffix="x64"
+    mac_tar="$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app.tar.gz' -print -quit 2>/dev/null || true)"
+    if [[ -n "$mac_tar" && -f "$mac_tar" ]]; then
+      staged_mac_tar="iyou-home_${VERSION}_${mac_arch_suffix}.app.tar.gz"
+      cp "$mac_tar" "$RELEASE_DIR/$staged_mac_tar"
+      log "macOS updater archive staged: $staged_mac_tar"
+      mac_sig="${mac_tar}.sig"
+      if [[ -f "$mac_sig" ]]; then
+        cp "$mac_sig" "$RELEASE_DIR/${staged_mac_tar}.sig"
+        log "macOS updater signature staged: ${staged_mac_tar}.sig"
+      fi
+    fi
   fi
 else
   log "Skipping macOS build"
@@ -2493,9 +2641,11 @@ if [[ "${SKIP_LINUX:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SYNC_L
     mkdir -p "$RELEASE_DIR"
     dc13_fetch "~/build-cache/target/release/bundle/deb/*.deb" "$RELEASE_DIR" 2>/dev/null || dc13_fetch "~/build-runner/src-tauri/target/release/bundle/deb/*.deb" "$RELEASE_DIR"
     dc13_fetch "~/build-cache/target/release/bundle/appimage/*.AppImage" "$RELEASE_DIR" 2>/dev/null || dc13_fetch "~/build-runner/src-tauri/target/release/bundle/appimage/*.AppImage" "$RELEASE_DIR"
+    dc13_fetch "~/build-cache/target/release/bundle/appimage/*.AppImage.tar.gz" "$RELEASE_DIR" 2>/dev/null || dc13_fetch "~/build-runner/src-tauri/target/release/bundle/appimage/*.AppImage.tar.gz" "$RELEASE_DIR" 2>/dev/null || true
+    dc13_fetch "~/build-cache/target/release/bundle/appimage/*.sig" "$RELEASE_DIR" 2>/dev/null || dc13_fetch "~/build-runner/src-tauri/target/release/bundle/appimage/*.sig" "$RELEASE_DIR" 2>/dev/null || true
     dc13_fetch "~/build-cache/target/release/bundle/rpm/*.rpm" "$RELEASE_DIR" 2>/dev/null || dc13_fetch "~/build-runner/src-tauri/target/release/bundle/rpm/*.rpm" "$RELEASE_DIR" 2>/dev/null || true
 
-    log "Linux bundles staged via SSH: .deb, .AppImage (+ .rpm)"
+    log "Linux bundles staged via SSH: .deb, .AppImage (+ .rpm & updater artifacts)"
   else
     log "Deferring Linux build to self-hosted dc13 GitHub Actions runner (build-linux.yml triggered on tag push)"
   fi
@@ -2582,8 +2732,9 @@ fi
 
 # If specifically invoked with --sync-linux, finalize checksums, torrent, mirrors, QNAP seed, and upload then exit
 if [[ "${SYNC_LINUX_ONLY:-0}" == "1" ]]; then
-  log "Linux synchronization complete. Updating master checksums, torrent, mirrors, QNAP seed, and GitHub release..."
+  log "Linux synchronization complete. Updating master checksums, updater manifest, torrent, mirrors, QNAP seed, and GitHub release..."
   generate_checksums
+  generate_updater_manifest
   generate_bittorrent_and_mirrors
   if [[ "${SKIP_SEED:-0}" != "1" ]]; then
     seed_qnap_torrent
@@ -2607,8 +2758,9 @@ fi
 
 # If specifically invoked with --sync-windows, finalize checksums, torrent, mirrors, QNAP seed, and upload then exit
 if [[ "${SYNC_WINDOWS_ONLY:-0}" == "1" ]]; then
-  log "Windows synchronization complete. Updating master checksums, torrent, mirrors, QNAP seed, and GitHub release..."
+  log "Windows synchronization complete. Updating master checksums, updater manifest, torrent, mirrors, QNAP seed, and GitHub release..."
   generate_checksums
+  generate_updater_manifest
   generate_bittorrent_and_mirrors
   if [[ "${SKIP_SEED:-0}" != "1" ]]; then
     seed_qnap_torrent
@@ -2658,8 +2810,9 @@ else
   log "All expected platform bundles present in the payload."
 fi
 
-# ---------------------------------------------------------------- checksums
+# ---------------------------------------------------------------- checksums & updater manifest
 generate_checksums
+generate_updater_manifest
 
 # ---------------------------------------------------------------- mirrors & bittorrent
 generate_bittorrent_and_mirrors
