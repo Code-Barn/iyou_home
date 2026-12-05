@@ -1,4 +1,4 @@
-# AGENT.md — Project Zero Architecture & Invariants (v0.2.2 Sovereign Release)
+# AGENT.md — Project Zero Architecture & Invariants (v0.2.18+ Sovereign Release)
 
 This document serves as the canonical system reference, architecture specification, and root operational contract for the `iyou_home` sovereign identity hub and Personal Data Store (PDS) enclave.
 
@@ -101,17 +101,15 @@ Identity keys are derived deterministically from a single 32-byte cryptographic 
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ iyou_home v0.2.3 · SigBridge 🟢  Nostr 🟢  Blossom 🟢  Sync 🟢  [👤 Primary] │
+│ iyou_home v0.2.x · Enclave Active 🔒  [☀️/🌙] [⚙️ Tech] [✍️] [👤 Primary] │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│ [🛡️ Enclave] [📜 Credentials] [🔑 Vault] [⚙️ Services] [📊 Governance] [🛠️]│
+│ [🛡️ Enclave]     [🔑 Vault & Security]     [🖥️ Node Services]     [🛠️ Dev] │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │                                                                             │
-│  1. 🛡️ Enclave: Project Zero Persona Matrix, Contact Enclave & Disclosures   │
-│  2. 📜 Credentials: W3C VC Repository & Universal JSON/File Import         │
-│  3. 🔑 Vault & Recovery: Master Seed Reveal, .iyoubackup & Family Enclave   │
-│  4. ⚙️ Services: Daemon Switchboard (:9001-:9003, :5222), Invites & Admin   │
-│  5. 📊 Governance Auditor: Poll Integrity & Blossom BUD-01 Merkle Consensus │
-│  6. 🛠️ Developer Tools: Raw Signer & Local XMPP Loopback Harness (:5222)   │
+│  1. 🛡️ Enclave: Project Zero Persona Matrix, Contact Enclave & VCs          │
+│  2. 🔑 Vault & Security: Seed Reveal, .iyoubackup, App Lock & Updates       │
+│  3. 🖥️ Node Services: Services & Sync, Media & Audit, Invites & Admin       │
+│  4. 🛠️ Developer Tools (Dev Mode): Raw Signer & Local XMPP Harness (:5222)  │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -119,43 +117,30 @@ Identity keys are derived deterministically from a single 32-byte cryptographic 
 > **Note on Messaging Architecture**: User-facing messaging has been consolidated into the standalone `iyou_chat` satellite (`https://chat.iyou.me` or `http://127.0.0.1:8017` in local dev mode). `iyou_home` serves as the local Sovereign Enclave (signing bridge `:9001`, Blossom storage `:9002`, contact petname SSOT, and local XMPP daemon `:5222`). The legacy `PeerChat` UI is preserved under Developer Tools (`Local XMPP Loopback Harness (:5222)`) for raw diagnostics. External launcher buttons (`Open iyou_chat ↗`) in the Services panel and Contact List hand off directly to `iyou_chat`.
 
 1. **`🛡️ Enclave` (`ProjectZero.tsx`)**:
-   - Persona Matrix: Visual tier cards (L0 Anchor, L1 Public, L2+ Burners) with break-glass rotation.
+   - Persona Matrix: Single interactive 5-tier strip (L0 Anchor, L1 Public, L2+ Burners, L3 Roles, L4 Businesses) with break-glass rotation and RFC-006 `@handle` / `nip05` parity.
    - Contact Enclave: 3-tier trust badges (`Inner Circle`, `Trusted Alliance`, `Peer`), alias management, and selective disclosure card issuance/import.
-   - Sovereign Custody: WebAuthn PRF graduation import.
+   - Verified Cards (`TrustAssets.tsx`): W3C Verifiable Credential repository with persona filtering, linked VC presentation support over Port `9001`, and universal `[ + Import Credential ]` modal.
    - Cross-App Chat Launch: Contact actions hand off directly to `iyou_chat` satellite via `@tauri-apps/plugin-opener`.
-2. **`📜 Credentials` (`TrustAssets.tsx`)**:
-   - W3C Verifiable Credential repository with persona filtering and keyword search.
-   - Universal `[ + Import Credential ]` modal with W3C structural validation (`@context`, `type`, `issuer`, `credentialSubject`, `proof`).
-3. **`🔑 Vault & Recovery` (`KeysManager.tsx`)**:
+2. **`🔑 Vault & Security` (`KeysManager.tsx`)**:
    - Master Seed Reveal (typed `REVEAL MY SEED` confirmation, 10s countdown, 30s auto-dismiss).
    - Encrypted `.iyoubackup` export and restore (HKDF-SHA256 + AES-256-GCM) with full `ledgers/` archive.
-   - Mobile Pairing Station (`PairingModal.tsx` / `DevicePairing.tsx`): QR-based ECDH X25519 sealed seed transit.
-   - **Family & Delegations Enclave (`FamilyEnclave.tsx` & `PodBindingModal.tsx`, RFC-005)**:
-     - Dependent pod creation (under-13 managed, 13–17 teen delegate with revocation rights).
-     - Threshold multisig approval queue for high-risk identity modifications.
-4. **`⚙️ Services` (`ServiceSwitchPanel.tsx`)**:
-   - Daemon lifecycle switches: SigBridge (`:9001`, always-on), Blossom (`:9002`), Nostr personal relay (`:9003`), and local Prosody XMPP (`:5222`).
-   - Satellite Launcher: `Open iyou_chat ↗` launcher button linking to `https://chat.iyou.me` (or `http://127.0.0.1:8017` in dev mode).
-   - Offline Media Vault (BUD-01 Blossom blob inspector, upload, and deletion).
-   - Invite Manager & Referral Tree.
-5. **`📊 Governance Auditor` (`GovernanceAuditor.tsx`)**:
-   - Real-time cryptographic validation of civic polls, multi-relay gossip integrity, and Blossom Merkle consensus snapshots.
-6. **`🛠️ Developer Tools` (`DeveloperTools.tsx`, Developer Mode Only)**:
+   - Mobile Pairing Station (`PairingModal.tsx` / `DevicePairing.tsx`): QR-based ECDH X25519 sealed seed transit and inline two-step device revocation (no `WKWebView` `window.confirm` dialogs).
+   - **Family & Delegations Enclave (`FamilyEnclave.tsx` & `PodBindingModal.tsx`, RFC-005)**: Custodial child pods, 3-share Shamir escrow distribution, supervisory grants (`kind:9114`), and 2-of-3 seed recovery.
+   - **Enclave Lock & Native Biometrics (`AppLockOverlay.tsx`, `biometrics_macos.m`)**: Native macOS `LocalAuthentication` (`LAContext`) tries `LAPolicyDeviceOwnerAuthenticationWithBiometrics` and automatically fails over to `LAPolicyDeviceOwnerAuthentication` (Touch ID + macOS user-password sheet). `biometric_only` hides the 6-digit PIN form behind a subtle `Use PIN instead` toggle; `biometric_plus_passphrase` enforces sequential 2FA; `passphrase_only` disables biometrics. Includes non-bricking **Master Seed Recovery** (`enclave_unlock_with_seed`).
+   - **Sovereign Updater & Rollback (`UpdateVettingModal.tsx`, `updater.rs`)**: Real `tauri-plugin-updater` checks against GitHub Releases `latest.json` verified with embedded Minisign pubkey (`A4A90C6E8E5ED7EA`), staging `bin/iyou-home.previous` before install and calling `app.restart()`.
+   - **Danger Zone**: Portaled `WIPE VAULT` typed confirmation modal invoking `wipe_and_regenerate_vault` (refuses when locked, wipes vault/contacts/pairing/cache, preserves theme & Simple Mode, bootstraps fresh L0+L1 keys) + One-Click Binary Rollback.
+   - Global Session Revocation Kill-Switch (signs `GLOBAL_SESSION_REVOKE` token dispatched to IdP).
+3. **`🖥️ Node Services` (`ServiceSwitchPanel.tsx`)**:
+   - **3 Consolidated Intent-Based Sub-Views**:
+     1. `⚙️ Services & Sync` (`Services` in Simple Mode): Collapsible Sovereignty HUD (`SovereigntyStatusPanel.tsx`), Sovereign Footprint (`SovereignFootprint.tsx`), daemon switchboard (`:9001`, `:9002`, `:9003`, `:5222`), `Open iyou_chat ↗`, and Sync-to-Home controls.
+     2. `🗄️ Media & Audit` (`Saved Media` in Simple Mode): Blossom local blob browser (`BlossomBrowser.tsx`), plus collapsible `GovernanceAuditor.tsx` (`🔍 Poll & Merkle Snapshot Auditor`) in Tech Mode.
+     3. `📨 Invites & Admin` (`Invites` in Simple Mode): RFC-002 capability tokens and admission ledger (`InviteManager.tsx`), plus collapsible `AdminPanel.tsx` (`🛡️ Satellite Admin & Moderation`) when authorized via `admin_probe` or in Tech Mode.
+4. **`🛠️ Developer Tools` (`DeveloperTools.tsx`, Developer Mode Only)**:
    - Raw Challenge Signer (`SovereignSigner.tsx`): Ad-hoc challenge signing across all active Level 1/2 personas.
    - Local XMPP Loopback Harness (`:5222`): Collapsible diagnostic harness mounting legacy `PeerChat.tsx` for raw local loopback testing.
-     - Custodial child pods, 3-share Shamir escrow distribution, supervisory grants (`kind:9114`), and 2-of-3 seed recovery.
-   - Global Session Revocation Kill-Switch (signs `GLOBAL_SESSION_REVOKE` token dispatched to IdP).
-5. **`⚙️ Services` (`ServiceSwitchPanel.tsx`)**:
-   - **4 Sub-Views**:
-     1. `⚙️ Daemons & Protocols`: Daemon switchboard (:9001, :9002, :9003, :5222), Sovereignty HUD (`SovereigntyStatusPanel.tsx`), and Sync-to-Home pipeline.
-     2. `🗄️ Offline Media Vault`: Blossom local blob browser (`BlossomBrowser.tsx`).
-     3. `📨 Invites & Referrals`: RFC-002 capability tokens and admission ledger (`InviteManager.tsx`).
-     4. `🛡️ Admin`: RFC-003 operator moderation panel (`AdminPanel.tsx` & `BanModal.tsx`).
-6. **`📊 Governance Auditor` (`GovernanceAuditor.tsx`)**:
-   - Blossom BUD-01 and IPFS vote snapshot verification.
-   - Local second-preimage resistant SHA-256 Merkle root computation over ballot records.
-7. **`🧪 Manual Signer` (`SovereignSigner.tsx`)**:
-   - Raw cryptographic challenge verification gated behind the Developer Mode footer toggle.
+5. **Workstation UX (`App.tsx`, `WhatsNewBanner.tsx`, `ShortcutHelpModal.tsx`)**:
+   - Post-update `"✨ Updated to vX.Y.Z"` dismissible banner keyed on `localStorage["iyou_last_seen_version"]` (silent on greenfield installs).
+   - Global keyboard shortcuts (`Cmd/Ctrl+L` lock, `Cmd/Ctrl+1–3` / `4` tab switching, `?` cheat-sheet modal, `Esc` dismiss), ignored inside editable inputs and while locked.
 
 ---
 
@@ -334,15 +319,17 @@ All commands below are registered in `tauri::generate_handler!` (`src-tauri/src/
 ### Application Updater & Rollback
 - `get_update_preferences`: Returns update channel and auto-update configuration.
 - `set_update_preferences`: Persists update preferences.
-- `check_for_update_vetting`: Checks for vetted application binary release.
-- `install_vetted_update`: Downloads and installs verified update binary.
+- `check_for_update_vetting`: Queries `tauri_plugin_updater` (`latest.json` on GitHub Releases, verified against `tauri.conf.json` Minisign pubkey `A4A90C6E8E5ED7EA`), caches pending `Update` in `PendingUpdateState`, and surfaces network/signature errors directly without false up-to-date states.
+- `install_vetted_update`: Stages the active binary to `bin/iyou-home.previous` for rollback, runs `update.download_and_install(...)` with Minisign signature verification, and calls `app.restart()`.
 - `rollback_to_previous_binary`: Reverts to cached previous binary on failure.
 - `has_rollback_binary`: Checks if a rollback binary is present on disk.
 
 ### App Lock, Biometrics & Security
-- `set_enclave_locked`: Manually locks or unlocks the enclave.
-- `get_enclave_lock_status`: Returns boolean locked status.
-- `verify_biometric_auth`: Verifies macOS Touch ID or Windows Hello biometric authentication.
+- `enclave_lock` / `enclave_unlock` / `set_enclave_locked`: Locks or authenticates unlock of the enclave respecting `biometric_only`, `passphrase_only`, and `biometric_plus_passphrase` postures.
+- `enclave_unlock_with_seed`: Constant-time 32-byte Master Seed verification recovery unlock (prevents lockout across ad-hoc binary rebuilds or hardware changes).
+- `wipe_and_regenerate_vault`: Fail-closed factory reset (requires unlocked enclave); removes vault, contacts, pairing, and persona cache, resets lock/onboarding flags while preserving theme & Simple Mode, and bootstraps fresh L0+L1 keys.
+- `get_enclave_lock_status` / `get_enclave_status`: Returns live locked posture, lock mode, and signing grace window telemetry.
+- `verify_biometric_auth`: Native macOS `LAContext` (`LAPolicyDeviceOwnerAuthenticationWithBiometrics` with automatic `LAPolicyDeviceOwnerAuthentication` macOS password failover) returning structured error codes (`ERR_BIOMETRIC_CANCELLED`, `ERR_BIOMETRIC_NOT_ENROLLED`, `ERR_BIOMETRIC_UNAVAILABLE`, `ERR_BIOMETRIC_LOCKOUT`).
 - `get_tls_status`: Resolves TLS certificate health and expiration status for Port 9001.
 
 ### Utilities & I/O

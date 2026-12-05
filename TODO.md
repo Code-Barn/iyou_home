@@ -1,7 +1,7 @@
 # TODO — iyou_home (Tauri/Rust Local Enclave)
 
 **Codified from:** `docs/RELEASE_SPEC_V2.md`  
-**Last updated:** 2026-09-12 (Phase 13: Sovereign Packaging — v0.2.0 verified on `dc13`)
+**Last updated:** 2026-12-05 (v0.2.18 real Tauri auto-updater & v0.2.19 beta polish)
 
 ---
 
@@ -209,6 +209,17 @@ All execution phases are complete and verified across both backend and frontend.
 - [x] **15.6** Project Zero Air-Gap & Revocation: Level 0 air-gap protection (`ERR_ANCHOR_AIRGAPPED`), Nostr Kind 9113 attestation revocation ingestion on relay mesh, and `is_dependent_leaf` boundary enforcement.
 - [x] **15.7** 3-Tab Consolidation: Primary navigation organized into `🛡️ Enclave`, `🔑 Vault & Security`, and `🖥️ Node Services`.
 - [x] **15.8** UI & Posture Polish: Lock Posture Pulse in global header with instant `🔒 Lock`, high-contrast `EnclaveSegmentedPill`, and Daylight/Obsidian theme support.
+
+---
+
+### Phase 16: Pre-Beta Hardening, Real Tauri Updater & Workstation Polish (`v0.2.16`–`v0.2.19`)
+> Deduplicated Enclave IA, 3-sub-tab Node Services, native macOS biometric failover, real `tauri-plugin-updater` `latest.json` signing, and beta UX polish.
+
+- [x] **16.1** Enclave & Node Services Consolidation (`v0.2.16`): Removed duplicate static L0/L1/L2 hero stat row in `ProjectZero.tsx`, consolidated `Node Services` into 3 intent-based sub-tabs (`Services & Sync`, `Media & Audit` with collapsible `GovernanceAuditor`, `Invites & Admin` with collapsible `AdminPanel`), fixed linked L1→L2 VC presentations in `submit_ws_credential_presentation`, and pruned orphaned `IpfsArchiveViewer.tsx`.
+- [x] **16.2** Self-Hosted CI & Release Hardening (`v0.2.16`–`v0.2.17`): Pre-bump pre-flight checks, automatic `ProxyJump k3s` fallback for `dc13`/`qnap`, `--mac-only` flag, and dedicated `.github/workflows/build-linux.yml` on self-hosted `dc13` (`permissions: contents: write`, incremental `/home/dc13/build-cache/target`).
+- [x] **16.3** `WKWebView` Wipe Modal, macOS Biometric Failover & Seed Recovery (`v0.2.17`): Added fail-closed `wipe_and_regenerate_vault` command + portaled `WIPE VAULT` confirmation modal (and inline companion revocation in `PairedDeviceList.tsx`), fixed macOS `LAContext` to fail over from `LAPolicyDeviceOwnerAuthenticationWithBiometrics` to `LAPolicyDeviceOwnerAuthentication` with structured `ERR_BIOMETRIC_*` codes, removed broken WebAuthn PRF fallthrough in `AppLockOverlay.tsx`, hid PIN input behind `Use PIN instead` in `biometric_only` mode, and added constant-time `enclave_unlock_with_seed` recovery.
+- [x] **16.4** Real `tauri-plugin-updater` & Minisign `latest.json` Pipeline (`v0.2.18`): Enabled `bundle.createUpdaterArtifacts: true` + `updater:default` capability, wired `check_for_update_vetting` and `install_vetted_update` to `tauri_plugin_updater::UpdaterExt` with rollback staging + `app.restart()`, exported `TAURI_SIGNING_PRIVATE_KEY` in `scripts/release.sh` and CI workflows, generated signed Tauri v2 `latest.json`, fixed `UpdateVettingModal` compare URL (`Code-Barn/iyou_home`), and added tray/menu update feedback toast.
+- [x] **16.5** Beta Polish Bundle (`v0.2.19`): Dynamic commit-derived release notes in `latest.json`, post-update `WhatsNewBanner` (`localStorage["iyou_last_seen_version"]`), global workstation keyboard shortcuts (`Cmd/Ctrl+L`, `Cmd/Ctrl+1–4`, `?` cheat-sheet modal), and `256×256` optimized `app-icon.png`.
 
 ---
 
