@@ -58,6 +58,9 @@ jobs:
         run: npm ci
 
       - name: Build Tauri Linux Bundles
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri build
 
       - name: Verify Release Binary Contains No Private Key (SEC-002)
@@ -82,6 +85,7 @@ jobs:
           shopt -s nullglob
           deb_files=("$CARGO_TARGET_DIR"/release/bundle/deb/*.deb)
           app_files=("$CARGO_TARGET_DIR"/release/bundle/appimage/*.AppImage)
+          app_updater_files=("$CARGO_TARGET_DIR"/release/bundle/appimage/*.tar.gz "$CARGO_TARGET_DIR"/release/bundle/appimage/*.sig)
           rpm_files=("$CARGO_TARGET_DIR"/release/bundle/rpm/*.rpm)
 
           if (( ${#deb_files[@]} == 0 )); then
@@ -95,6 +99,9 @@ jobs:
 
           cp "${deb_files[@]}" release-artifacts/
           cp "${app_files[@]}" release-artifacts/
+          if (( ${#app_updater_files[@]} > 0 )); then
+            cp "${app_updater_files[@]}" release-artifacts/
+          fi
           if (( ${#rpm_files[@]} > 0 )); then
             cp "${rpm_files[@]}" release-artifacts/
           fi

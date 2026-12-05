@@ -5109,13 +5109,50 @@ fn set_update_preferences(app: AppHandle, prefs: updater::UpdatePreferences) -> 
     save_preferences(&app, &user_prefs)
 }
 
+struct PendingUpdateState(Mutex<Option<tauri_plugin_updater::Update>>);
+
+fn build_app_updater(
+    app: &AppHandle,
+    prefs: &updater::UpdatePreferences,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    if let Some(custom_url) = prefs
+        .custom_manifest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let parsed = tauri::Url::parse(custom_url)
+            .map_err(|e| format!("Invalid custom update manifest URL '{}': {}", custom_url, e))?;
+        return app
+            .updater_builder()
+            .endpoints(vec![parsed])
+            .map_err(|e| format!("Failed to configure custom updater endpoint: {}", e))?
+            .build()
+            .map_err(|e| format!("Failed to initialize updater: {}", e));
+    }
+    app.updater()
+        .map_err(|e| format!("Failed to initialize updater: {}", e))
+}
+
 #[tauri::command]
 async fn check_for_update_vetting(
     app: AppHandle,
+    pending_update: State<'_, PendingUpdateState>,
     force: Option<bool>,
 ) -> Result<Option<updater::UpdateMetadata>, String> {
+    let is_forced = force.unwrap_or(false);
     let mut user_prefs = load_preferences(&app);
-    let result = updater::query_update_metadata(&user_prefs.update_preferences, force.unwrap_or(false)).await?;
+    if updater::should_skip_check(&user_prefs.update_preferences, is_forced) {
+        return Ok(None);
+    }
+
+    let app_updater = build_app_updater(&app, &user_prefs.update_preferences)?;
+    let check_result = app_updater
+        .check()
+        .await
+        .map_err(|e| format!("Update check failed: {}", e))?;
+
     user_prefs.update_preferences.last_checked_at = Some(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5123,18 +5160,72 @@ async fn check_for_update_vetting(
             .as_secs(),
     );
     let _ = save_preferences(&app, &user_prefs);
-    Ok(result)
+
+    match check_result {
+        Some(update) => {
+            if updater::is_version_ignored(&user_prefs.update_preferences, &update.version, is_forced) {
+                if let Ok(mut guard) = pending_update.0.lock() {
+                    *guard = None;
+                }
+                return Ok(None);
+            }
+            let metadata = updater::metadata_from_tauri_update(&update);
+            if let Ok(mut guard) = pending_update.0.lock() {
+                *guard = Some(update);
+            }
+            Ok(Some(metadata))
+        }
+        None => {
+            if let Ok(mut guard) = pending_update.0.lock() {
+                *guard = None;
+            }
+            Ok(None)
+        }
+    }
 }
 
 #[tauri::command]
-fn install_vetted_update(app: AppHandle, _target_version: String) -> Result<(), String> {
+async fn install_vetted_update(
+    app: AppHandle,
+    pending_update: State<'_, PendingUpdateState>,
+    target_version: String,
+) -> Result<(), String> {
     let app_data = app
         .path()
         .app_local_data_dir()
         .map_err(|e| format!("Failed to get app data dir: {}", e))?;
 
+    // 1. Stage the currently running binary first so One-Click Binary Rollback remains intact.
     updater::stage_binary_for_rollback(&app_data)?;
-    Ok(())
+
+    // 2. Take the cached pending update (or re-fetch via tauri-plugin-updater if none cached).
+    let cached = pending_update
+        .0
+        .lock()
+        .map_err(|_| "Failed to lock pending update state".to_string())?
+        .take();
+
+    let update = match cached {
+        Some(u) if target_version.is_empty() || u.version == target_version => u,
+        _ => {
+            let user_prefs = load_preferences(&app);
+            let app_updater = build_app_updater(&app, &user_prefs.update_preferences)?;
+            app_updater
+                .check()
+                .await
+                .map_err(|e| format!("Failed to verify update manifest before install: {}", e))?
+                .ok_or_else(|| "No update available to install".to_string())?
+        }
+    };
+
+    // 3. Download, cryptographically verify Minisign signature against plugins.updater.pubkey, and install.
+    update
+        .download_and_install(|_chunk_len, _content_len| {}, || {})
+        .await
+        .map_err(|e| format!("Failed to download, verify, or install update: {}", e))?;
+
+    // 4. Restart into the newly installed binary.
+    app.restart();
 }
 
 #[tauri::command]
@@ -5178,12 +5269,14 @@ pub fn run() {
     let ws_state = WsState::default();
     let transit_state = TransitState::default();
     let pairing_state = pairing::PairFrameState::default();
+    let pending_update_state = PendingUpdateState(Mutex::new(None));
 
     let builder = tauri::Builder::default()
         .manage(service_state)
         .manage(ws_state)
         .manage(transit_state)
         .manage(pairing_state)
+        .manage(pending_update_state)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())

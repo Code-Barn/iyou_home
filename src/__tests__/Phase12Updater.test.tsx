@@ -42,6 +42,7 @@ const mockUpdatePrefs: UpdatePreferences = {
 };
 
 let currentUpdate: UpdateMetadata | null = mockUpdateMetadata;
+let currentUpdateError: Error | null = null;
 let currentPrefs: UpdatePreferences = mockUpdatePrefs;
 let currentHasRollback = true;
 
@@ -54,7 +55,9 @@ const mockInvoke = vi.hoisted(() =>
         if (args?.prefs) currentPrefs = args.prefs as UpdatePreferences;
         return Promise.resolve();
       case "check_for_update_vetting":
-        return Promise.resolve(currentUpdate);
+        return currentUpdateError
+          ? Promise.reject(currentUpdateError)
+          : Promise.resolve(currentUpdate);
       case "install_vetted_update":
         return Promise.resolve();
       case "has_rollback_binary":
@@ -113,8 +116,16 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: mockInvoke,
 }));
 
+const mockEventListeners = vi.hoisted(() => ({} as Record<string, Array<(e: unknown) => void>>));
+
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => {}),
+  listen: vi.fn((event: string, cb: (e: unknown) => void) => {
+    if (!mockEventListeners[event]) mockEventListeners[event] = [];
+    mockEventListeners[event].push(cb);
+    return Promise.resolve(() => {
+      mockEventListeners[event] = (mockEventListeners[event] || []).filter((fn) => fn !== cb);
+    });
+  }),
 }));
 
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({
@@ -139,7 +150,11 @@ describe("UpdateVettingModal Phase 12", () => {
     expect(screen.getByText("Cryptographic Release Vetting")).toBeInTheDocument();
     expect(screen.getByText("v0.2.0")).toBeInTheDocument();
     expect(screen.getByText("v0.2.1")).toBeInTheDocument();
-    expect(screen.getByText("View Source Diff ↗")).toBeInTheDocument();
+    const diffLink = screen.getByRole("link", { name: /View Source Diff/i });
+    expect(diffLink).toHaveAttribute(
+      "href",
+      "https://github.com/Code-Barn/iyou_home/compare/v0.2.0...v0.2.1",
+    );
     expect(screen.getByText(/4b9f2130e6dfb2ef784ac3690d70b77a0642f567812a809f456c6ef2e76f9012/i)).toBeInTheDocument();
     expect(screen.getByText("✓ Verified Public Key")).toBeInTheDocument();
     expect(screen.getByText(/Phase 11 & 12 Sovereign Updates/i)).toBeInTheDocument();
@@ -283,6 +298,7 @@ describe("GlobalStatusBar Update Notification Phase 12", () => {
   beforeEach(() => {
     mockInvoke.mockClear();
     currentUpdate = mockUpdateMetadata;
+    currentUpdateError = null;
   });
 
   it("renders non-intrusive update badge in header and opens vetting modal on click", async () => {
@@ -299,5 +315,39 @@ describe("GlobalStatusBar Update Notification Phase 12", () => {
     });
 
     expect(screen.getByText("Cryptographic Release Vetting")).toBeInTheDocument();
+  });
+
+  it("shows non-intrusive up-to-date and error feedback banners on tray check-updates", async () => {
+    currentUpdate = null;
+    Object.keys(mockEventListeners).forEach((k) => delete mockEventListeners[k]);
+
+    render(<GlobalStatusBar onNavigateEnclave={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(mockEventListeners["app://check-updates"]?.length).toBeGreaterThan(0);
+    });
+
+    // 1. Trigger forced tray check when already up to date
+    await act(async () => {
+      mockEventListeners["app://check-updates"]?.forEach((cb) => cb({}));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("update-check-toast")).toHaveTextContent(/iyou_home is up to date/i);
+    });
+
+    // 2. Trigger forced tray check when updater returns an error
+    currentUpdateError = new Error("Minisign signature verification failed");
+
+    await act(async () => {
+      mockEventListeners["app://check-updates"]?.forEach((cb) => cb({}));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("update-check-toast")).toHaveTextContent(
+        /Update check failed: Minisign signature verification failed/i,
+      );
+    });
+    currentUpdateError = null;
   });
 });

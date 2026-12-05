@@ -19,9 +19,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_UPDATE_MANIFEST_URL: &str = "https://updates.iyou.me/home/latest.json";
-#[allow(dead_code)]
-pub const MINISIGN_PUBLIC_KEY: &str = "RWQUVz81iYkLd...ByersBrandsSovereignReleaseKey";
+pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
+    "https://github.com/Code-Barn/iyou_home/releases/latest/download/latest.json";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -153,11 +152,67 @@ pub fn is_rollback_available(app_data_dir: &Path) -> bool {
     get_rollback_path(app_data_dir).exists()
 }
 
+pub fn should_skip_check(prefs: &UpdatePreferences, force: bool) -> bool {
+    prefs.policy == UpdatePolicy::Locked && !force
+}
+
+pub fn is_version_ignored(prefs: &UpdatePreferences, target_version: &str, force: bool) -> bool {
+    if force {
+        return false;
+    }
+    prefs
+        .ignored_version
+        .as_deref()
+        .map(|ignored| ignored == target_version)
+        .unwrap_or(false)
+}
+
+/// Maps a validated `tauri_plugin_updater::Update` handle into the UI vetting payload.
+pub fn metadata_from_tauri_update(update: &tauri_plugin_updater::Update) -> UpdateMetadata {
+    let git_commit_hash = update
+        .raw_json
+        .get("git_commit")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("release-head")
+        .to_string();
+
+    let binary_sha256 = update
+        .raw_json
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    let release_notes = update
+        .body
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Sovereign release improvements".to_string());
+
+    let published_at = update
+        .date
+        .map(|d| d.unix_timestamp().max(0) as u64)
+        .unwrap_or_else(now_unix);
+
+    UpdateMetadata {
+        current_version: update.current_version.clone(),
+        target_version: update.version.clone(),
+        git_commit_hash,
+        binary_sha256,
+        minisign_signature: update.signature.clone(),
+        release_notes,
+        published_at,
+        download_url: update.download_url.to_string(),
+    }
+}
+
+#[allow(dead_code)]
 pub async fn query_update_metadata(
     prefs: &UpdatePreferences,
     force: bool,
 ) -> Result<Option<UpdateMetadata>, String> {
-    if prefs.policy == UpdatePolicy::Locked && !force {
+    if should_skip_check(prefs, force) {
         return Ok(None);
     }
 
@@ -169,7 +224,7 @@ pub async fn query_update_metadata(
 
     // Fetch manifest over HTTPS
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(8))
         .build()
         .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
@@ -179,9 +234,7 @@ pub async fn query_update_metadata(
             return Err(format!("Manifest returned status {}", r.status()));
         }
         Err(e) => {
-            // If network is offline or unresolvable in dev/offline mode, return None gracefully
-            eprintln!("Update manifest check unreachable ({}): {}", manifest_url, e);
-            return Ok(None);
+            return Err(format!("Update server unreachable ({}): {}", manifest_url, e));
         }
     };
 
@@ -194,10 +247,8 @@ pub async fn query_update_metadata(
         return Ok(None);
     }
 
-    if let Some(ignored) = &prefs.ignored_version {
-        if ignored == &manifest.version && !force {
-            return Ok(None);
-        }
+    if is_version_ignored(prefs, &manifest.version, force) {
+        return Ok(None);
     }
 
     let git_commit_hash = manifest.git_commit.unwrap_or_else(|| "release-head".to_string());
