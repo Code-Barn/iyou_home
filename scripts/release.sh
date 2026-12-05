@@ -1711,10 +1711,10 @@ prepare_updater_signing_env() {
     return 0
   fi
 
-  local key_path="${TAURI_SIGNING_PRIVATE_KEY_PATH:-$HOME/.tauri/iyou_home_signer.key}"
-  if [[ -f "$key_path" ]]; then
-    export TAURI_SIGNING_PRIVATE_KEY_PATH="$key_path"
-    log "Tauri updater signing: using key at ${TAURI_SIGNING_PRIVATE_KEY_PATH}"
+  local key_file="${TAURI_SIGNING_PRIVATE_KEY_PATH:-$HOME/.tauri/iyou_home_signer.key}"
+  if [[ -f "$key_file" ]]; then
+    export TAURI_SIGNING_PRIVATE_KEY="$(cat "$key_file")"
+    log "Tauri updater signing: loaded TAURI_SIGNING_PRIVATE_KEY from ${key_file}"
     if [[ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD+x}" ]]; then
       if [[ -r /dev/tty ]]; then
         local signing_pw=""
@@ -1726,7 +1726,7 @@ prepare_updater_signing_env() {
       fi
     fi
   else
-    warn "No Tauri updater signing key found at '${key_path}' and TAURI_SIGNING_PRIVATE_KEY is unset."
+    warn "No Tauri updater signing key found at '${key_file}' and TAURI_SIGNING_PRIVATE_KEY is unset."
     warn "Set TAURI_SIGNING_PRIVATE_KEY or TAURI_SIGNING_PRIVATE_KEY_PATH (or SKIP_UPDATER_SIGN=1) to emit signed .sig updater bundles."
   fi
 }
