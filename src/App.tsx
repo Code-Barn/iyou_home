@@ -32,6 +32,8 @@ import DeveloperTools from "./components/DeveloperTools";
 import TrustAssets from "./components/TrustAssets";
 import WsSignPopup from "./components/WsSignPopup";
 import ProjectZero from "./components/enclave/ProjectZero";
+import WhatsNewBanner from "./components/updater/WhatsNewBanner";
+import ShortcutHelpModal from "./components/ShortcutHelpModal";
 import { openExternalUrl, getChatAppUrl } from "./lib/externalLauncher";
 import { SimpleModeContext } from "./context/SimpleModeContext";
 import "./App.css";
@@ -142,6 +144,7 @@ function App() {
   // mid-ceremony. Cleared by `handleInitialized` after services start.
   const [gatewayActive, setGatewayActive] = useState(false);
   const [isAppLocked, setIsAppLocked] = useState(false);
+  const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [authSessionValidUntil, setAuthSessionValidUntil] = useState<number>(0);
   const lastActivityRef = useRef<number>(Date.now());
 
@@ -401,6 +404,71 @@ function App() {
     invoke("set_enclave_locked", { locked: isAppLocked }).catch(() => {});
   }, [isAppLocked]);
 
+  const handleLockEnclave = useCallback(() => {
+    setShowShortcutsModal(false);
+    setIsAppLocked(true);
+    setAuthSessionValidUntil(0);
+    invoke("enclave_lock").catch(() => {});
+  }, []);
+
+  // Global workstation keyboard shortcuts:
+  // - Cmd/Ctrl + L: Lock enclave immediately
+  // - Cmd/Ctrl + 1/2/3 (/4 in Dev Mode): Switch primary workspace tabs
+  // - ? (without Cmd/Ctrl/Alt): Toggle keyboard shortcuts cheat-sheet
+  useEffect(() => {
+    if (isAppLocked || showGateway || !isVaultReady) return;
+
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (target.isContentEditable) return true;
+      return Boolean(target.closest('[contenteditable="true"]'));
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (isEditableTarget(e.target)) return;
+
+      const hasPrimaryModifier = e.metaKey || e.ctrlKey;
+      if (hasPrimaryModifier && !e.altKey && !e.shiftKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === "l") {
+          e.preventDefault();
+          handleLockEnclave();
+          return;
+        }
+        if (e.key === "1") {
+          e.preventDefault();
+          setActiveTab("enclave");
+          return;
+        }
+        if (e.key === "2") {
+          e.preventDefault();
+          setActiveTab("vault");
+          return;
+        }
+        if (e.key === "3") {
+          e.preventDefault();
+          setActiveTab("services");
+          return;
+        }
+        if (e.key === "4" && showDevMode) {
+          e.preventDefault();
+          setActiveTab("devtools");
+          return;
+        }
+      }
+
+      if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setShowShortcutsModal((prev) => !prev);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isAppLocked, showGateway, isVaultReady, showDevMode, handleLockEnclave]);
+
   // External chat handoff: launch standalone iyou_chat satellite with target peer
   const openChat = useCallback((target: ChatPeerTarget) => {
     void openExternalUrl(getChatAppUrl(target.peerId));
@@ -531,7 +599,7 @@ function App() {
           simpleMode={prefs?.simple_mode ?? false}
           onSimpleModeToggle={handleToggleSimpleMode}
           isLocked={isAppLocked}
-          onLock={() => setIsAppLocked(true)}
+          onLock={handleLockEnclave}
           onUnlockRequest={() => setIsAppLocked(true)}
         />
 
@@ -554,6 +622,9 @@ function App() {
       </header>
 
       <main className="container">
+        {!isAppLocked && !showGateway && isVaultReady && (!prefs || prefs.seed_backup_confirmed) && (
+          <WhatsNewBanner />
+        )}
         <div className="tab-content">
           {activeTab === "enclave" && (
             <ProjectZero
@@ -578,8 +649,8 @@ function App() {
           )}
         </div>
 
-        {/* Footer with Dev Mode Toggle */}
-        <div className="app-footer">
+        {/* Footer with Dev Mode Toggle & Keyboard Shortcuts Trigger */}
+        <div className="app-footer" style={{ gap: "1.25rem", alignItems: "center", flexWrap: "wrap" }}>
           <label className="dev-mode-toggle">
             <input
               type="checkbox"
@@ -588,8 +659,34 @@ function App() {
             />
             Developer Mode
           </label>
+          <button
+            type="button"
+            data-testid="shortcuts-trigger-btn"
+            onClick={() => setShowShortcutsModal(true)}
+            style={{
+              background: "transparent",
+              border: "1px solid var(--border-card)",
+              borderRadius: "6px",
+              color: "var(--text-muted)",
+              fontSize: "0.78rem",
+              padding: "0.2rem 0.55rem",
+              cursor: "pointer",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "0.3rem",
+            }}
+          >
+            {"\u2328\uFE0F"} Shortcuts (?)
+          </button>
         </div>
       </main>
+
+      {/* Workstation Keyboard Shortcuts Cheat-Sheet */}
+      <ShortcutHelpModal
+        isOpen={showShortcutsModal}
+        onClose={() => setShowShortcutsModal(false)}
+        showDevMode={showDevMode}
+      />
 
       {/* App Lock Overlay */}
       {isAppLocked && (

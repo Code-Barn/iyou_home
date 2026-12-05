@@ -1745,7 +1745,21 @@ generate_updater_manifest() {
   host_arch="$(uname -m 2>/dev/null || echo "x86_64")"
   local head_sha
   head_sha="$(git rev-parse HEAD 2>/dev/null || echo "release-head")"
-  local release_notes="${RELEASE_NOTES:-iyou_home v${VERSION} sovereign enclave release}"
+  local release_notes="${RELEASE_NOTES:-}"
+  if [[ -z "$release_notes" ]]; then
+    local prev_tag auto_notes
+    prev_tag="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
+    if [[ -n "$prev_tag" ]]; then
+      auto_notes="$(git log "${prev_tag}..HEAD" --no-merges --pretty=format:"• %s" 2>/dev/null | grep -v -E '^• chore\(release\):' || true)"
+    else
+      auto_notes="$(git log -n 10 --no-merges --pretty=format:"• %s" 2>/dev/null | grep -v -E '^• chore\(release\):' || true)"
+    fi
+    if [[ -n "$auto_notes" ]]; then
+      release_notes="$auto_notes"
+    else
+      release_notes="iyou_home v${VERSION} sovereign enclave release"
+    fi
+  fi
 
   log "Generating Tauri v2 updater manifest (${RELEASE_DIR}/latest.json)"
   "$PYTHON_BIN" - "$RELEASE_DIR" "$VERSION" "$REPO" "$host_arch" "$head_sha" "$release_notes" << 'PYEOF'
