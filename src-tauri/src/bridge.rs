@@ -18,15 +18,21 @@
 use futures_util::{SinkExt, StreamExt};
 use serde_json;
 
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    ErrorResponse as WsErrorResponse, Request as WsRequest, Response as WsResponse,
+};
+use tokio_tungstenite::tungstenite::http::{HeaderValue as WsHeaderValue, StatusCode as WsStatusCode};
 use tokio_tungstenite::tungstenite::Message;
 
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 
 use crate::certs::{resolve_tls_assets, ReadBuffered};
@@ -193,33 +199,324 @@ fn is_websocket_upgrade_request(data: &[u8]) -> bool {
     has_upgrade && has_connection_upgrade && has_ws_key
 }
 
+fn bind_loopback_v4(port: u16) -> std::io::Result<TcpListener> {
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(unix)]
+    sock.set_reuse_address(true)?;
+    sock.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)))?;
+    sock.listen(128)?;
+    sock.set_nonblocking(true)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    TcpListener::from_std(std_listener)
+}
+
+fn bind_loopback_v6(port: u16) -> std::io::Result<TcpListener> {
+    let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    // Enforce IPV6_V6ONLY so [::1] never accepts IPv4-mapped traffic or collides with 127.0.0.1.
+    sock.set_only_v6(true)?;
+    #[cfg(unix)]
+    sock.set_reuse_address(true)?;
+    sock.bind(&SockAddr::from(SocketAddrV6::new(
+        Ipv6Addr::LOCALHOST,
+        port,
+        0,
+        0,
+    )))?;
+    sock.listen(128)?;
+    sock.set_nonblocking(true)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    TcpListener::from_std(std_listener)
+}
+
+/// Bind explicit dual-loopback TCP listeners (`127.0.0.1:<port>` and `[::1]:<port>` with
+/// `IPV6_V6ONLY`) without ever binding wildcard `0.0.0.0` or `[::]` interfaces.
+///
+/// If the host OS has IPv6 loopback disabled, logs a warning and degrades cleanly to IPv4-only.
+pub fn bind_dual_loopback(port: u16) -> std::io::Result<(TcpListener, Option<TcpListener>)> {
+    let listener_v4 = bind_loopback_v4(port)?;
+    let target_v6_port = if port == 0 {
+        listener_v4.local_addr()?.port()
+    } else {
+        port
+    };
+
+    let listener_v6 = match bind_loopback_v6(target_v6_port) {
+        Ok(v6) => Some(v6),
+        Err(e) if port == 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
+            match bind_loopback_v6(0) {
+                Ok(v6) => Some(v6),
+                Err(e2) => {
+                    eprintln!(
+                        "[WARN] IPv6 loopback [::1] unavailable ({}); continuing on 127.0.0.1:{} only",
+                        e2, target_v6_port
+                    );
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "[WARN] IPv6 loopback [::1]:{} unavailable ({}); continuing on 127.0.0.1:{} only",
+                target_v6_port, e, target_v6_port
+            );
+            None
+        }
+    };
+
+    Ok((listener_v4, listener_v6))
+}
+
+/// Concurrently accept the next incoming TCP connection on either `127.0.0.1` or `[::1]`.
+///
+/// Cancellation-safe because `TcpListener::accept` is cancellation-safe.
+pub async fn accept_dual_loopback(
+    listener_v4: &TcpListener,
+    listener_v6: Option<&TcpListener>,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match listener_v6 {
+        Some(v6) => {
+            tokio::select! {
+                res = listener_v4.accept() => res,
+                res = v6.accept() => res,
+            }
+        }
+        None => listener_v4.accept().await,
+    }
+}
+
+fn is_valid_port(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().map(|p| p > 0).unwrap_or(false)
+}
+
+fn is_valid_subdomain_prefix(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    prefix.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+fn split_authority_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return None;
+    }
+    if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let host = &authority[..=close];
+        let rest = &authority[close + 1..];
+        if rest.is_empty() {
+            return Some((host, None));
+        }
+        let port = rest.strip_prefix(':')?;
+        if is_valid_port(port) {
+            Some((host, Some(port)))
+        } else {
+            None
+        }
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if host.is_empty() || !is_valid_port(port) {
+            return None;
+        }
+        Some((host, Some(port)))
+    } else {
+        Some((authority, None))
+    }
+}
+
+fn normalize_origin(raw: &str, strip_trailing_slash: bool) -> Option<String> {
+    let mut s = raw.trim();
+    if strip_trailing_slash {
+        s = s.trim_end_matches('/');
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let (scheme, authority) = lower.split_once("://")?;
+    if !matches!(scheme, "https" | "http" | "tauri") {
+        return None;
+    }
+    let (host, port) = split_authority_host_port(authority)?;
+    match port {
+        Some(p) => Some(format!("{}://{}:{}", scheme, host, p)),
+        None => Some(format!("{}://{}", scheme, host)),
+    }
+}
+
 pub fn is_allowed_origin(origin: &str) -> bool {
     let origin_clean = origin.trim();
     if origin_clean.is_empty() {
         return false;
     }
-    let lower = origin_clean.to_lowercase();
-    if lower == "https://wun.iyou.me" || lower == "https://iyou.me" {
-        return true;
-    }
-    if let Some(rest) = lower.strip_prefix("https://") {
-        let host = rest.split(':').next().unwrap_or(rest);
-        if host == "iyou.me" || host.ends_with(".iyou.me") {
-            return true;
+    let lower = origin_clean.to_ascii_lowercase();
+    let (scheme, authority) = match lower.split_once("://") {
+        Some(parts) => parts,
+        None => return false,
+    };
+    let (host, port) = match split_authority_host_port(authority) {
+        Some(parts) => parts,
+        None => return false,
+    };
+
+    match scheme {
+        "tauri" => host == "localhost" && port.is_none(),
+        "https" => {
+            if host == "tauri.localhost" && port.is_none() {
+                return true;
+            }
+            if host == "iyou.me" {
+                return true;
+            }
+            if let Some(prefix) = host.strip_suffix(".iyou.me") {
+                if is_valid_subdomain_prefix(prefix) {
+                    return true;
+                }
+            }
+            host == "localhost" || host == "127.0.0.1" || host == "[::1]"
         }
+        "http" => host == "localhost" || host == "127.0.0.1" || host == "[::1]",
+        _ => false,
     }
-    if lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://[::1]")
-        || lower.starts_with("tauri://localhost")
-        || lower.starts_with("https://tauri.localhost")
-    {
+}
+
+pub fn is_allowed_origin_with_custom(origin: &str, custom_origin: Option<&str>) -> bool {
+    if is_allowed_origin(origin) {
         return true;
     }
-    false
+    let Some(custom_raw) = custom_origin else {
+        return false;
+    };
+    let Some(normalized_origin) = normalize_origin(origin, false) else {
+        return false;
+    };
+    let Some(normalized_custom) = normalize_origin(custom_raw, true) else {
+        return false;
+    };
+    normalized_origin == normalized_custom
+}
+
+/// Build an HTTP `OPTIONS` (PNA preflight) response strictly enforcing the origin allowlist.
+/// Returns `(status_code, raw_http_response)`. Disallowed or missing origins receive `403 Forbidden`
+/// with zero `Access-Control-Allow-Origin` or `Access-Control-Allow-Private-Network` headers.
+pub fn build_http_preflight_response(
+    http_request: &str,
+    custom_origin: Option<&str>,
+) -> (u16, String) {
+    let origin = extract_header(http_request, "origin");
+    match origin {
+        Some(ref o) if is_allowed_origin_with_custom(o, custom_origin) => {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n\
+Access-Control-Allow-Origin: {}\r\n\
+Vary: Origin\r\n\
+Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+Access-Control-Allow-Headers: *\r\n\
+Access-Control-Allow-Private-Network: true\r\n\
+Content-Length: 0\r\n\
+Connection: keep-alive\r\n\r\n",
+                o.trim()
+            );
+            (200, response)
+        }
+        _ => (
+            403,
+            "HTTP/1.1 403 Forbidden\r\n\
+Content-Type: text/plain\r\n\
+Content-Length: 16\r\n\
+Connection: close\r\n\r\n\
+Origin forbidden"
+                .to_string(),
+        ),
+    }
+}
+
+/// Build an HTTP fallback probe response strictly enforcing the origin allowlist.
+/// Disallowed or missing origins receive `403 Forbidden` with zero CORS/PNA headers.
+pub fn build_http_probe_response(
+    http_request: &str,
+    custom_origin: Option<&str>,
+) -> (u16, String) {
+    let origin = extract_header(http_request, "origin");
+    match origin {
+        Some(ref o) if is_allowed_origin_with_custom(o, custom_origin) => {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n\
+Access-Control-Allow-Origin: {}\r\n\
+Vary: Origin\r\n\
+Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+Access-Control-Allow-Headers: *\r\n\
+Access-Control-Allow-Private-Network: true\r\n\
+Content-Type: text/plain\r\n\
+Content-Length: 2\r\n\
+Connection: close\r\n\r\nOK",
+                o.trim()
+            );
+            (200, response)
+        }
+        _ => (
+            403,
+            "HTTP/1.1 403 Forbidden\r\n\
+Content-Type: text/plain\r\n\
+Content-Length: 16\r\n\
+Connection: close\r\n\r\n\
+Origin forbidden"
+                .to_string(),
+        ),
+    }
+}
+
+/// Validate the WebSocket upgrade `Origin` header before completing the 101 handshake.
+/// Rejects missing or non-allowlisted origins with HTTP `403 Forbidden`.
+pub fn validate_ws_upgrade_origin(
+    req: &WsRequest,
+    mut res: WsResponse,
+    custom_origin: Option<&str>,
+) -> Result<WsResponse, WsErrorResponse> {
+    let origin_header = req
+        .headers()
+        .get("Origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+
+    let allowed_origin = match origin_header {
+        Some(o) if is_allowed_origin_with_custom(o, custom_origin) => o,
+        _ => {
+            let mut err_res = WsErrorResponse::new(Some("Origin forbidden".to_string()));
+            *err_res.status_mut() = WsStatusCode::FORBIDDEN;
+            return Err(err_res);
+        }
+    };
+
+    if let Ok(val) = WsHeaderValue::from_str(allowed_origin) {
+        res.headers_mut().insert("Access-Control-Allow-Origin", val);
+    }
+    res.headers_mut()
+        .insert("Vary", WsHeaderValue::from_static("Origin"));
+    res.headers_mut().insert(
+        "Access-Control-Allow-Methods",
+        WsHeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    res.headers_mut().insert(
+        "Access-Control-Allow-Headers",
+        WsHeaderValue::from_static("*"),
+    );
+    res.headers_mut().insert(
+        "Access-Control-Allow-Private-Network",
+        WsHeaderValue::from_static("true"),
+    );
+    Ok(res)
 }
 
 fn extract_header(http_request: &str, header_name: &str) -> Option<String> {
@@ -251,33 +548,11 @@ async fn handle_ws_connection<S>(stream: S, app_handle: AppHandle)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let cors_callback = |req: &tauri::http::Request<()>, mut res: tauri::http::Response<()>| {
+    let custom_origin = crate::load_preferences(&app_handle).custom_origin;
+    let cors_callback = move |req: &WsRequest, res: WsResponse| {
         println!("DEBUG: Handshake callback triggered");
         println!("DEBUG: Request method: {:?}", req.method());
-        let origin_header = req
-            .headers()
-            .get("Origin")
-            .and_then(|v| v.to_str().ok());
-        let allow_origin = match origin_header {
-            Some(o) if is_allowed_origin(o) => o,
-            _ => "https://wun.iyou.me",
-        };
-        if let Ok(val) = tauri::http::HeaderValue::from_str(allow_origin) {
-            res.headers_mut().insert("Access-Control-Allow-Origin", val);
-        }
-        res.headers_mut().insert(
-            "Access-Control-Allow-Methods",
-            tauri::http::HeaderValue::from_static("GET, POST, OPTIONS"),
-        );
-        res.headers_mut().insert(
-            "Access-Control-Allow-Headers",
-            tauri::http::HeaderValue::from_static("*"),
-        );
-        res.headers_mut().insert(
-            "Access-Control-Allow-Private-Network",
-            tauri::http::HeaderValue::from_static("true"),
-        );
-        Ok(res)
+        validate_ws_upgrade_origin(req, res, custom_origin.as_deref())
     };
 
     let ws_stream = match accept_hdr_async(stream, cors_callback).await {
@@ -1227,22 +1502,9 @@ where
         if data.starts_with(b"OPTIONS") {
             println!("OPTIONS pre-flight received (TLS)");
             let text = String::from_utf8_lossy(data);
-            let origin = extract_header(&text, "origin");
-            let allow_origin = match origin {
-                Some(ref o) if is_allowed_origin(o) => o.as_str(),
-                _ => "https://wun.iyou.me",
-            };
-
-            let response = format!(
-                "HTTP/1.1 200 OK\r\n\
-Access-Control-Allow-Origin: {}\r\n\
-Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-Access-Control-Allow-Headers: *\r\n\
-Access-Control-Allow-Private-Network: true\r\n\
-Content-Length: 0\r\n\
-Connection: keep-alive\r\n\r\n",
-                allow_origin
-            );
+            let custom_origin = crate::load_preferences(&app_handle).custom_origin;
+            let (status, response) =
+                build_http_preflight_response(&text, custom_origin.as_deref());
 
             if let Err(e) = stream.write_all(response.as_bytes()).await {
                 eprintln!("Failed to write OPTIONS response: {}", e);
@@ -1250,6 +1512,10 @@ Connection: keep-alive\r\n\r\n",
             }
             if let Err(e) = stream.flush().await {
                 eprintln!("Failed to flush OPTIONS response: {}", e);
+                return;
+            }
+
+            if status != 200 {
                 return;
             }
 
@@ -1269,22 +1535,8 @@ Connection: keep-alive\r\n\r\n",
         } else {
             // General HTTP fallback (probe / diagnostics)
             let text = String::from_utf8_lossy(data);
-            let origin = extract_header(&text, "origin");
-            let allow_origin = match origin {
-                Some(ref o) if is_allowed_origin(o) => o.as_str(),
-                _ => "https://wun.iyou.me",
-            };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\n\
-Access-Control-Allow-Origin: {}\r\n\
-Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-Access-Control-Allow-Headers: *\r\n\
-Access-Control-Allow-Private-Network: true\r\n\
-Content-Type: text/plain\r\n\
-Content-Length: 2\r\n\
-Connection: close\r\n\r\nOK",
-                allow_origin
-            );
+            let custom_origin = crate::load_preferences(&app_handle).custom_origin;
+            let (_status, response) = build_http_probe_response(&text, custom_origin.as_deref());
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.flush().await;
             return;
@@ -1292,7 +1544,7 @@ Connection: close\r\n\r\nOK",
     }
 }
 
-async fn listen_on(addrs: &str, app: AppHandle) {
+async fn listen_on_port(port: u16, app: AppHandle) {
     // SEC-002: TLS assets resolve strictly at runtime from the app data dir
     // (or fall back to an ephemeral local authority). No compile-time keys.
     let cert_dir = match app.path().app_local_data_dir() {
@@ -1327,44 +1579,52 @@ async fn listen_on(addrs: &str, app: AppHandle) {
 
     let acceptor = TlsAcceptor::from(Arc::new(config));
 
-    let listener = match TcpListener::bind(addrs).await {
-        Ok(l) => {
-            println!("Signature Bridge listening on wss://home.iyou.me:9001 (dual-stack bound on {})", addrs);
-            l
+    let (listener_v4, listener_v6) = match bind_dual_loopback(port) {
+        Ok((v4, Some(v6))) => {
+            println!(
+                "Signature Bridge listening on wss://home.iyou.me:{} (dual-loopback 127.0.0.1:{} + [::1]:{})",
+                port, port, port
+            );
+            (v4, Some(v6))
+        }
+        Ok((v4, None)) => {
+            println!(
+                "Signature Bridge listening on wss://home.iyou.me:{} (IPv4 loopback 127.0.0.1:{})",
+                port, port
+            );
+            (v4, None)
         }
         Err(e) => {
-            if addrs == "[::]:9001" {
-                match TcpListener::bind("127.0.0.1:9001").await {
-                    Ok(l) => {
-                        println!("Signature Bridge listening on wss://home.iyou.me:9001 (IPv4 fallback on 127.0.0.1:9001)");
-                        l
-                    }
-                    Err(e_fallback) => {
-                        eprintln!("[WARN] Signature Bridge failed to bind on {} ({}) and fallback 127.0.0.1:9001 ({}). Bridge will not be available.", addrs, e, e_fallback);
-                        return;
-                    }
-                }
-            } else {
-                eprintln!("[WARN] Signature Bridge failed to bind on {}: {}. Bridge will not be available.", addrs, e);
-                return;
-            }
+            eprintln!(
+                "[WARN] Signature Bridge failed to bind loopback on port {}: {}. Bridge will not be available.",
+                port, e
+            );
+            return;
         }
     };
 
-    while let Ok((stream, peer)) = listener.accept().await {
-        println!("TCP Connection received from: {:?}", peer);
-        let acceptor = acceptor.clone();
-        let app_handle = app.clone();
-        tokio::spawn(async move {
-            match acceptor.accept(stream).await {
-                Ok(tls_stream) => {
-                    handle_connection(tls_stream, app_handle).await;
-                }
-                Err(e) => {
-                    eprintln!("TLS handshake failed from {:?}: {}", peer, e);
-                }
+    loop {
+        match accept_dual_loopback(&listener_v4, listener_v6.as_ref()).await {
+            Ok((stream, peer)) => {
+                println!("TCP Connection received from: {:?}", peer);
+                let acceptor = acceptor.clone();
+                let app_handle = app.clone();
+                tokio::spawn(async move {
+                    match acceptor.accept(stream).await {
+                        Ok(tls_stream) => {
+                            handle_connection(tls_stream, app_handle).await;
+                        }
+                        Err(e) => {
+                            eprintln!("TLS handshake failed from {:?}: {}", peer, e);
+                        }
+                    }
+                });
             }
-        });
+            Err(e) => {
+                eprintln!("Signature Bridge accept error: {}", e);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
     }
 }
 
@@ -1737,7 +1997,7 @@ pub(crate) fn handle_sign_handle_claim(
 }
 
 pub async fn start_ws_server(app: AppHandle) {
-    listen_on("[::]:9001", app).await;
+    listen_on_port(9001, app).await;
 }
 
 /// Build enclave diagnostics for loopback diagnostic probing without exposing private keys.
@@ -2460,6 +2720,196 @@ mod tests {
         let err_bad = handle_sign_handle_claim(&vault, &req_bad_handle).unwrap_err();
         assert_eq!(err_bad["type"], "error");
         assert_eq!(err_bad["code"], "ERR_INVALID_HANDLE");
+    }
+
+    #[tokio::test]
+    async fn test_bind_dual_loopback_binds_explicit_loopbacks_only() {
+        let (v4, v6_opt) = bind_dual_loopback(0).expect("dual-loopback bind must succeed");
+        let v4_addr = v4.local_addr().expect("v4 local_addr");
+        assert_eq!(
+            v4_addr.ip(),
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "IPv4 listener must bind explicit 127.0.0.1, never 0.0.0.0"
+        );
+        assert!(!v4_addr.ip().is_unspecified());
+
+        // Verify IPv4 loopback actually accepts traffic via accept_dual_loopback
+        let client_v4 = tokio::spawn(async move {
+            tokio::net::TcpStream::connect(v4_addr)
+                .await
+                .expect("connect to 127.0.0.1")
+        });
+        let (_server_v4, peer_v4) = accept_dual_loopback(&v4, v6_opt.as_ref())
+            .await
+            .expect("accept on 127.0.0.1");
+        assert!(peer_v4.ip().is_loopback());
+        let _ = client_v4.await.expect("v4 client join");
+
+        if let Some(ref v6) = v6_opt {
+            let v6_addr = v6.local_addr().expect("v6 local_addr");
+            assert_eq!(
+                v6_addr.ip(),
+                std::net::IpAddr::V6(Ipv6Addr::LOCALHOST),
+                "IPv6 listener must bind explicit [::1], never wildcard [::]"
+            );
+            assert!(!v6_addr.ip().is_unspecified());
+
+            let client_v6 = tokio::spawn(async move {
+                tokio::net::TcpStream::connect(v6_addr)
+                    .await
+                    .expect("connect to [::1]")
+            });
+            let (_server_v6, peer_v6) = accept_dual_loopback(&v4, Some(v6))
+                .await
+                .expect("accept on [::1]");
+            assert!(peer_v6.ip().is_loopback());
+            let _ = client_v6.await.expect("v6 client join");
+        }
+    }
+
+    #[test]
+    fn test_strict_origin_allowlist_and_custom_origin() {
+        assert!(is_allowed_origin("https://wun.iyou.me"));
+        assert!(is_allowed_origin("https://iyou.me"));
+        assert!(is_allowed_origin("https://sub.domain.iyou.me:8443"));
+        assert!(is_allowed_origin("http://127.0.0.1:5173"));
+        assert!(is_allowed_origin("http://localhost:3000"));
+        assert!(is_allowed_origin("http://[::1]:5173"));
+        assert!(is_allowed_origin("tauri://localhost"));
+        assert!(is_allowed_origin("https://tauri.localhost"));
+
+        // Spoofed prefixes, userinfo, paths, wildcards, and external origins must fail closed
+        assert!(!is_allowed_origin("https://evil.example.com"));
+        assert!(!is_allowed_origin("http://localhost.evil.com"));
+        assert!(!is_allowed_origin("http://127.0.0.1.evil.com"));
+        assert!(!is_allowed_origin("https://iyou.me@evil.com"));
+        assert!(!is_allowed_origin("https://iyou.me/path"));
+        assert!(!is_allowed_origin("https://.iyou.me"));
+        assert!(!is_allowed_origin("https://-bad.iyou.me"));
+        assert!(!is_allowed_origin("*"));
+        assert!(!is_allowed_origin("null"));
+        assert!(!is_allowed_origin(""));
+
+        // Optional custom_origin from preferences.json
+        assert!(is_allowed_origin_with_custom(
+            "https://satellite.example.org",
+            Some("https://satellite.example.org/")
+        ));
+        assert!(!is_allowed_origin_with_custom(
+            "https://evil.example.com",
+            Some("https://satellite.example.org")
+        ));
+        // Wildcard custom_origin must never bypass allowlisting
+        assert!(!is_allowed_origin_with_custom(
+            "https://evil.example.com",
+            Some("*")
+        ));
+    }
+
+    #[test]
+    fn test_pna_options_and_ws_upgrade_strict_origin_allowlist() {
+        // 1. Allowed OPTIONS preflight: https://wun.iyou.me
+        let opts_wun = "OPTIONS / HTTP/1.1\r\nHost: home.iyou.me:9001\r\nOrigin: https://wun.iyou.me\r\nAccess-Control-Request-Private-Network: true\r\n\r\n";
+        let (status, resp) = build_http_preflight_response(opts_wun, None);
+        assert_eq!(status, 200);
+        assert!(resp.contains("Access-Control-Allow-Origin: https://wun.iyou.me\r\n"));
+        assert!(resp.contains("Access-Control-Allow-Private-Network: true\r\n"));
+        assert!(resp.contains("Vary: Origin\r\n"));
+        assert!(!resp.contains("Access-Control-Allow-Origin: *"));
+
+        // 2. Allowed OPTIONS preflight: https://iyou.me
+        let opts_root = "OPTIONS / HTTP/1.1\r\nHost: home.iyou.me:9001\r\nOrigin: https://iyou.me\r\n\r\n";
+        let (status, resp) = build_http_preflight_response(opts_root, None);
+        assert_eq!(status, 200);
+        assert!(resp.contains("Access-Control-Allow-Origin: https://iyou.me\r\n"));
+
+        // 3. Allowed OPTIONS preflight with configured custom_origin
+        let opts_custom = "OPTIONS / HTTP/1.1\r\nHost: home.iyou.me:9001\r\nOrigin: https://custom.partner.org\r\n\r\n";
+        let (status, resp) =
+            build_http_preflight_response(opts_custom, Some("https://custom.partner.org"));
+        assert_eq!(status, 200);
+        assert!(resp.contains("Access-Control-Allow-Origin: https://custom.partner.org\r\n"));
+
+        // 4. Disallowed OPTIONS preflight: https://evil.example.com -> 403, no CORS/PNA headers
+        let opts_evil = "OPTIONS / HTTP/1.1\r\nHost: home.iyou.me:9001\r\nOrigin: https://evil.example.com\r\nAccess-Control-Request-Private-Network: true\r\n\r\n";
+        let (status, resp) = build_http_preflight_response(opts_evil, None);
+        assert_eq!(status, 403);
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        assert!(!resp.contains("Access-Control-Allow-Origin"));
+        assert!(!resp.contains("Access-Control-Allow-Private-Network"));
+
+        // 5. Missing Origin on OPTIONS -> 403, no CORS/PNA headers
+        let opts_missing = "OPTIONS / HTTP/1.1\r\nHost: home.iyou.me:9001\r\n\r\n";
+        let (status, resp) = build_http_preflight_response(opts_missing, None);
+        assert_eq!(status, 403);
+        assert!(!resp.contains("Access-Control-Allow-Origin"));
+        assert!(!resp.contains("Access-Control-Allow-Private-Network"));
+
+        // 6. Disallowed HTTP probe -> 403
+        let probe_evil = "GET / HTTP/1.1\r\nHost: home.iyou.me:9001\r\nOrigin: https://evil.example.com\r\n\r\n";
+        let (status, resp) = build_http_probe_response(probe_evil, None);
+        assert_eq!(status, 403);
+        assert!(!resp.contains("Access-Control-Allow-Origin"));
+
+        // 7. WebSocket upgrade: allowed origin https://wun.iyou.me
+        let req_ok = WsRequest::builder()
+            .uri("wss://home.iyou.me:9001/")
+            .header("Origin", "https://wun.iyou.me")
+            .body(())
+            .unwrap();
+        let res_ok = validate_ws_upgrade_origin(&req_ok, WsResponse::new(()), None)
+            .expect("https://wun.iyou.me must pass WS upgrade");
+        assert_eq!(
+            res_ok
+                .headers()
+                .get("Access-Control-Allow-Origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://wun.iyou.me")
+        );
+        assert_eq!(
+            res_ok
+                .headers()
+                .get("Access-Control-Allow-Private-Network")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        // 8. WebSocket upgrade: allowed origin https://iyou.me
+        let req_root = WsRequest::builder()
+            .uri("wss://home.iyou.me:9001/")
+            .header("Origin", "https://iyou.me")
+            .body(())
+            .unwrap();
+        let res_root = validate_ws_upgrade_origin(&req_root, WsResponse::new(()), None)
+            .expect("https://iyou.me must pass WS upgrade");
+        assert_eq!(
+            res_root
+                .headers()
+                .get("Access-Control-Allow-Origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://iyou.me")
+        );
+
+        // 9. WebSocket upgrade: disallowed origin https://evil.example.com -> 403
+        let req_evil = WsRequest::builder()
+            .uri("wss://home.iyou.me:9001/")
+            .header("Origin", "https://evil.example.com")
+            .body(())
+            .unwrap();
+        let err_evil = validate_ws_upgrade_origin(&req_evil, WsResponse::new(()), None)
+            .expect_err("https://evil.example.com must be rejected");
+        assert_eq!(err_evil.status(), WsStatusCode::FORBIDDEN);
+        assert!(err_evil.headers().get("Access-Control-Allow-Origin").is_none());
+
+        // 10. WebSocket upgrade: missing Origin -> 403
+        let req_missing = WsRequest::builder()
+            .uri("wss://home.iyou.me:9001/")
+            .body(())
+            .unwrap();
+        let err_missing = validate_ws_upgrade_origin(&req_missing, WsResponse::new(()), None)
+            .expect_err("missing Origin must be rejected");
+        assert_eq!(err_missing.status(), WsStatusCode::FORBIDDEN);
+        assert!(err_missing.headers().get("Access-Control-Allow-Origin").is_none());
     }
 }
 

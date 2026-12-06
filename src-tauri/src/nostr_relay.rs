@@ -30,6 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 pub async fn start_relay(
     db_path: PathBuf,
     listener: TcpListener,
+    listener_v6: Option<TcpListener>,
     mut shutdown_rx: watch::Receiver<bool>,
     vault_pubkey_b64: String,
     moderation_db_path: Option<PathBuf>,
@@ -42,11 +43,15 @@ pub async fn start_relay(
         }
     };
 
-    println!("Nostr relay listening on :9003");
+    if listener_v6.is_some() {
+        println!("Nostr relay listening on 127.0.0.1:9003 and [::1]:9003");
+    } else {
+        println!("Nostr relay listening on 127.0.0.1:9003");
+    }
 
     loop {
         tokio::select! {
-            result = listener.accept() => {
+            result = crate::bridge::accept_dual_loopback(&listener, listener_v6.as_ref()) => {
                 match result {
                     Ok((stream, peer)) => {
                         println!("Nostr relay connection from {:?}", peer);

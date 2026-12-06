@@ -66,3 +66,4 @@ qrcode = { version = "0.14", default-features = false }
 flate2 = "1"
 crc32fast = "1"
 argon2 = "0.6.0"
+socket2 = "0.6"

@@ -27,7 +27,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
-use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
@@ -154,6 +153,11 @@ pub struct UserPreferences {
     /// Appearance theme: "daylight" | "obsidian"
     #[serde(default = "default_appearance")]
     pub appearance: String,
+    /// Optional user-configured bridge web origin allowlist entry (e.g.,
+    /// `"https://satellite.example.org"`). Enforced alongside the built-in
+    /// `iyou.me` and loopback origin allowlist on Port 9001.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_origin: Option<String>,
 }
 
 pub fn default_enclave_lock_mode() -> String {
@@ -202,6 +206,7 @@ impl Default for UserPreferences {
             enclave_lock_mode: default_enclave_lock_mode(),
             simple_mode: false,
             appearance: default_appearance(),
+            custom_origin: None,
         }
     }
 }
@@ -809,13 +814,20 @@ async fn start_service_internal(
             let kp = vault::get_profile_keypair(&vault, "")?;
             let pubkey = nostr_relay::derive_vault_pubkey_from_verifying(&kp.verifying_key)?;
             let db_path = app_data.join("nostr_events.db");
-            let listener = TcpListener::bind("127.0.0.1:9003")
-                .await
+            let (listener_v4, listener_v6) = bridge::bind_dual_loopback(9003)
                 .map_err(|e| format!("Failed to bind Nostr relay: {}", e))?;
             let (tx, rx) = watch::channel(false);
             let moderation_path = app_data.join("moderation.db");
             tauri::async_runtime::spawn(async move {
-                nostr_relay::start_relay(db_path, listener, rx, pubkey, Some(moderation_path)).await;
+                nostr_relay::start_relay(
+                    db_path,
+                    listener_v4,
+                    listener_v6,
+                    rx,
+                    pubkey,
+                    Some(moderation_path),
+                )
+                .await;
             });
             tx
         }
@@ -848,12 +860,18 @@ async fn start_service_internal(
                     .map_err(|e| format!("Failed to save password: {}", e))?;
                 pwd
             };
-            let listener = TcpListener::bind("127.0.0.1:5222")
-                .await
+            let (listener_v4, listener_v6) = bridge::bind_dual_loopback(5222)
                 .map_err(|e| format!("Failed to bind XMPP: {}", e))?;
             let (tx, rx) = watch::channel(false);
             tauri::async_runtime::spawn(async move {
-                prosody::start_xmpp_server(listener, rx, password, app_data.join("certs")).await;
+                prosody::start_xmpp_server(
+                    listener_v4,
+                    listener_v6,
+                    rx,
+                    password,
+                    app_data.join("certs"),
+                )
+                .await;
             });
             tx
         }
@@ -5663,6 +5681,7 @@ mod tests {
             enclave_lock_mode: "passphrase_only".to_string(),
             simple_mode: false,
             appearance: "obsidian".to_string(),
+            custom_origin: Some("https://satellite.example.org".to_string()),
         };
 
         let json = serde_json::to_string(&prefs).expect("Should serialize");
