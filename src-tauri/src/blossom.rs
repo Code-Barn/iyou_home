@@ -59,7 +59,7 @@ struct BlossomState {
     blobs_dir: PathBuf,
 }
 
-pub async fn start_blossom_server(blobs_dir: PathBuf, mut shutdown_rx: watch::Receiver<bool>) {
+pub async fn start_blossom_server(blobs_dir: PathBuf, shutdown_rx: watch::Receiver<bool>) {
     if let Err(e) = fs::create_dir_all(&blobs_dir).await {
         eprintln!("[WARN] Failed to create blobs directory {:?}: {}", blobs_dir, e);
         return;
@@ -107,25 +107,50 @@ pub async fn start_blossom_server(blobs_dir: PathBuf, mut shutdown_rx: watch::Re
         .layer(pna_layer)
         .with_state(state);
 
-    let listener = match tokio::net::TcpListener::bind("127.0.0.1:9002").await {
-        Ok(l) => l,
+    let (listener_v4, listener_v6) = match crate::bridge::bind_dual_loopback(9002) {
+        Ok(pair) => pair,
         Err(e) => {
             eprintln!("[WARN] Failed to bind Blossom server on 127.0.0.1:9002: {}. Blossom server will not be available.", e);
             return;
         }
     };
 
-    println!("Blossom server listening on http://127.0.0.1:9002");
-
-    if let Err(e) = axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.changed().await;
-            println!("Blossom server shutting down");
-        })
-        .await
-    {
-        eprintln!("[WARN] Blossom server exited with error: {}", e);
+    if listener_v6.is_some() {
+        println!("Blossom server listening on http://127.0.0.1:9002 and http://[::1]:9002");
+    } else {
+        println!("Blossom server listening on http://127.0.0.1:9002");
     }
+
+    let mut rx_v4 = shutdown_rx.clone();
+    let app_v4 = app.clone();
+    let serve_v4 = async move {
+        if let Err(e) = axum::serve(listener_v4, app_v4.into_make_service())
+            .with_graceful_shutdown(async move {
+                let _ = rx_v4.changed().await;
+            })
+            .await
+        {
+            eprintln!("[WARN] Blossom IPv4 server exited with error: {}", e);
+        }
+    };
+
+    if let Some(listener_v6) = listener_v6 {
+        let mut rx_v6 = shutdown_rx;
+        let serve_v6 = async move {
+            if let Err(e) = axum::serve(listener_v6, app.into_make_service())
+                .with_graceful_shutdown(async move {
+                    let _ = rx_v6.changed().await;
+                })
+                .await
+            {
+                eprintln!("[WARN] Blossom IPv6 server exited with error: {}", e);
+            }
+        };
+        tokio::join!(serve_v4, serve_v6);
+    } else {
+        serve_v4.await;
+    }
+    println!("Blossom server shutting down");
 }
 
 async fn handle_health(State(state): State<BlossomState>) -> impl IntoResponse {

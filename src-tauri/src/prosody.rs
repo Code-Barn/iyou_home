@@ -307,15 +307,17 @@ pub fn unregister_occupant_from_rooms(
 #[allow(dead_code)]
 pub async fn start_prosody_daemon(
     listener: TcpListener,
+    listener_v6: Option<TcpListener>,
     shutdown_rx: watch::Receiver<bool>,
     xmpp_pass: String,
     cert_dir: std::path::PathBuf,
 ) {
-    start_xmpp_server(listener, shutdown_rx, xmpp_pass, cert_dir).await;
+    start_xmpp_server(listener, listener_v6, shutdown_rx, xmpp_pass, cert_dir).await;
 }
 
 pub async fn start_xmpp_server(
     listener: TcpListener,
+    listener_v6: Option<TcpListener>,
     mut shutdown_rx: watch::Receiver<bool>,
     xmpp_pass: String,
     cert_dir: std::path::PathBuf,
@@ -344,11 +346,15 @@ pub async fn start_xmpp_server(
     };
     let acceptor = TlsAcceptor::from(Arc::new(config));
 
-    println!("XMPP server listening on wss://home.iyou.me:5222");
+    if listener_v6.is_some() {
+        println!("XMPP server listening on wss://home.iyou.me:5222 (127.0.0.1:5222 + [::1]:5222)");
+    } else {
+        println!("XMPP server listening on wss://home.iyou.me:5222 (127.0.0.1:5222)");
+    }
 
     loop {
         tokio::select! {
-            result = listener.accept() => {
+            result = crate::bridge::accept_dual_loopback(&listener, listener_v6.as_ref()) => {
                 match result {
                     Ok((stream, peer)) => {
                         println!("XMPP connection from {:?}", peer);

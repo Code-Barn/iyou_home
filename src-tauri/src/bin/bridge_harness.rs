@@ -17,10 +17,12 @@
 
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
-use iyou_home_lib::bridge::is_allowed_origin;
+use iyou_home_lib::bridge::{
+    accept_dual_loopback, bind_dual_loopback, build_http_preflight_response,
+    build_http_probe_response,
+};
 // SEC-002: the harness resolves TLS assets through the same runtime path as
 // the application — operator-provisioned `{cert_dir}/production.{crt,key}` if
 // present, otherwise an ephemeral in-memory rcgen authority. No key material
@@ -54,7 +56,7 @@ fn extract_header(http_request: &str, header_name: &str) -> Option<String> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    println!("Starting Bridge Test Harness on wss://home.iyou.me:9001 (dual-stack [::]:9001)...");
+    println!("Starting Bridge Test Harness on wss://home.iyou.me:9001 (dual-loopback 127.0.0.1 + [::1])...");
 
     let cert_dir = cert_dir();
     let (certs, key) = match resolve_tls_assets(&cert_dir) {
@@ -73,10 +75,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_single_cert(certs, key)?;
 
     let acceptor = TlsAcceptor::from(Arc::new(config));
-    let listener = TcpListener::bind("[::]:9001").await?;
-    println!("Bridge Test Harness listening on [::]:9001 (dual-stack)");
+    let (listener_v4, listener_v6) = bind_dual_loopback(9001)?;
+    if listener_v6.is_some() {
+        println!("Bridge Test Harness listening on 127.0.0.1:9001 and [::1]:9001");
+    } else {
+        println!("Bridge Test Harness listening on 127.0.0.1:9001");
+    }
 
-    while let Ok((stream, peer)) = listener.accept().await {
+    while let Ok((stream, peer)) = accept_dual_loopback(&listener_v4, listener_v6.as_ref()).await {
         println!("Accepted connection from {:?}", peer);
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
@@ -92,25 +98,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if data.starts_with(b"OPTIONS") {
                         println!("OPTIONS pre-flight received");
                         let text = String::from_utf8_lossy(data);
-                        let origin = extract_header(&text, "origin");
-                        let allow_origin = match origin {
-                            Some(ref o) if is_allowed_origin(o) => o.as_str(),
-                            _ => "https://wun.iyou.me",
-                        };
-
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\n\
-Access-Control-Allow-Origin: {}\r\n\
-Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-Access-Control-Allow-Headers: *\r\n\
-Access-Control-Allow-Private-Network: true\r\n\
-Content-Length: 0\r\n\
-Connection: keep-alive\r\n\r\n",
-                            allow_origin
-                        );
+                        let (status, response) = build_http_preflight_response(&text, None);
 
                         let _ = tls_stream.write_all(response.as_bytes()).await;
                         let _ = tls_stream.flush().await;
+
+                        if status != 200 {
+                            return;
+                        }
 
                         let connection_hdr = extract_header(&text, "connection");
                         if connection_hdr
@@ -122,22 +117,7 @@ Connection: keep-alive\r\n\r\n",
                         }
                     } else {
                         let text = String::from_utf8_lossy(data);
-                        let origin = extract_header(&text, "origin");
-                        let allow_origin = match origin {
-                            Some(ref o) if is_allowed_origin(o) => o.as_str(),
-                            _ => "https://wun.iyou.me",
-                        };
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\n\
-Access-Control-Allow-Origin: {}\r\n\
-Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-Access-Control-Allow-Headers: *\r\n\
-Access-Control-Allow-Private-Network: true\r\n\
-Content-Type: text/plain\r\n\
-Content-Length: 2\r\n\
-Connection: close\r\n\r\nOK",
-                            allow_origin
-                        );
+                        let (_status, response) = build_http_probe_response(&text, None);
                         let _ = tls_stream.write_all(response.as_bytes()).await;
                         let _ = tls_stream.flush().await;
                         return;
