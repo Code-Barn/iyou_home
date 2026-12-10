@@ -68,11 +68,12 @@ impl Default for TrustLevel {
 }
 
 impl TrustLevel {
+    /// Canonical RFC-007 §2 / §7 Trust Circle badge string.
     pub fn badge(&self) -> &'static str {
         match self {
-            TrustLevel::Level0 => "Inner Circle",
-            TrustLevel::Level0_5 => "Trusted Alliance",
-            TrustLevel::Level1 => "Peer",
+            TrustLevel::Level0 => "Inner Circle · 0",
+            TrustLevel::Level0_5 => "Trusted Alliance · 0.5",
+            TrustLevel::Level1 => "Peer · 1",
         }
     }
 }
@@ -103,6 +104,11 @@ pub struct PeerContact {
     /// invitee's acknowledgement has not yet been sent.
     #[serde(default)]
     pub is_mutual: bool,
+    /// True when the local user has explicitly blocked/muted this contact.
+    /// Projected over `:9001` `RESOLVE_PEER_ALIASES` (alongside `revoked_at`)
+    /// so Trust Lens satellites can fold or mute content per RFC-007 §7.6.
+    #[serde(default)]
+    pub is_blocked: bool,
     #[serde(default)]
     pub revoked_at: Option<i64>,
     #[serde(default)]
@@ -406,6 +412,7 @@ pub fn bootstrap_sponsor_contact_in_store(
         attestation_receipt: None,
         badge: Some(SPONSOR_BADGE.to_string()),
         is_mutual: true,
+        is_blocked: false,
         revoked_at: None,
         created_at: now,
         updated_at: now,
@@ -431,13 +438,15 @@ pub fn bootstrap_sponsor_contact(
 
 // ---------- Alias Resolution Engine ----------
 
-/// Privacy-safe projection returned to bridge / IPC consumers. Never
-/// includes peer_id, alias lists, receipts, or timestamps.
+/// Privacy-safe minimal projection returned to bridge / IPC consumers
+/// (RFC-007 §7.3). Strictly carries `nickname`, `trust_level`, `badge`, and
+/// `is_blocked` — never `peer_id`, alias lists, receipts, or timestamps.
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedPeer {
     pub nickname: String,
     pub trust_level: TrustLevel,
     pub badge: &'static str,
+    pub is_blocked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -476,6 +485,7 @@ pub fn resolve_peer_aliases_in_store(
                         nickname: contact.display_name.clone(),
                         trust_level: contact.trust_level,
                         badge: contact.trust_level.badge(),
+                        is_blocked: contact.is_blocked || contact.revoked_at.is_some(),
                     },
                 );
             }
@@ -513,6 +523,7 @@ mod tests {
             attestation_receipt: None,
             badge: None,
             is_mutual: false,
+            is_blocked: false,
             revoked_at: None,
             created_at: 1000,
             updated_at: 1000,
@@ -529,6 +540,7 @@ mod tests {
             attestation_receipt: None,
             badge: None,
             is_mutual: false,
+            is_blocked: false,
             revoked_at: None,
             created_at: 2000,
             updated_at: 2000,
@@ -544,13 +556,14 @@ mod tests {
     #[test]
     fn test_trust_level_badges_and_defaults() {
         assert_eq!(TrustLevel::default(), TrustLevel::Level1);
-        assert_eq!(TrustLevel::Level0.badge(), "Inner Circle");
-        assert_eq!(TrustLevel::Level0_5.badge(), "Trusted Alliance");
-        assert_eq!(TrustLevel::Level1.badge(), "Peer");
+        assert_eq!(TrustLevel::Level0.badge(), "Inner Circle · 0");
+        assert_eq!(TrustLevel::Level0_5.badge(), "Trusted Alliance · 0.5");
+        assert_eq!(TrustLevel::Level1.badge(), "Peer · 1");
 
-        // Wire values are variant names verbatim per protocol spec.
-        let json = serde_json::to_value(TrustLevel::Level0_5).unwrap();
-        assert_eq!(json, "Level0_5");
+        // Wire values are variant names verbatim per RFC-007 / trust_lens.js contract.
+        assert_eq!(serde_json::to_value(TrustLevel::Level0).unwrap(), "Level0");
+        assert_eq!(serde_json::to_value(TrustLevel::Level0_5).unwrap(), "Level0_5");
+        assert_eq!(serde_json::to_value(TrustLevel::Level1).unwrap(), "Level1");
     }
 
     #[test]
@@ -579,10 +592,12 @@ mod tests {
             .expect("Disclosed hex alias should resolve");
         assert_eq!(via_alias.nickname, "Alice");
         assert_eq!(via_alias.trust_level, TrustLevel::Level0);
-        assert_eq!(via_alias.badge, "Inner Circle");
+        assert_eq!(via_alias.badge, "Inner Circle · 0");
+        assert!(!via_alias.is_blocked);
 
         let bob_hit = resolution.matches.values().find(|p| p.nickname == "Bob");
-        assert_eq!(bob_hit.map(|p| p.badge), Some("Trusted Alliance"));
+        assert_eq!(bob_hit.map(|p| p.badge), Some("Trusted Alliance · 0.5"));
+        assert_eq!(bob_hit.map(|p| p.is_blocked), Some(false));
     }
 
     #[test]
@@ -623,11 +638,55 @@ mod tests {
             .unwrap();
         assert_eq!(entry["nickname"], "Bob");
         assert_eq!(entry["trust_level"], "Level0_5");
-        assert_eq!(entry["badge"], "Trusted Alliance");
-        // Privacy projection: no internal fields leak into the wire frame.
+        assert_eq!(entry["badge"], "Trusted Alliance · 0.5");
+        assert_eq!(entry["is_blocked"], false);
+        // Minimal projection (RFC-007 §7.3): strictly 4 keys, no internal fields leak.
+        assert_eq!(entry.as_object().unwrap().len(), 4);
         assert!(entry.get("peer_id").is_none());
         assert!(entry.get("disclosed_aliases").is_none());
         assert!(frame.get("contacts").is_none());
+    }
+
+    #[test]
+    fn test_resolution_projects_is_blocked_and_never_leaks_unqueried_aliases() {
+        let mut blocked_alice = alice();
+        blocked_alice.is_blocked = true;
+        let mut revoked_bob = bob();
+        revoked_bob.revoked_at = Some(1_700_000_000);
+
+        let store = ContactStore {
+            contacts: vec![blocked_alice, revoked_bob],
+        };
+
+        // Query only one disclosed alias of Alice and Bob's primary key.
+        let frame = resolution_json(
+            &store,
+            &[
+                "did:key:z6MkAliceSock".to_string(),
+                "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+            ],
+        );
+
+        let matches = frame["matches"].as_object().unwrap();
+        assert_eq!(matches.len(), 2);
+        // Unqueried aliases of Alice must never appear in the response.
+        assert!(!matches.contains_key("did:key:z6MkAliceMain"));
+        assert!(!matches.contains_key("@alice:example.org"));
+
+        let alice_entry = &matches["did:key:z6MkAliceSock"];
+        assert_eq!(alice_entry["nickname"], "Alice");
+        assert_eq!(alice_entry["trust_level"], "Level0");
+        assert_eq!(alice_entry["badge"], "Inner Circle · 0");
+        assert_eq!(alice_entry["is_blocked"], true);
+        assert_eq!(alice_entry.as_object().unwrap().len(), 4);
+
+        let bob_entry =
+            &matches["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"];
+        assert_eq!(bob_entry["nickname"], "Bob");
+        assert_eq!(bob_entry["trust_level"], "Level0_5");
+        assert_eq!(bob_entry["badge"], "Trusted Alliance · 0.5");
+        assert_eq!(bob_entry["is_blocked"], true);
+        assert_eq!(bob_entry.as_object().unwrap().len(), 4);
     }
 
     #[test]
@@ -746,7 +805,8 @@ mod tests {
         let hit = resolved.matches.get(&sponsor).expect("sponsor resolves");
         assert_eq!(hit.nickname, SPONSOR_DEFAULT_LABEL);
         assert_eq!(hit.trust_level, TrustLevel::Level0_5);
-        assert_eq!(hit.badge, "Trusted Alliance");
+        assert_eq!(hit.badge, "Trusted Alliance · 0.5");
+        assert!(!hit.is_blocked);
 
         // An explicit label wins over the default.
         let mut named = ContactStore::default();
@@ -831,7 +891,7 @@ mod tests {
         // be able to move up later.
         assert_eq!(stored.trust_level, TrustLevel::Level0_5);
         assert_ne!(stored.trust_level, TrustLevel::Level0);
-        assert_eq!(stored.trust_level.badge(), "Trusted Alliance");
+        assert_eq!(stored.trust_level.badge(), "Trusted Alliance · 0.5");
 
         // The wire/storage value is the variant name verbatim.
         let json = serde_json::to_value(&stored).expect("serialize");

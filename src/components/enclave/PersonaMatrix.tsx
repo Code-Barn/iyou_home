@@ -756,11 +756,17 @@ export default function PersonaMatrix({
         <div
           className={`trust-tier-card ${expandedTiers.level0 ? "active" : ""}`}
           onClick={() => toggleTier("level0")}
-          title="Toggle Level 0 — Anchor Sanctum"
+          title={
+            simpleMode
+              ? "Toggle Root Anchor (Level 0 is a Trust Root; Level 1 is the Communications Channel.)"
+              : "Toggle L0 Anchor — Air-Gapped Trust Root (Level 0 is a Trust Root; Level 1 is the Communications Channel.)"
+          }
           role="button"
           tabIndex={0}
         >
-          <div className="trust-tier-label">L0 • Anchor</div>
+          <div className="trust-tier-label">
+            {simpleMode ? "Root Anchor" : "L0 Anchor"}
+          </div>
           <div className="trust-tier-count">
             {anchorProfiles.length}
             <span style={{ fontSize: "0.75rem", marginLeft: "0.35rem", opacity: 0.7 }}>
@@ -772,11 +778,17 @@ export default function PersonaMatrix({
         <div
           className={`trust-tier-card level-1 ${expandedTiers.level1 ? "active" : ""}`}
           onClick={() => toggleTier("level1")}
-          title="Toggle Level 1 — Primary Identity"
+          title={
+            simpleMode
+              ? "Toggle Main Profile"
+              : "Toggle L1 Primary — Communications Channel"
+          }
           role="button"
           tabIndex={0}
         >
-          <div className="trust-tier-label">L1 • Primary</div>
+          <div className="trust-tier-label">
+            {simpleMode ? "Main Profile" : "L1 Primary"}
+          </div>
           <div className="trust-tier-count">
             {primaryProfiles.length}
             <span style={{ fontSize: "0.75rem", marginLeft: "0.35rem", opacity: 0.7 }}>
@@ -788,11 +800,17 @@ export default function PersonaMatrix({
         <div
           className={`trust-tier-card level-2 ${expandedTiers.level2 ? "active" : ""}`}
           onClick={() => toggleTier("level2")}
-          title="Toggle Level 2 — Contextual / Burner Personas"
+          title={
+            simpleMode
+              ? "Toggle Extra Profiles"
+              : "Toggle L2 Alias — Contextual Personas"
+          }
           role="button"
           tabIndex={0}
         >
-          <div className="trust-tier-label">L2 • Burners</div>
+          <div className="trust-tier-label">
+            {simpleMode ? "Extra Profiles" : "L2 Alias"}
+          </div>
           <div className="trust-tier-count">
             {burnerProfiles.length}
             <span style={{ fontSize: "0.75rem", marginLeft: "0.35rem", opacity: 0.7 }}>
@@ -804,11 +822,17 @@ export default function PersonaMatrix({
         <div
           className={`trust-tier-card level-3 ${expandedTiers.level3 ? "active" : ""}`}
           onClick={() => toggleTier("level3")}
-          title="Toggle Level 3 — Accredited Roles & Collectives"
+          title={
+            simpleMode
+              ? "Toggle Organization Roles"
+              : "Toggle L3 Accredited Role — Collectives"
+          }
           role="button"
           tabIndex={0}
         >
-          <div className="trust-tier-label">L3 • Roles</div>
+          <div className="trust-tier-label">
+            {simpleMode ? "Org Roles" : "L3 Accredited Role"}
+          </div>
           <div className="trust-tier-count">
             {roles.length}
             <span style={{ fontSize: "0.75rem", marginLeft: "0.35rem", opacity: 0.7 }}>
@@ -820,11 +844,17 @@ export default function PersonaMatrix({
         <div
           className={`trust-tier-card level-4 ${expandedTiers.level4 ? "active" : ""}`}
           onClick={() => toggleTier("level4")}
-          title="Toggle Level 4 — Business & Commerce Profiles"
+          title={
+            simpleMode
+              ? "Toggle Business Profiles"
+              : "Toggle L4 Commerce — Business Profiles"
+          }
           role="button"
           tabIndex={0}
         >
-          <div className="trust-tier-label">L4 • Commerce</div>
+          <div className="trust-tier-label">
+            {simpleMode ? "Business" : "L4 Commerce"}
+          </div>
           <div className="trust-tier-count">
             {businesses.length}
             <span style={{ fontSize: "0.75rem", marginLeft: "0.35rem", opacity: 0.7 }}>
@@ -862,8 +892,21 @@ export default function PersonaMatrix({
               {expandedTiers.level0 ? "▼" : "▶"}
             </span>
             <span style={{ fontSize: "1.3rem" }}>🛡️🔒</span>
-            <h3 style={{ margin: 0, color: "#7c3aed" }}>
-              Level 0 — Anchor Sanctum (Air-Gapped Root)
+            <h3 style={{ margin: 0, color: "#7c3aed", display: "inline-flex", alignItems: "center" }}>
+              <span>
+                {simpleMode
+                  ? "Root Anchor — Air-Gapped Safety Vault"
+                  : "L0 Anchor — Air-Gapped Trust Root"}
+              </span>
+              <InfoTooltip
+                label="L0 Anchor Trust Root"
+                align="left"
+                content={
+                  simpleMode
+                    ? "Level 0 is a Trust Root; Level 1 is the Communications Channel. Your Root Anchor stays safely offline for backups and Inner Circle verification while your Main Profile handles everyday messages."
+                    : "Level 0 is a Trust Root; Level 1 is the Communications Channel. L0 Anchor is strictly reserved for Inner Circle · 0 attestations, vault backups, and companion pairing — never public feeds or bridge signing."
+                }
+              />
             </h3>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
@@ -914,10 +957,11 @@ export default function PersonaMatrix({
                 lineHeight: "1.4",
               }}
             >
-          ⚠️ <strong>Air-Gap Guarantee:</strong> This root anchor identity is
-          permanently air-gapped from public feeds, satellite apps, and external
-          signing pickers. It is strictly reserved for inner-circle P2P attestations
-          and high-assurance identity containment.
+          ⚠️ <strong>Air-Gap Guarantee:</strong>{" "}
+          <em>Level 0 is a Trust Root; Level 1 is the Communications Channel.</em>{" "}
+          {simpleMode
+            ? "Your Root Anchor stays permanently offline for backups, device pairing, and Inner Circle verification. Everyday posts and chats always use your Main Profile."
+            : "This L0 Anchor is permanently air-gapped from public feeds, satellite apps, and external signing pickers. It is strictly reserved for Inner Circle · 0 attestations, vault backups, and companion pairing."}
         </div>
 
         {anchorProfiles.map((p) => (
@@ -1138,7 +1182,9 @@ export default function PersonaMatrix({
             </span>
             <span style={{ fontSize: "1.3rem" }}>👤</span>
             <h3 style={{ margin: 0, color: "#2563eb" }}>
-              Level 1 — Primary Identity (Public Persona)
+              {simpleMode
+                ? "Main Profile — Everyday Communications"
+                : "L1 Primary — Communications Channel"}
             </h3>
           </div>
           <span
@@ -1152,7 +1198,7 @@ export default function PersonaMatrix({
               border: "1px solid rgba(37, 99, 235, 0.3)",
             }}
           >
-            Public Social Identity
+            {simpleMode ? "Everyday Profile" : "Communications Channel"}
           </span>
         </div>
 
@@ -1423,11 +1469,19 @@ export default function PersonaMatrix({
             </span>
             <span style={{ fontSize: "1.3rem" }}>🎭🔥</span>
             <h3 style={{ margin: 0, color: "#059669", display: "inline-flex", alignItems: "center" }}>
-              <span>Level 2+ — Contextual / Burner Identities ({burnerProfiles.length})</span>
+              <span>
+                {simpleMode
+                  ? `Extra Profiles (${burnerProfiles.length})`
+                  : `L2 Alias — Contextual Personas (${burnerProfiles.length})`}
+              </span>
               <InfoTooltip
-                label="Disposable Profiles (L2+)"
+                label="L2 Alias Personas"
                 align="left"
-                content="Level 2+ personas derive from independent indices isolated from your Level 0 Anchor and Level 1 Primary Persona. Create or delete them anytime without leaking identity links."
+                content={
+                  simpleMode
+                    ? "Extra profiles let you keep different communities or topics separate from your Main Profile. You can create or retire them anytime."
+                    : "L2 Alias personas derive from independent indices isolated from your L0 Anchor and L1 Primary persona. Publicly indistinguishable from L1, they can be revealed selectively through Trusted Alliance · 0.5 disclosure cards."
+                }
               />
             </h3>
           </div>
@@ -1442,7 +1496,7 @@ export default function PersonaMatrix({
               border: "1px solid rgba(16, 185, 129, 0.3)",
             }}
           >
-            Disposable Pseudonyms
+            {simpleMode ? "Separate Profiles" : "Contextual Aliases"}
           </span>
         </div>
 
@@ -1776,7 +1830,9 @@ export default function PersonaMatrix({
             </span>
             <span style={{ fontSize: "1.3rem" }}>🏛️📜</span>
             <h3 style={{ margin: 0, color: "#d97706" }}>
-              Level 3 — Accredited Roles & Collectives ({roles.length})
+              {simpleMode
+                ? `Organization Roles (${roles.length})`
+                : `L3 Accredited Role — Collectives (${roles.length})`}
             </h3>
           </div>
           <span
@@ -2212,7 +2268,9 @@ export default function PersonaMatrix({
             </span>
             <span style={{ fontSize: "1.3rem" }}>🏢💼</span>
             <h3 style={{ margin: 0, color: "#0891b2" }}>
-              Level 4 — Business & Commerce Profiles ({businesses.length})
+              {simpleMode
+                ? `Business Profiles (${businesses.length})`
+                : `L4 Commerce — Business Profiles (${businesses.length})`}
             </h3>
           </div>
           <span

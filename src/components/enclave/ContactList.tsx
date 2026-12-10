@@ -20,6 +20,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { ChatPeerTarget, PeerContact, TrustLevel } from "../../lib/types";
 import { useSimpleMode } from "../../context/SimpleModeContext";
+import InfoTooltip from "../ui/InfoTooltip";
 
 interface ContactListProps {
   contacts: PeerContact[];
@@ -41,7 +42,10 @@ function truncateString(str: string, lead = 16, tail = 8): string {
   return `${str.slice(0, lead)}...${str.slice(-tail)}`;
 }
 
-function getTrustBadgeInfo(trustLevel: TrustLevel | string): {
+function getTrustBadgeInfo(
+  trustLevel: TrustLevel | string,
+  simpleMode = false,
+): {
   label: string;
   badgeStyle: React.CSSProperties;
 } {
@@ -51,7 +55,7 @@ function getTrustBadgeInfo(trustLevel: TrustLevel | string): {
 
   if (norm.includes("05") || norm.includes("alliance")) {
     return {
-      label: "Trusted Alliance",
+      label: simpleMode ? "Trusted Contact" : "Trusted Alliance · 0.5",
       badgeStyle: {
         background: "rgba(16, 185, 129, 0.15)",
         color: "var(--status-unlocked)",
@@ -61,7 +65,7 @@ function getTrustBadgeInfo(trustLevel: TrustLevel | string): {
   }
   if (norm.includes("0") || norm.includes("inner")) {
     return {
-      label: "Inner Circle",
+      label: simpleMode ? "Inner Circle" : "Inner Circle · 0",
       badgeStyle: {
         background: "rgba(124, 58, 237, 0.15)",
         color: "var(--accent-violet-light)",
@@ -70,7 +74,7 @@ function getTrustBadgeInfo(trustLevel: TrustLevel | string): {
     };
   }
   return {
-    label: "Peer",
+    label: simpleMode ? "Peer" : "Peer · 1",
     badgeStyle: {
       background: "var(--surface-sunken)",
       color: "var(--text-secondary)",
@@ -96,6 +100,7 @@ export default function ContactList({
   const [formTrustLevel, setFormTrustLevel] = useState<TrustLevel>("level1");
   const [formAliasesText, setFormAliasesText] = useState("");
   const [formReceipt, setFormReceipt] = useState<string | undefined>(undefined);
+  const [formBlocked, setFormBlocked] = useState(false);
 
   const [deleteConfirmPeerId, setDeleteConfirmPeerId] = useState<string | null>(
     null,
@@ -150,6 +155,7 @@ export default function ContactList({
     setFormTrustLevel("level1");
     setFormAliasesText("");
     setFormReceipt(undefined);
+    setFormBlocked(false);
     setActionError(null);
     setShowUpsertModal(true);
   };
@@ -161,6 +167,7 @@ export default function ContactList({
     setFormTrustLevel(contact.trust_level);
     setFormAliasesText(contact.disclosed_aliases.join("\n"));
     setFormReceipt(contact.attestation_receipt);
+    setFormBlocked(Boolean(contact.is_blocked));
     setActionError(null);
     setShowUpsertModal(true);
   };
@@ -186,6 +193,7 @@ export default function ContactList({
       trust_level: formTrustLevel,
       disclosed_aliases: aliases,
       attestation_receipt: formReceipt,
+      is_blocked: formBlocked,
       created_at: 0,
       updated_at: 0,
     };
@@ -260,8 +268,21 @@ export default function ContactList({
           marginBottom: "1.25rem",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-          <h3 style={{ margin: 0 }}>Peer Contacts ({contacts.length})</h3>
+        <div style={{ display: "flex", alignItems: "center", gap: "0.35rem" }}>
+          <h3 style={{ margin: 0, display: "inline-flex", alignItems: "center" }}>
+            <span>
+              {simpleMode ? `Contacts (${contacts.length})` : `Peer Contacts (${contacts.length})`}
+            </span>
+            <InfoTooltip
+              label="Trust Circles"
+              align="left"
+              content={
+                simpleMode
+                  ? "Organize contacts by trust circle: Inner Circle for closest verification, Trusted Contact for vouched collaborators, and Peer for everyday contacts. Level 0 is a Trust Root; Level 1 is the Communications Channel."
+                  : "Trust Circles (Inner Circle · 0, Trusted Alliance · 0.5, Peer · 1) govern Trust Lens unmasking and are distinct from your Persona Levels (L0–L4). Level 0 is a Trust Root; Level 1 is the Communications Channel."
+              }
+            />
+          </h3>
         </div>
 
         <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
@@ -325,9 +346,10 @@ export default function ContactList({
         </div>
       )}
 
-      {/* Level 0 Routing Micro-copy */}
+      {/* Inner Circle (0) Trust Root Micro-copy */}
       {contacts.some((c) => isInnerCircle(c.trust_level)) && (
         <div
+          data-testid="inner-circle-trust-root-note"
           style={{
             padding: "0.5rem 0.75rem",
             background: "rgba(37, 99, 235, 0.12)",
@@ -339,9 +361,22 @@ export default function ContactList({
             lineHeight: 1.45,
           }}
         >
-          Inner Circle (Level 0) peer keys are masked by default and require
-          confirmation to copy. Live communications route through your{" "}
-          <strong style={{ color: "var(--text-primary)" }}>Level 1 persona</strong>.
+          <strong style={{ color: "var(--text-primary)" }}>
+            Level 0 is a Trust Root; Level 1 is the Communications Channel.
+          </strong>{" "}
+          {simpleMode ? (
+            <>
+              Inner Circle keys stay hidden by default and require confirmation to
+              copy. Everyday messages route through your{" "}
+              <strong style={{ color: "var(--text-primary)" }}>Main Profile</strong>.
+            </>
+          ) : (
+            <>
+              Inner Circle · 0 peer keys are masked by default and require
+              confirmation to copy. Live communications route through your{" "}
+              <strong style={{ color: "var(--text-primary)" }}>L1 Primary persona</strong>.
+            </>
+          )}
         </div>
       )}
 
@@ -404,7 +439,7 @@ export default function ContactList({
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
           {filteredContacts.map((contact) => {
-            const badge = getTrustBadgeInfo(contact.trust_level);
+            const badge = getTrustBadgeInfo(contact.trust_level, simpleMode);
             return (
               <div
                 key={contact.peer_id}
@@ -450,6 +485,21 @@ export default function ContactList({
                       >
                         {badge.label}
                       </span>
+                      {(contact.is_blocked || contact.revoked_at) && (
+                        <span
+                          style={{
+                            padding: "0.15rem 0.5rem",
+                            borderRadius: "12px",
+                            fontSize: "0.72rem",
+                            fontWeight: 600,
+                            background: "rgba(239, 68, 68, 0.15)",
+                            color: "var(--status-danger, #ef4444)",
+                            border: "1px solid rgba(239, 68, 68, 0.3)",
+                          }}
+                        >
+                          🚫 Blocked
+                        </span>
+                      )}
                       {contact.attestation_receipt && (
                         <button
                           type="button"
@@ -712,7 +762,7 @@ export default function ContactList({
               </div>
 
               <div className="form-group">
-                <label>Trust Level Badge</label>
+                <label>Trust Circle</label>
                 <select
                   value={formTrustLevel}
                   onChange={(e) =>
@@ -727,11 +777,21 @@ export default function ContactList({
                     fontSize: "0.9rem",
                   }}
                 >
-                  <option value="level0">Level 0: Inner Circle (Sanctum Peer)</option>
-                  <option value="level0_5">
-                    Level 0.5: Trusted Alliance (Vouched Collaborator)
+                  <option value="level0">
+                    {simpleMode
+                      ? "Inner Circle (Closest Trust)"
+                      : "Inner Circle · 0 (Trust Root Peer)"}
                   </option>
-                  <option value="level1">Level 1: Peer (Standard Contact)</option>
+                  <option value="level0_5">
+                    {simpleMode
+                      ? "Trusted Contact (Vouched)"
+                      : "Trusted Alliance · 0.5 (Selective Alias Unmasking)"}
+                  </option>
+                  <option value="level1">
+                    {simpleMode
+                      ? "Peer (Standard Contact)"
+                      : "Peer · 1 (Everyday Social Contact)"}
+                  </option>
                 </select>
               </div>
 
@@ -907,8 +967,9 @@ export default function ContactList({
               ⚠️ Copy Inner Circle Key
             </h3>
             <p style={{ fontSize: "0.9rem", color: "#374151", lineHeight: 1.5 }}>
-              You are about to copy the <strong>Level 0 (Inner Circle)</strong> peer
-              identifier for{" "}
+              You are about to copy the{" "}
+              <strong>{simpleMode ? "Inner Circle" : "Inner Circle · 0"}</strong>{" "}
+              peer identifier for{" "}
               <strong>{pendingCopyContact.display_name}</strong>:
             </p>
             <pre
@@ -952,9 +1013,11 @@ export default function ContactList({
                 lineHeight: 1.5,
               }}
             >
-              <strong>Note:</strong> Live communications with this peer always route
-              through your <strong>Level 1 persona</strong> — this Inner Circle key
-              is for out-of-band verification only.
+              <strong>Note:</strong> Level 0 is a Trust Root; Level 1 is the
+              Communications Channel. Live communications with this peer always route
+              through your{" "}
+              <strong>{simpleMode ? "Main Profile" : "L1 Primary persona"}</strong> —
+              this Inner Circle key is for out-of-band verification only.
             </div>
             <div
               style={{

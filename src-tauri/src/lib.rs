@@ -3617,6 +3617,7 @@ fn import_disclosure_card(
         // invite redemption, so it carries no sponsor provenance.
         badge: None,
         is_mutual: false,
+        is_blocked: false,
         revoked_at: None,
         created_at: 0,
         updated_at: 0,

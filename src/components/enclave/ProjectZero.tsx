@@ -189,7 +189,7 @@ export default function ProjectZero({
           >
             {simpleMode
               ? "Manage Sovereign Profiles & Verified Peer Contacts"
-              : "Multi-Tier Persona Matrix & Cryptographic Peer Trust Enclave"}
+              : "Persona Levels (L0–L4) & Peer Trust Circles (0 / 0.5 / 1)"}
           </p>
         </div>
 

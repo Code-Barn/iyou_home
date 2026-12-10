@@ -556,15 +556,17 @@ export default function DisclosureModal({
                           {simpleMode
                             ? p.level === 1
                               ? "(Main Profile)"
-                              : "(Disposable Profile)"
-                            : `(Level ${p.level}, Index #${p.derivation_index})`}
+                              : "(Extra Profile)"
+                            : p.level === 1
+                              ? "(L1 Primary)"
+                              : `(L${p.level} Alias, #${p.derivation_index})`}
                         </option>
                       ))}
                     </select>
                   </div>
 
                   <div className="form-group" style={{ margin: 0 }}>
-                    <label style={{ color: "var(--text-secondary)" }}>Disclosure Tier</label>
+                    <label style={{ color: "var(--text-secondary)" }}>Trust Circle</label>
                     <select
                       value={selectedTier}
                       onChange={(e) => setSelectedTier(e.target.value)}
@@ -578,10 +580,14 @@ export default function DisclosureModal({
                       }}
                     >
                       <option value="Tier 0 Inner Circle">
-                        Tier 0: Inner Circle (Sanctum)
+                        {simpleMode
+                          ? "Inner Circle"
+                          : "Inner Circle · 0 (Trust Root)"}
                       </option>
                       <option value="Tier 0.5 Trusted Alliance">
-                        Tier 0.5: Trusted Alliance
+                        {simpleMode
+                          ? "Trusted Contact"
+                          : "Trusted Alliance · 0.5 (Selective Alias Unmasking)"}
                       </option>
                     </select>
                   </div>

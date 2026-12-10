@@ -1108,6 +1108,7 @@ mod tests {
                     attestation_receipt: None,
                     badge: None,
                     is_mutual: true,
+                    is_blocked: false,
                     revoked_at: None,
                     created_at: 1000,
                     updated_at: 1000,

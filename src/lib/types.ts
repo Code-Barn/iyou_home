@@ -122,6 +122,10 @@ export interface PeerContact {
   badge?: string;
   /** True when the relationship is reciprocal. Set by invite auto-peering. */
   is_mutual?: boolean;
+  /** True when the contact is blocked/muted locally (projected over Trust Lens). */
+  is_blocked?: boolean;
+  /** Unix timestamp when a contact attestation was locally revoked. */
+  revoked_at?: number | null;
   created_at: number;
   updated_at: number;
 }

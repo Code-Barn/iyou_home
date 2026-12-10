@@ -21,6 +21,7 @@ import ProjectZero from "../components/enclave/ProjectZero";
 import PersonaMatrix from "../components/enclave/PersonaMatrix";
 import DisclosureModal from "../components/enclave/DisclosureModal";
 import { Profile, PeerContact } from "../lib/types";
+import { SimpleModeContext } from "../context/SimpleModeContext";
 
 const mockProfiles: Profile[] = [
   {
@@ -217,9 +218,11 @@ describe("ProjectZero Suite", () => {
     expect(screen.getByText("🛡️ Air-Gapped Zero Enclave Active")).toBeInTheDocument();
 
     await waitFor(() => {
-      expect(screen.getByText("L0 • Anchor")).toBeInTheDocument();
-      expect(screen.getByText("L1 • Primary")).toBeInTheDocument();
-      expect(screen.getByText("L2 • Burners")).toBeInTheDocument();
+      expect(screen.getByText("L0 Anchor")).toBeInTheDocument();
+      expect(screen.getByText("L1 Primary")).toBeInTheDocument();
+      expect(screen.getByText("L2 Alias")).toBeInTheDocument();
+      expect(screen.getByText("L3 Accredited Role")).toBeInTheDocument();
+      expect(screen.getByText("L4 Commerce")).toBeInTheDocument();
       expect(screen.getByText(/Contact Enclave \(/)).toBeInTheDocument();
       // Duplicate static hero stat tiles must not reappear
       expect(screen.queryByText("Anchor (L0)")).not.toBeInTheDocument();
@@ -228,45 +231,54 @@ describe("ProjectZero Suite", () => {
     });
   });
 
-  it("renders the 3 distinct persona tiers in Persona Matrix", async () => {
+  it("renders the 3 distinct persona tiers in Persona Matrix with RFC-007 lexicon and Trust Root tooltip", async () => {
     await act(async () => {
       render(<ProjectZero />);
     });
 
     await waitFor(() => {
-      // Level 0: Anchor Sanctum is collapsed by default for zero visual shoulder-surfing exposure
+      // L0 Anchor is collapsed by default for zero visual shoulder-surfing exposure
       expect(
-        screen.getByText("Level 0 — Anchor Sanctum (Air-Gapped Root)"),
+        screen.getByText("L0 Anchor — Air-Gapped Trust Root"),
       ).toBeInTheDocument();
       expect(screen.getByText("System Reserved • Zero Exposure")).toBeInTheDocument();
       expect(screen.getByText("Shielded Root — Tap to Expand")).toBeInTheDocument();
 
-      // Level 1: Public Persona
+      // L1 Primary: Communications Channel
       expect(
-        screen.getByText("Level 1 — Primary Identity (Public Persona)"),
+        screen.getByText("L1 Primary — Communications Channel"),
       ).toBeInTheDocument();
       expect(screen.getByText("Public Persona")).toBeInTheDocument();
       expect(screen.getByText("Active Persona")).toBeInTheDocument();
 
-      // Level 2: Burner Personas
+      // L2 Alias: Contextual Personas
       expect(
-        screen.getByText(/Level 2\+ — Contextual \/ Burner Identities/i),
+        screen.getByText(/L2 Alias — Contextual Personas/i),
       ).toBeInTheDocument();
       expect(screen.getByText("Burner Alpha")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /\+ Create Persona/i })).toBeInTheDocument();
 
-      // Level 3 & Level 4 sections
+      // L3 Accredited Role & L4 Commerce sections
       expect(
-        screen.getByText(/Level 3 — Accredited Roles & Collectives/i),
+        screen.getByText(/L3 Accredited Role — Collectives/i),
       ).toBeInTheDocument();
       expect(
-        screen.getByText(/Level 4 — Business & Commerce Profiles/i),
+        screen.getByText(/L4 Commerce — Business Profiles/i),
       ).toBeInTheDocument();
     });
 
-    // Expand Level 0 by clicking header
+    // Clicking the L0 Anchor tooltip exposes the RFC-007 Trust Root rule without expanding the section
+    const l0HelpBtn = screen.getByRole("button", { name: "Help: L0 Anchor Trust Root" });
     await act(async () => {
-      fireEvent.click(screen.getByText("Level 0 — Anchor Sanctum (Air-Gapped Root)"));
+      fireEvent.click(l0HelpBtn);
+    });
+    expect(
+      screen.getByText(/Level 0 is a Trust Root; Level 1 is the Communications Channel\./i),
+    ).toBeInTheDocument();
+
+    // Expand L0 Anchor by clicking header
+    await act(async () => {
+      fireEvent.click(screen.getByText("L0 Anchor — Air-Gapped Trust Root"));
     });
 
     await waitFor(() => {
@@ -275,7 +287,7 @@ describe("ProjectZero Suite", () => {
     });
   });
 
-  it("switches to Contact Enclave tab and displays peer trust badges", async () => {
+  it("switches to Contact Enclave tab and displays RFC-007 Trust Circle badges and Trust Root note", async () => {
     await act(async () => {
       render(<ProjectZero />);
     });
@@ -290,11 +302,43 @@ describe("ProjectZero Suite", () => {
 
     await waitFor(() => {
       expect(screen.getByText("Alice Sanctum")).toBeInTheDocument();
-      expect(screen.getByText("Inner Circle")).toBeInTheDocument();
+      expect(screen.getByText("Inner Circle · 0")).toBeInTheDocument();
       expect(screen.getByText("Bob Alliance")).toBeInTheDocument();
-      expect(screen.getByText("Trusted Alliance")).toBeInTheDocument();
+      expect(screen.getByText("Trusted Alliance · 0.5")).toBeInTheDocument();
       expect(screen.getByText("Charlie Peer")).toBeInTheDocument();
+      expect(screen.getByText("Peer · 1")).toBeInTheDocument();
+      expect(screen.getByTestId("inner-circle-trust-root-note")).toHaveTextContent(
+        "Level 0 is a Trust Root; Level 1 is the Communications Channel.",
+      );
+    });
+  });
+
+  it("uses friendly jargon-free labels in Simple Mode across Persona Matrix and Contact Enclave", async () => {
+    await act(async () => {
+      render(
+        <SimpleModeContext.Provider value={{ simpleMode: true, setSimpleMode: vi.fn() }}>
+          <ProjectZero />
+        </SimpleModeContext.Provider>,
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Root Anchor")).toBeInTheDocument();
+      expect(screen.getAllByText("Main Profile").length).toBeGreaterThan(0);
+      expect(screen.getByText("Extra Profiles")).toBeInTheDocument();
+      expect(screen.queryByText("L0 Anchor")).not.toBeInTheDocument();
+    });
+
+    const contactsTab = await screen.findByRole("button", { name: /Contacts \(/i });
+    await act(async () => {
+      fireEvent.click(contactsTab);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Inner Circle")).toBeInTheDocument();
+      expect(screen.getByText("Trusted Contact")).toBeInTheDocument();
       expect(screen.getByText("Peer")).toBeInTheDocument();
+      expect(screen.queryByText("Inner Circle · 0")).not.toBeInTheDocument();
     });
   });
 
