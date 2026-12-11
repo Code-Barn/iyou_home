@@ -22,7 +22,10 @@
 //! an encrypted Nostr signaling channel (`wss://relay.iyou.me`) or through an
 //! offline two-way QR scan exchange.
 
-use base64::{engine::general_purpose::STANDARD as base64, Engine as _};
+use base64::{
+    engine::general_purpose::{STANDARD as base64, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+    Engine as _,
+};
 use ed25519_dalek::Verifier as _;
 use futures_util::{SinkExt, StreamExt};
 use k256::schnorr::{Signature as SecpSignature, SigningKey as SecpSigningKey, VerifyingKey as SecpVerifyingKey};
@@ -68,12 +71,31 @@ pub struct PendingSyncItem {
     pub timestamp: u64,
 }
 
+/// Record of a mobile burner whose concurrent `derivation_index` collided
+/// with a different desktop persona and was re-allocated to `to_index`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReindexedPersona {
+    pub profile_id: String,
+    pub from_index: u32,
+    pub to_index: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncDeltaResult {
     pub item_id: String,
     pub personas_imported: usize,
     pub contacts_imported: usize,
     pub success: bool,
+    #[serde(default)]
+    pub reindexed: Vec<ReindexedPersona>,
+}
+
+/// Serializes vault mutation for mobile delta imports so concurrent relay
+/// events (persistent + ephemeral listeners, QR IPC) cannot race the
+/// load-modify-save cycle in `import_mobile_delta`.
+fn mobile_delta_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 /// Decode a 64-byte Ed25519 signature from base58 (optional 'z' prefix), hex, or base64.
@@ -142,7 +164,11 @@ pub fn verify_sync_item_signature(item: &PendingSyncItem) -> Result<(), String> 
         return Err("Device DID signature verification failed for sync item".to_string());
     }
 
-    Ok(())
+    // Fail closed: an unparseable device DID can never authenticate a delta.
+    Err(format!(
+        "Device DID '{}' is not a parseable did:key Ed25519 identity",
+        item.device_did
+    ))
 }
 
 fn extract_personas_from_payload(payload: &serde_json::Value) -> Vec<PairingManifestPersona> {
@@ -220,13 +246,22 @@ fn resolve_delta_handle_and_nip05(
 
 /// Apply inbound mobile L2+ persona deltas (new personas or handle/nip05 metadata
 /// updates on existing L2+ personas) to a loaded `VaultStore`.
-/// Returns `(personas_imported, updated_profiles_for_sync)`.
+/// Returns `(personas_imported, updated_profiles_for_sync, reindexed)`.
+///
+/// Identity is keyed by `profile_id` (the logical persona), **never** by
+/// `derivation_index` alone: after full pairing both enclaves share one root
+/// seed, so a concurrent offline creation on each side can allocate the same
+/// index to two *different* logical burners. Same `profile_id` ⇒ update in
+/// place at the desktop index. Index occupied by a different `profile_id` ⇒
+/// re-allocate the mobile burner to `max(indices) + 1`, derive its keypair
+/// there, and preserve its label/`@handle`/`nip05` (the remap is echoed back
+/// to mobile via manifest sync so both sides converge).
 pub(crate) fn apply_mobile_persona_delta(
     vault: &mut crate::vault::VaultStore,
     incoming_personas: &[PairingManifestPersona],
-) -> Result<(usize, Vec<crate::vault::Profile>), String> {
+) -> Result<(usize, Vec<crate::vault::Profile>, Vec<ReindexedPersona>), String> {
     if incoming_personas.is_empty() {
-        return Ok((0, vec![]));
+        return Ok((0, vec![], vec![]));
     }
 
     let seed = bs58::decode(&vault.root_seed_base58)
@@ -235,6 +270,7 @@ pub(crate) fn apply_mobile_persona_delta(
 
     let mut personas_imported = 0;
     let mut synced_profiles: Vec<crate::vault::Profile> = Vec::new();
+    let mut reindexed: Vec<ReindexedPersona> = Vec::new();
 
     for p in incoming_personas {
         // Level 2+ check: L0 (Anchor) and L1 (Primary) are desktop-authoritative
@@ -242,51 +278,132 @@ pub(crate) fn apply_mobile_persona_delta(
             continue;
         }
 
-        let (validated_handle, derived_nip05) = resolve_delta_handle_and_nip05(p)?;
+        // Validate handle first — invalid syntax fails the whole delta closed.
+        let (mut validated_handle, mut derived_nip05) = resolve_delta_handle_and_nip05(p)?;
 
-        // Existing record: update handle/nip05 metadata on L2+ if changed, otherwise idempotent skip
-        if let Some(existing) = vault.profiles.iter_mut().find(|existing| {
-            existing.profile_id == p.profile_id || existing.derivation_index == p.derivation_index
-        }) {
+        // Duplicate-handle guard: if a *different* persona already holds this
+        // normalized handle, import the burner without the handle rather than
+        // creating a collision in the vault.
+        if let Some(handle) = validated_handle.as_deref() {
+            if vault
+                .profiles
+                .iter()
+                .any(|existing| existing.profile_id != p.profile_id && existing.handle.as_deref() == Some(handle))
+            {
+                eprintln!(
+                    "[iyou_home] Mobile delta handle '@{}' already held by another persona; importing '{}' without handle",
+                    handle, p.profile_id
+                );
+                validated_handle = None;
+                derived_nip05 = None;
+            }
+        }
+
+        let incoming_display_name = p
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let incoming_name = if p.name.trim().is_empty() {
+            None
+        } else {
+            Some(p.name.trim().to_string())
+        };
+
+        // Step 1 — Same logical persona (matched by profile_id): update in
+        // place, keeping the desktop derivation_index regardless of the
+        // index mobile sent (it may be echoing a remap).
+        if let Some(existing_pos) = vault
+            .profiles
+            .iter()
+            .position(|existing| existing.profile_id == p.profile_id)
+        {
+            let existing = &mut vault.profiles[existing_pos];
             if existing.level < 2 || existing.derivation_index < 2 || existing.is_system_reserved {
                 continue;
             }
+            let mut changed = false;
             if validated_handle.is_some()
                 && (existing.handle != validated_handle || existing.nip05 != derived_nip05)
             {
-                existing.handle = validated_handle;
-                existing.nip05 = derived_nip05;
+                existing.handle = validated_handle.clone();
+                existing.nip05 = derived_nip05.clone();
+                changed = true;
+            }
+            if let Some(name) = incoming_name.as_ref() {
+                if &existing.profile_name != name {
+                    existing.profile_name = name.clone();
+                    changed = true;
+                }
+            }
+            let wanted_display = incoming_display_name.clone().or_else(|| incoming_name.clone());
+            if let Some(display) = wanted_display.as_ref() {
+                if existing.display_name.as_ref() != Some(display) {
+                    existing.display_name = Some(display.clone());
+                    changed = true;
+                }
+            }
+            if changed {
                 synced_profiles.push(existing.clone());
                 personas_imported += 1;
             }
             continue;
         }
 
-        let kp = crate::vault::derive_deterministic_keypair(&seed, p.derivation_index);
-        let nostr_pk = crate::vault::derive_secp256k1_pubkey_hex(&seed, p.derivation_index);
-        let profile_name = if p.name.trim().is_empty() {
-            format!("Persona {}", p.derivation_index)
+        // Step 2 — Concurrent derivation_index collision: a different logical
+        // persona already occupies p.derivation_index. Re-allocate to
+        // max(live indices) + 1 (floor 2, recomputed per item so batch
+        // collisions allocate distinct indices).
+        let target_index = if vault
+            .profiles
+            .iter()
+            .any(|existing| existing.derivation_index == p.derivation_index)
+        {
+            let allocated = vault
+                .profiles
+                .iter()
+                .map(|prof| prof.derivation_index)
+                .max()
+                .unwrap_or(1)
+                .max(1)
+                + 1;
+            let allocated = allocated.max(2);
+            reindexed.push(ReindexedPersona {
+                profile_id: p.profile_id.clone(),
+                from_index: p.derivation_index,
+                to_index: allocated,
+            });
+            allocated
         } else {
-            p.name.trim().to_string()
+            // Step 3 — Free index: create at the mobile-assigned index.
+            p.derivation_index
         };
+
+        let kp = crate::vault::derive_deterministic_keypair(&seed, target_index);
+        let nostr_pk = crate::vault::derive_secp256k1_pubkey_hex(&seed, target_index);
+        let profile_name = incoming_name
+            .clone()
+            .unwrap_or_else(|| format!("Persona {}", target_index));
+        let display_name = incoming_display_name.or_else(|| Some(profile_name.clone()));
 
         let new_profile = crate::vault::Profile {
             profile_id: p.profile_id.clone(),
             profile_name: profile_name.clone(),
-            derivation_index: p.derivation_index,
+            derivation_index: target_index,
             did: kp.did,
             credentials: vec![],
             nostr_pubkey_hex: nostr_pk,
             level: p.level,
             is_system_reserved: false,
-            active: p.active,
+            active: false,
             imported_seed_b58: None,
             imported_nostr_sk_hex: None,
             handle: validated_handle,
-            display_name: Some(profile_name),
-            avatar_url: None,
-            banner_url: None,
-            bio: None,
+            display_name,
+            avatar_url: p.avatar_url.clone(),
+            banner_url: p.banner_url.clone(),
+            bio: p.bio.clone(),
             nip05: derived_nip05,
             linked_credential_ids: vec![],
         };
@@ -296,7 +413,7 @@ pub(crate) fn apply_mobile_persona_delta(
         personas_imported += 1;
     }
 
-    Ok((personas_imported, synced_profiles))
+    Ok((personas_imported, synced_profiles, reindexed))
 }
 
 /// Import an inbound mobile sync delta (newly created or updated L2+ personas or new contacts)
@@ -321,20 +438,27 @@ pub fn import_mobile_delta(
         return Err(format!("Device '{}' is revoked and cannot sync data", did));
     }
 
-    if !item.signature.trim().is_empty() {
-        verify_sync_item_signature(item)?;
-    }
+    // Fail closed: a delta with an empty signature or an unparseable
+    // device DID must never mutate the vault.
+    verify_sync_item_signature(item)?;
+
+    // Serialize vault mutation across persistent/ephemeral/QR delta sources.
+    let _delta_guard = mobile_delta_lock()
+        .lock()
+        .map_err(|_| "Mobile delta import lock poisoned".to_string())?;
 
     let mut personas_imported = 0;
     let mut contacts_imported = 0;
+    let mut reindexed: Vec<ReindexedPersona> = Vec::new();
 
     // 1. Ingest new or updated L2+ Personas (with RFC-006 handle/nip05 validation)
     let incoming_personas = extract_personas_from_payload(&item.payload);
     if !incoming_personas.is_empty() {
         let mut vault = crate::vault::load_vault(app).map_err(|e| e.to_string())?;
-        let (imported_count, synced_profiles) =
+        let (imported_count, synced_profiles, remaps) =
             apply_mobile_persona_delta(&mut vault, &incoming_personas)?;
         personas_imported = imported_count;
+        reindexed = remaps;
 
         if !synced_profiles.is_empty() {
             crate::vault::save_vault(app, &vault).map_err(|e| e.to_string())?;
@@ -379,10 +503,108 @@ pub fn import_mobile_delta(
         personas_imported,
         contacts_imported,
         success: true,
+        reindexed,
     };
 
     let _ = app.emit("pair://sync-delta", &result);
     Ok(result)
+}
+
+/// Parse an offline mobile sync delta from either raw `PendingSyncItem` JSON
+/// or an `iyouhome://sync?delta=<base64>` URI (standard or URL-safe base64,
+/// padded or unpadded, percent-encoded or raw).
+pub fn parse_mobile_delta_uri_or_json(input: &str) -> Result<PendingSyncItem, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Mobile sync delta input must not be empty".to_string());
+    }
+
+    // Raw JSON form.
+    if trimmed.starts_with('{') {
+        return serde_json::from_str::<PendingSyncItem>(trimmed)
+            .map_err(|e| format!("Invalid PendingSyncItem JSON: {}", e));
+    }
+
+    // URI form: extract the `delta=` query parameter.
+    let query_part = if let Some((_, q)) = trimmed.split_once('?') {
+        q
+    } else {
+        trimmed
+    };
+    let mut delta_param: Option<String> = None;
+    for pair in query_part.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("delta") {
+                delta_param = Some(
+                    pairing::percent_decode(v).unwrap_or_else(|_| v.to_string()),
+                );
+            }
+        }
+    }
+    let encoded = delta_param.ok_or_else(|| {
+        "URI query missing 'delta' parameter (expected iyouhome://sync?delta=...)".to_string()
+    })?;
+
+    // The decoded bytes are JSON text.
+    if let Ok(item) = serde_json::from_str::<PendingSyncItem>(&encoded) {
+        return Ok(item);
+    }
+
+    for (label, bytes) in [
+        ("standard", base64.decode(encoded.trim())),
+        ("url-safe", URL_SAFE.decode(encoded.trim())),
+        ("standard-no-pad", STANDARD_NO_PAD.decode(encoded.trim())),
+        ("url-safe-no-pad", URL_SAFE_NO_PAD.decode(encoded.trim())),
+    ] {
+        match bytes {
+            Ok(raw) => {
+                let text = String::from_utf8(raw)
+                    .map_err(|_| format!("Decoded delta ({}) is not UTF-8", label))?;
+                return serde_json::from_str::<PendingSyncItem>(&text)
+                    .map_err(|e| format!("Invalid PendingSyncItem JSON in delta: {}", e));
+            }
+            Err(_) => continue,
+        }
+    }
+    Err("Delta parameter is not valid base64 (standard or URL-safe, padded or unpadded)".to_string())
+}
+
+/// True when `event` is a kind-24133 frame tagged `["t", "iyou-sync-delta"]`.
+pub fn is_sync_delta_event(event: &serde_json::Value) -> bool {
+    if event.get("kind").and_then(|k| k.as_u64()) != Some(NOSTR_KIND_PAIRING) {
+        return false;
+    }
+    event
+        .get("tags")
+        .and_then(|t| t.as_array())
+        .map(|tags| {
+            tags.iter().any(|tag| {
+                tag.get(0).and_then(|v| v.as_str()) == Some("t")
+                    && tag.get(1).and_then(|v| v.as_str()) == Some("iyou-sync-delta")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Extract and authenticate a `PendingSyncItem` from a signed
+/// `iyou-sync-delta` relay event. Verifies the outer BIP-340 signature and
+/// parses the JSON content; pairing-store standing and the inner Ed25519
+/// signature are enforced by `import_mobile_delta`. Returns `Ok(None)` for
+/// events that are not sync deltas.
+pub fn extract_sync_delta_item(
+    event: &serde_json::Value,
+) -> Result<Option<PendingSyncItem>, String> {
+    if !is_sync_delta_event(event) {
+        return Ok(None);
+    }
+    verify_nostr_event_signature(event)?;
+    let content = event
+        .get("content")
+        .and_then(|c| c.as_str())
+        .ok_or_else(|| "Sync delta event missing string content".to_string())?;
+    let item: PendingSyncItem = serde_json::from_str(content)
+        .map_err(|e| format!("Sync delta content is not a PendingSyncItem: {}", e))?;
+    Ok(Some(item))
 }
 
 /// Shared processor for incoming mobile handshake payloads (from either relay or offline QR).
@@ -500,6 +722,161 @@ pub async fn publish_sealed_envelope_to_relay(
         .await
         .map_err(|e| format!("Failed to send event to relay: {}", e))?;
     Ok(())
+}
+
+fn root_seed_array(vault: &crate::vault::VaultStore) -> Result<[u8; 32], String> {
+    let seed = crate::vault::decode_root_seed(vault)?;
+    if seed.len() != 32 {
+        return Err("Root seed must be exactly 32 bytes".to_string());
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&seed);
+    Ok(arr)
+}
+
+/// Core manifest-sync publisher: seals the current persona snapshot per
+/// non-revoked paired device and publishes addressable kind-30078 events
+/// signed with the stable L1 Nostr key to `wss://relay.iyou.me`, awaiting
+/// the relay `OK` for each event. `only_device_did` narrows to one device.
+async fn publish_manifest_sync_to_devices(
+    app: &AppHandle,
+    only_device_did: Option<&str>,
+) -> Result<usize, String> {
+    if crate::enclave_is_locked(app) {
+        return Ok(0);
+    }
+    let vault = crate::vault::load_vault(app).map_err(|e| e.to_string())?;
+    let root_seed = root_seed_array(&vault)?;
+    let store = pairing::load_pairing_store(app)?;
+    let devices: Vec<&pairing::PairedDeviceRecord> = store
+        .devices
+        .iter()
+        .filter(|d| d.revoked_at.is_none())
+        .filter(|d| only_device_did.map_or(true, |did| d.device_did == did))
+        .collect();
+    if devices.is_empty() {
+        return Ok(0);
+    }
+
+    let signer_bytes = crate::vault::derive_secp256k1_secret_key(&root_seed, 1);
+    let signer = SecpSigningKey::from_bytes(&signer_bytes)
+        .map_err(|_| "Invalid L1 secp256k1 signing key".to_string())?;
+    let payload = pairing::build_manifest_sync_payload(&vault, &[]);
+
+    let relay_url = "wss://relay.iyou.me";
+    let (ws_stream, _) = tokio_tungstenite::connect_async(relay_url)
+        .await
+        .map_err(|e| format!("Failed to connect to relay for manifest sync: {}", e))?;
+    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+
+    let mut published = 0usize;
+    for device in &devices {
+        let envelope = pairing::seal_manifest_sync_envelope(&root_seed, &device.device_did, &payload)?;
+        let content = serde_json::to_string(&envelope)
+            .map_err(|e| format!("Manifest sync envelope serialization failed: {}", e))?;
+        let mut tags = vec![
+            vec![
+                "d".to_string(),
+                format!("iyou-home-manifest-sync:{}", device.device_did),
+            ],
+            vec!["t".to_string(), "iyou-manifest-sync".to_string()],
+        ];
+        if let Some(pk) = device
+            .device_nostr_pubkey_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tags.push(vec!["p".to_string(), pk.to_string()]);
+        }
+        let signed_event = build_signed_nostr_event(&signer, 30078, tags, &content)?;
+        let event_id = signed_event
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let out_msg = serde_json::json!(["EVENT", signed_event]);
+        if ws_sender
+            .send(Message::Text(out_msg.to_string()))
+            .await
+            .is_err()
+        {
+            eprintln!(
+                "[iyou_home] Manifest sync send failed for device {}",
+                device.device_did
+            );
+            break;
+        }
+        // Await the relay OK for this event id (bounded wait; keep the
+        // connection usable for the next device).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match tokio::time::timeout_at(deadline, ws_receiver.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if val.get(0).and_then(|v| v.as_str()) == Some("OK")
+                            && val.get(1).and_then(|v| v.as_str()) == Some(event_id.as_str())
+                        {
+                            if val.get(2).and_then(|v| v.as_bool()) == Some(true) {
+                                published += 1;
+                            } else {
+                                eprintln!(
+                                    "[iyou_home] Relay rejected manifest sync for {}: {}",
+                                    device.device_did, text
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+                Ok(_) => break,
+                Err(_) => {
+                    eprintln!(
+                        "[iyou_home] Relay OK timeout for manifest sync to {}",
+                        device.device_did
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = app.emit(
+        "pair://manifest-sync",
+        serde_json::json!({ "published": published, "devices": devices.len() }),
+    );
+    Ok(published)
+}
+
+/// Publish the current manifest snapshot to every non-revoked paired device.
+/// Skips silently while the enclave is locked or no devices are paired.
+pub async fn publish_manifest_sync_for_all_devices(app: &AppHandle) -> Result<usize, String> {
+    publish_manifest_sync_to_devices(app, None).await
+}
+
+/// Publish the current manifest snapshot to a single paired device.
+pub async fn publish_manifest_sync_for_device(
+    app: &AppHandle,
+    device_did: &str,
+) -> Result<usize, String> {
+    publish_manifest_sync_to_devices(app, Some(device_did.trim())).await
+}
+
+/// Non-blocking manifest-sync trigger for profile-mutation hooks. No-ops
+/// while locked (the next unlocked mutation or manual sync will publish).
+pub fn spawn_manifest_sync(app: AppHandle) {
+    if crate::enclave_is_locked(&app) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        match publish_manifest_sync_for_all_devices(&app).await {
+            Ok(n) if n > 0 => {
+                eprintln!("[iyou_home] Manifest sync published to {} device(s)", n)
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[iyou_home] Manifest sync publish failed: {}", e),
+        }
+    });
 }
 
 /// Helper to broadcast compromise revocation advisories across contacts and relay mesh.
@@ -1037,6 +1414,110 @@ pub fn ingest_unpair_event_at_path(
     Ok(Some(target_did.to_string()))
 }
 
+/// Publish a signed kind-24133 sync-delta acknowledgment back to the mobile
+/// author (`["t","iyou-sync-delta-ack"]`, `["e", event.id]`, `["p", pubkey]`).
+async fn publish_sync_delta_ack(
+    app: &AppHandle,
+    source_event: &serde_json::Value,
+    result: &SyncDeltaResult,
+) {
+    let signer = match crate::vault::load_vault(app).ok().and_then(|vault| {
+        root_seed_array(&vault).ok().map(|seed| {
+            SecpSigningKey::from_bytes(&crate::vault::derive_secp256k1_secret_key(&seed, 1))
+                .map_err(|_| "Invalid L1 secp256k1 signing key".to_string())
+        })
+    }) {
+        Some(Ok(key)) => key,
+        _ => SecpSigningKey::random(&mut OsRng),
+    };
+    let event_id = source_event
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let pubkey = source_event
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let tags = vec![
+        vec!["t".to_string(), "iyou-sync-delta-ack".to_string()],
+        vec!["e".to_string(), event_id],
+        vec!["p".to_string(), pubkey],
+    ];
+    let content = match serde_json::to_string(result) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let signed = match build_signed_nostr_event(&signer, NOSTR_KIND_PAIRING, tags, &content) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    if let Ok((mut ws_stream, _)) = tokio_tungstenite::connect_async("wss://relay.iyou.me").await {
+        let out_msg = serde_json::json!(["EVENT", signed]);
+        let _ = ws_stream.send(Message::Text(out_msg.to_string())).await;
+    }
+}
+
+/// Handle one authenticated `iyou-sync-delta` relay event: BIP-340 verified
+/// extraction, registered-author check, serialized vault import, signed ack,
+/// and manifest pushback when personas changed or were re-indexed.
+pub fn handle_sync_delta_event(app: &AppHandle, event: &serde_json::Value) {
+    let item = match extract_sync_delta_item(event) {
+        Ok(Some(item)) => item,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("[iyou_home] Sync delta event rejected: {}", e);
+            return;
+        }
+    };
+
+    // If the device registered a stable Nostr pubkey at pairing time, the
+    // event author must match it. (Unregistered devices fail closed inside
+    // `import_mobile_delta`'s paired-device check.)
+    let event_pubkey = event
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if let Ok(store) = pairing::load_pairing_store(app) {
+        if let Some(device) = store.devices.iter().find(|d| d.device_did == item.device_did) {
+            if let Some(registered_pk) = device
+                .device_nostr_pubkey_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !registered_pk.eq_ignore_ascii_case(event_pubkey) {
+                    eprintln!(
+                        "[iyou_home] Sync delta author {} does not match registered device pubkey for {}",
+                        event_pubkey, item.device_did
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    match import_mobile_delta(app, &item) {
+        Ok(result) => {
+            let needs_manifest_pushback =
+                result.personas_imported > 0 || !result.reindexed.is_empty();
+            let ack_app = app.clone();
+            let ack_event = event.clone();
+            let ack_result = result.clone();
+            tauri::async_runtime::spawn(async move {
+                publish_sync_delta_ack(&ack_app, &ack_event, &ack_result).await;
+            });
+            if needs_manifest_pushback {
+                spawn_manifest_sync(app.clone());
+            }
+        }
+        Err(e) => {
+            eprintln!("[iyou_home] Persistent mesh sync delta rejected: {}", e);
+        }
+    }
+}
+
 /// Process incoming events on the persistent pairing mesh.
 pub fn process_persistent_mesh_event(app: &AppHandle, event: &serde_json::Value) {
     let kind = event.get("kind").and_then(|k| k.as_u64()).unwrap_or(0);
@@ -1051,6 +1532,12 @@ pub fn process_persistent_mesh_event(app: &AppHandle, event: &serde_json::Value)
     }
 
     if kind != NOSTR_KIND_PAIRING {
+        return;
+    }
+
+    // Post-pairing mobile sync deltas take priority over unpair ingestion.
+    if is_sync_delta_event(event) {
+        handle_sync_delta_event(app, event);
         return;
     }
 
@@ -1104,6 +1591,10 @@ pub async fn start_persistent_pairing_mesh_listener(
             {
                 "kinds": [NOSTR_KIND_PAIRING],
                 "#t": ["iyou-device-unpair"]
+            },
+            {
+                "kinds": [NOSTR_KIND_PAIRING],
+                "#t": ["iyou-sync-delta"]
             },
             {
                 "kinds": [9113]
@@ -1494,7 +1985,8 @@ mod tests {
         });
 
         let incoming = extract_personas_from_payload(&payload);
-        let (count, synced) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
+        let (count, synced, reindexed) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
+        assert!(reindexed.is_empty());
 
         // L1 spoof ignored; L2 imported with normalized handle + canonical @iyou.me nip05
         assert_eq!(count, 1);
@@ -1520,8 +2012,10 @@ mod tests {
             }]
         });
         let update_incoming = extract_personas_from_payload(&update_payload);
-        let (upd_count, upd_synced) =
+        let (upd_count, upd_synced, upd_reindexed) =
             apply_mobile_persona_delta(&mut vault, &update_incoming).unwrap();
+        assert!(upd_reindexed.is_empty());
+        assert_eq!(upd_synced[0].derivation_index, 7);
         assert_eq!(upd_count, 1);
         assert_eq!(upd_synced[0].handle.as_deref(), Some("field_ops_v2"));
         assert_eq!(upd_synced[0].nip05.as_deref(), Some("field_ops_v2@iyou.me"));
@@ -1540,5 +2034,282 @@ mod tests {
         let bad_incoming = extract_personas_from_payload(&bad_payload);
         assert!(apply_mobile_persona_delta(&mut vault, &bad_incoming).is_err());
         assert!(vault.profiles.iter().all(|p| p.profile_id != "mobile_burner_8"));
+    }
+
+    fn delta_test_profile(
+        profile_id: &str,
+        name: &str,
+        derivation_index: u32,
+        level: u8,
+        handle: Option<&str>,
+    ) -> crate::vault::Profile {
+        crate::vault::Profile {
+            profile_id: profile_id.to_string(),
+            profile_name: name.to_string(),
+            derivation_index,
+            did: format!("did:key:z6Mk{}", profile_id),
+            credentials: vec![],
+            nostr_pubkey_hex: "ab".repeat(32),
+            level,
+            is_system_reserved: derivation_index == 0,
+            active: derivation_index == 1,
+            imported_seed_b58: None,
+            imported_nostr_sk_hex: None,
+            handle: handle.map(str::to_string),
+            display_name: Some(name.to_string()),
+            avatar_url: None,
+            banner_url: None,
+            bio: None,
+            nip05: handle.map(|h| format!("{}@iyou.me", h.trim_start_matches('@'))),
+            linked_credential_ids: vec![],
+        }
+    }
+
+    /// Concurrent creation collision: 2 desktop burners (idx 2, 3) + 1 mobile
+    /// burner allocated at idx 2 offline must merge into 3 distinct burners,
+    /// with the mobile burner re-indexed to 4 and desktop burners untouched.
+    #[test]
+    fn test_apply_mobile_persona_delta_reindexes_colliding_burner() {
+        let root_seed = [0x42u8; 32];
+        let mut vault = crate::vault::VaultStore {
+            root_seed_base58: bs58::encode(root_seed).into_string(),
+            profiles: vec![
+                delta_test_profile("anchor", "Anchor", 0, 0, None),
+                delta_test_profile("primary", "Primary", 1, 1, Some("dcbyers13")),
+                delta_test_profile("desktop_a", "Desktop A", 2, 2, Some("desktop_a")),
+                delta_test_profile("desktop_b", "Desktop B", 3, 2, Some("desktop_b")),
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+        let desktop_a_before = vault.profiles[2].clone();
+        let desktop_b_before = vault.profiles[3].clone();
+
+        let payload = serde_json::json!({
+            "personas": [{
+                "profile_id": "mobile_burner",
+                "name": "Mobile Field",
+                "level": 2,
+                "derivation_index": 2,
+                "active": true,
+                "handle": "@mobilefield",
+                "display_name": "Mobile Field Display"
+            }]
+        });
+        let incoming = extract_personas_from_payload(&payload);
+        let (count, synced, reindexed) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(
+            reindexed,
+            vec![ReindexedPersona {
+                profile_id: "mobile_burner".to_string(),
+                from_index: 2,
+                to_index: 4,
+            }]
+        );
+        assert_eq!(synced.len(), 1);
+        assert_eq!(vault.profiles.len(), 5);
+        assert_eq!(vault.profiles.iter().filter(|p| p.level >= 2).count(), 3);
+
+        // Desktop burners untouched.
+        let desktop_a = vault.profiles.iter().find(|p| p.profile_id == "desktop_a").unwrap();
+        let desktop_b = vault.profiles.iter().find(|p| p.profile_id == "desktop_b").unwrap();
+        assert_eq!(desktop_a.did, desktop_a_before.did);
+        assert_eq!(desktop_a.handle, desktop_a_before.handle);
+        assert_eq!(desktop_a.profile_name, desktop_a_before.profile_name);
+        assert_eq!(desktop_a.derivation_index, 2);
+        assert_eq!(desktop_b.did, desktop_b_before.did);
+        assert_eq!(desktop_b.handle, desktop_b_before.handle);
+        assert_eq!(desktop_b.derivation_index, 3);
+
+        // Mobile burner preserved at the re-allocated index with fresh keys.
+        let mobile = vault.profiles.iter().find(|p| p.profile_id == "mobile_burner").unwrap();
+        assert_eq!(mobile.derivation_index, 4);
+        assert!(!mobile.active);
+        assert_eq!(mobile.profile_name, "Mobile Field");
+        assert_eq!(mobile.display_name.as_deref(), Some("Mobile Field Display"));
+        assert_eq!(mobile.handle.as_deref(), Some("mobilefield"));
+        assert_eq!(mobile.nip05.as_deref(), Some("mobilefield@iyou.me"));
+        assert_eq!(
+            mobile.did,
+            crate::vault::derive_deterministic_keypair(&root_seed, 4).did
+        );
+        assert_eq!(
+            mobile.nostr_pubkey_hex,
+            crate::vault::derive_secp256k1_pubkey_hex(&root_seed, 4)
+        );
+    }
+
+    #[test]
+    fn test_apply_mobile_persona_delta_same_profile_id_updates_in_place() {
+        let root_seed = [0x42u8; 32];
+        let mut vault = crate::vault::VaultStore {
+            root_seed_base58: bs58::encode(root_seed).into_string(),
+            profiles: vec![
+                delta_test_profile("anchor", "Anchor", 0, 0, None),
+                delta_test_profile("primary", "Primary", 1, 1, None),
+                delta_test_profile("desktop_a", "Desktop A", 2, 2, Some("oldhandle")),
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+        // Same profile_id, bogus mobile index 9: must update in place, no re-index.
+        let payload = serde_json::json!({
+            "personas": [{
+                "profile_id": "desktop_a",
+                "name": "Renamed A",
+                "level": 2,
+                "derivation_index": 9,
+                "active": false,
+                "handle": "newhandle"
+            }]
+        });
+        let incoming = extract_personas_from_payload(&payload);
+        let (count, _synced, reindexed) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
+        assert_eq!(count, 1);
+        assert!(reindexed.is_empty());
+        assert_eq!(vault.profiles.len(), 3);
+        let updated = vault.profiles.iter().find(|p| p.profile_id == "desktop_a").unwrap();
+        assert_eq!(updated.derivation_index, 2);
+        assert_eq!(updated.profile_name, "Renamed A");
+        assert_eq!(updated.handle.as_deref(), Some("newhandle"));
+        assert_eq!(updated.nip05.as_deref(), Some("newhandle@iyou.me"));
+    }
+
+    #[test]
+    fn test_apply_mobile_persona_delta_duplicate_handle_imports_without_handle() {
+        let root_seed = [0x42u8; 32];
+        let mut vault = crate::vault::VaultStore {
+            root_seed_base58: bs58::encode(root_seed).into_string(),
+            profiles: vec![
+                delta_test_profile("anchor", "Anchor", 0, 0, None),
+                delta_test_profile("primary", "Primary", 1, 1, None),
+                delta_test_profile("desktop_a", "Desktop A", 2, 2, Some("taken_handle")),
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+        let payload = serde_json::json!({
+            "personas": [{
+                "profile_id": "mobile_burner",
+                "name": "Mobile Burner",
+                "level": 2,
+                "derivation_index": 7,
+                "active": false,
+                "handle": "taken_handle"
+            }]
+        });
+        let incoming = extract_personas_from_payload(&payload);
+        let (count, _synced, reindexed) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
+        assert_eq!(count, 1);
+        assert!(reindexed.is_empty());
+        let mobile = vault.profiles.iter().find(|p| p.profile_id == "mobile_burner").unwrap();
+        assert_eq!(mobile.derivation_index, 7);
+        assert_eq!(mobile.handle, None);
+        assert_eq!(mobile.nip05, None);
+    }
+
+    #[test]
+    fn test_verify_sync_item_signature_fails_closed() {
+        // Empty signature must fail.
+        let empty_sig = PendingSyncItem {
+            item_id: "item-1".to_string(),
+            device_did: "did:key:z6MkuTest123".to_string(),
+            item_type: "batch".to_string(),
+            payload: serde_json::json!({ "personas": [] }),
+            signature: String::new(),
+            timestamp: 1,
+        };
+        assert!(verify_sync_item_signature(&empty_sig).is_err());
+
+        // Unparseable device DID must fail closed (previously returned Ok).
+        let bad_did = PendingSyncItem {
+            signature: base64.encode([7u8; 64]),
+            device_did: "not-a-did".to_string(),
+            ..empty_sig.clone()
+        };
+        assert!(verify_sync_item_signature(&bad_did).is_err());
+    }
+
+    #[test]
+    fn test_extract_sync_delta_item_dispatches_signed_event() {
+        let key = SecpSigningKey::random(&mut OsRng);
+        let item = serde_json::json!({
+            "item_id": "delta-1",
+            "type": "sync_delta",
+            "device_did": "did:key:z6MkuTest123",
+            "item_type": "batch",
+            "payload": { "personas": [] },
+            "signature": "abc",
+            "timestamp": 42
+        });
+        let tags = vec![
+            vec!["t".to_string(), "iyou-sync-delta".to_string()],
+            vec!["p".to_string(), "desktop-pubkey".to_string()],
+        ];
+        let event = build_signed_nostr_event(&key, NOSTR_KIND_PAIRING, tags, &item.to_string()).unwrap();
+        assert!(is_sync_delta_event(&event));
+        let extracted = extract_sync_delta_item(&event).unwrap().expect("signed delta must extract");
+        assert_eq!(extracted.item_id, "delta-1");
+        assert_eq!(extracted.device_did, "did:key:z6MkuTest123");
+
+        // Tampered content breaks the BIP-340 signature → Err.
+        let mut tampered = event.clone();
+        tampered["content"] = serde_json::Value::String(r#"{"item_id":"evil"}"#.to_string());
+        assert!(extract_sync_delta_item(&tampered).is_err());
+
+        // Non-delta tags → Ok(None), not an error.
+        let other = build_signed_nostr_event(
+            &key,
+            NOSTR_KIND_PAIRING,
+            vec![vec!["t".to_string(), "something-else".to_string()]],
+            "x",
+        )
+        .unwrap();
+        assert!(!is_sync_delta_event(&other));
+        assert!(extract_sync_delta_item(&other).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_parse_mobile_delta_uri_or_json() {
+        let item = PendingSyncItem {
+            item_id: "uri-item-1".to_string(),
+            device_did: "did:key:z6MkuTest123".to_string(),
+            item_type: "batch".to_string(),
+            payload: serde_json::json!({ "personas": [] }),
+            signature: "sig".to_string(),
+            timestamp: 7,
+        };
+        let json = serde_json::to_string(&item).unwrap();
+
+        // Raw JSON.
+        let parsed = parse_mobile_delta_uri_or_json(&json).unwrap();
+        assert_eq!(parsed.item_id, "uri-item-1");
+
+        // Standard base64, percent-encoded, in a full URI.
+        let b64_std = base64.encode(json.as_bytes());
+        let uri_std = format!(
+            "iyouhome://sync?delta={}",
+            pairing::percent_encode(&b64_std)
+        );
+        assert_eq!(parse_mobile_delta_uri_or_json(&uri_std).unwrap().item_id, "uri-item-1");
+
+        // URL-safe unpadded base64.
+        let b64_url = URL_SAFE_NO_PAD.encode(json.as_bytes());
+        let uri_url = format!("iyouhome://sync?delta={}", b64_url);
+        assert_eq!(parse_mobile_delta_uri_or_json(&uri_url).unwrap().item_id, "uri-item-1");
+
+        assert!(parse_mobile_delta_uri_or_json("iyouhome://sync?other=1").is_err());
+        assert!(parse_mobile_delta_uri_or_json("").is_err());
     }
 }

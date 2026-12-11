@@ -1166,6 +1166,7 @@ fn add_profile(
         .replace(|c: char| !c.is_alphanumeric() && c != '_', "");
     let profile = vault::add_profile(&mut vault, profile_id, profile_name)?;
     vault::save_vault(&app, &vault)?;
+    pairing_transport::spawn_manifest_sync(app.clone());
     let mut active = state.active_did.lock().unwrap();
     *active = Some(profile.did.clone());
     Ok(profile)
@@ -1252,6 +1253,7 @@ fn set_profile_metadata(
         bio,
     )?;
     vault::save_vault(&app, &vault)?;
+    pairing_transport::spawn_manifest_sync(app.clone());
 
     // Fan the updated profile out to every connected satellite.
     let sync_payload = serde_json::json!({
@@ -1761,6 +1763,7 @@ fn remove_profile(
         vault::save_vault(&app, &vault)?;
     }
 
+    pairing_transport::spawn_manifest_sync(app.clone());
     Ok(())
 }
 
@@ -3948,6 +3951,7 @@ fn rotate_primary_persona(
     save_preferences(&app, &prefs)?;
 
     let _ = app.emit("profile://changed", &new_profile);
+    pairing_transport::spawn_manifest_sync(app.clone());
 
     Ok(new_profile)
 }
@@ -4088,7 +4092,85 @@ fn pair_import_mobile_delta(
     app: AppHandle,
     item: pairing_transport::PendingSyncItem,
 ) -> Result<pairing_transport::SyncDeltaResult, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
     pairing_transport::import_mobile_delta(&app, &item)
+}
+
+/// Publish the current persona manifest snapshot to paired mobile device(s)
+/// over `wss://relay.iyou.me` as addressable kind-30078 events. Returns the
+/// number of devices whose event the relay accepted.
+#[tauri::command]
+async fn pair_publish_manifest_sync(
+    app: AppHandle,
+    device_did: Option<String>,
+) -> Result<usize, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
+    match device_did {
+        Some(did) if !did.trim().is_empty() => {
+            pairing_transport::publish_manifest_sync_for_device(&app, did.trim()).await
+        }
+        _ => pairing_transport::publish_manifest_sync_for_all_devices(&app).await,
+    }
+}
+
+/// Seal a manifest-sync envelope for one paired device and render it as an
+/// offline `iyouhome://manifest-sync?payload=...` QR code.
+#[tauri::command]
+fn pair_export_manifest_sync_qr(
+    app: AppHandle,
+    device_did: String,
+) -> Result<serde_json::Value, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
+    let did = device_did.trim();
+    if did.is_empty() {
+        return Err("device_did must not be empty".to_string());
+    }
+    let store = pairing::load_pairing_store(&app)?;
+    let device = store
+        .devices
+        .iter()
+        .find(|d| d.device_did == did)
+        .ok_or_else(|| format!("Device '{}' is not registered in paired devices", did))?;
+    if device.revoked_at.is_some() {
+        return Err(format!("Device '{}' is revoked and cannot sync data", did));
+    }
+    let vault = vault::load_vault(&app)?;
+    let seed_vec = vault::decode_root_seed(&vault)?;
+    if seed_vec.len() != 32 {
+        return Err("Root seed must be exactly 32 bytes".to_string());
+    }
+    let mut root_seed = [0u8; 32];
+    root_seed.copy_from_slice(&seed_vec);
+    let payload = pairing::build_manifest_sync_payload(&vault, &[]);
+    let envelope = pairing::seal_manifest_sync_envelope(&root_seed, did, &payload)?;
+    let uri = pairing::export_manifest_sync_uri(&envelope)?;
+    let qr_png_b64 = pairing::render_qr_png_b64(&uri)?;
+    Ok(serde_json::json!({ "uri": uri, "qr_png_b64": qr_png_b64 }))
+}
+
+/// Ingest an offline mobile sync delta from an `iyouhome://sync?delta=...`
+/// URI or raw `PendingSyncItem` JSON, then push an updated manifest back to
+/// paired devices when personas changed (including collision re-indexing).
+#[tauri::command]
+fn pair_import_mobile_delta_uri(
+    app: AppHandle,
+    uri_or_json: String,
+) -> Result<pairing_transport::SyncDeltaResult, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
+    }
+    let item = pairing_transport::parse_mobile_delta_uri_or_json(&uri_or_json)?;
+    let result = pairing_transport::import_mobile_delta(&app, &item)?;
+    if result.personas_imported > 0 || !result.reindexed.is_empty() {
+        pairing_transport::spawn_manifest_sync(app.clone());
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -5490,6 +5572,9 @@ pub fn run() {
             pair_cancel,
             pair_process_offline_response,
             pair_import_mobile_delta,
+            pair_publish_manifest_sync,
+            pair_export_manifest_sync_qr,
+            pair_import_mobile_delta_uri,
             pair_seal_seed_for_device,
             pair_reauthorize_device,
             pair_confirm,

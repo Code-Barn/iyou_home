@@ -31,6 +31,12 @@ export default function DevicePairing() {
   const [error, setError] = useState<string | null>(null);
   const [showPairModal, setShowPairModal] = useState(false);
   const [showCustodyGate, setShowCustodyGate] = useState(false);
+  const [syncAllBusy, setSyncAllBusy] = useState(false);
+  const [syncAllNotice, setSyncAllNotice] = useState<string | null>(null);
+  const [offlineDeltaInput, setOfflineDeltaInput] = useState("");
+  const [offlineDeltaBusy, setOfflineDeltaBusy] = useState(false);
+  const [offlineDeltaError, setOfflineDeltaError] = useState<string | null>(null);
+  const [offlineDeltaNotice, setOfflineDeltaNotice] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -65,6 +71,73 @@ export default function DevicePairing() {
       unlisten?.();
     };
   }, [refresh]);
+
+  // Reflect inbound mobile sync deltas (relay or offline) into the list.
+  useEffect(() => {
+    let unlisten: UnlistenFn | undefined;
+    let cancelled = false;
+    listen("pair://sync-delta", () => {
+      if (!cancelled) void refresh();
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [refresh]);
+
+  const handleSyncAllDevices = useCallback(async () => {
+    setSyncAllBusy(true);
+    setSyncAllNotice(null);
+    try {
+      const published = await invoke<number>("pair_publish_manifest_sync", {
+        deviceDid: null,
+      });
+      setSyncAllNotice(
+        published > 0
+          ? `Sync update published to ${published} device(s). Paired mobiles can pick it up with Sync Now.`
+          : "No relay confirmation received — paired mobiles can still pick up the latest snapshot on their next Sync Now.",
+      );
+    } catch (e) {
+      setSyncAllNotice(
+        `Sync publish failed: ${typeof e === "string" ? e : e instanceof Error ? e.message : String(e)}`,
+      );
+    } finally {
+      setSyncAllBusy(false);
+    }
+  }, []);
+
+  const handleImportOfflineDelta = useCallback(async () => {
+    if (!offlineDeltaInput.trim()) {
+      setOfflineDeltaError("Paste an iyouhome://sync?delta=... URI or the sync JSON from your mobile first.");
+      return;
+    }
+    setOfflineDeltaBusy(true);
+    setOfflineDeltaError(null);
+    setOfflineDeltaNotice(null);
+    try {
+      const result = await invoke<{ personas_imported: number; contacts_imported: number; reindexed?: unknown[] }>(
+        "pair_import_mobile_delta_uri",
+        { uriOrJson: offlineDeltaInput.trim() },
+      );
+      const reindexedCount = Array.isArray(result.reindexed) ? result.reindexed.length : 0;
+      setOfflineDeltaNotice(
+        `Imported ${result.personas_imported} persona(s) and ${result.contacts_imported} contact(s)` +
+          (reindexedCount > 0 ? `; ${reindexedCount} burner(s) re-indexed to avoid a collision` : "") +
+          ".",
+      );
+      setOfflineDeltaInput("");
+      void refresh();
+    } catch (e) {
+      setOfflineDeltaError(typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
+    } finally {
+      setOfflineDeltaBusy(false);
+    }
+  }, [offlineDeltaInput, refresh]);
 
   const activeCount = devices.filter((d) => !d.revoked_at).length;
 
@@ -102,14 +175,34 @@ export default function DevicePairing() {
             {activeCount} active
           </span>
         </h3>
-        <button
-          data-testid="pair-mobile-device-btn"
-          onClick={() => setShowCustodyGate(true)}
-          className="btn-primary"
-          style={{ padding: "0.45rem 0.95rem", fontSize: "0.85rem", cursor: "pointer" }}
-        >
-          {"\uFF0B"} {simpleMode ? "Connect Mobile Phone" : "Pair Mobile Device"}
-        </button>
+        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            data-testid="sync-all-devices-btn"
+            onClick={() => void handleSyncAllDevices()}
+            disabled={syncAllBusy || activeCount === 0}
+            style={{
+              padding: "0.45rem 0.95rem",
+              fontSize: "0.85rem",
+              cursor: syncAllBusy || activeCount === 0 ? "not-allowed" : "pointer",
+              background: "transparent",
+              border: "1px solid var(--border-card)",
+              borderRadius: "6px",
+              color: "var(--text-primary)",
+              fontWeight: 600,
+            }}
+          >
+            {syncAllBusy ? "Syncing…" : simpleMode ? "Sync Phone" : "Sync All Devices"}
+          </button>
+          <button
+            data-testid="pair-mobile-device-btn"
+            onClick={() => setShowCustodyGate(true)}
+            className="btn-primary"
+            style={{ padding: "0.45rem 0.95rem", fontSize: "0.85rem", cursor: "pointer" }}
+          >
+            {"\uFF0B"} {simpleMode ? "Connect Mobile Phone" : "Pair Mobile Device"}
+          </button>
+        </div>
       </div>
 
       <p
@@ -131,6 +224,16 @@ export default function DevicePairing() {
         </p>
       )}
 
+      {syncAllNotice && (
+        <p
+          data-testid="sync-all-notice"
+          role="status"
+          style={{ color: "var(--status-unlocked)", fontSize: "0.82rem", margin: "0 0 0.5rem 0", fontWeight: 600 }}
+        >
+          {syncAllNotice}
+        </p>
+      )}
+
       {loading ? (
         <p className="muted" style={{ fontSize: "0.83rem" }}>
           Loading paired devices…
@@ -138,6 +241,71 @@ export default function DevicePairing() {
       ) : (
         <PairedDeviceList devices={devices} onChanged={refresh} />
       )}
+
+      <details
+        style={{
+          marginTop: "0.85rem",
+          border: "1px dashed var(--border-card)",
+          borderRadius: "8px",
+          padding: "0.6rem 0.85rem",
+        }}
+      >
+        <summary
+          style={{
+            cursor: "pointer",
+            fontSize: "0.82rem",
+            color: "var(--text-secondary)",
+            fontWeight: 600,
+          }}
+        >
+          Import Offline Mobile Sync (QR / URI)
+        </summary>
+        <div style={{ marginTop: "0.6rem" }}>
+          <p style={{ fontSize: "0.76rem", color: "var(--text-muted)", marginTop: 0, lineHeight: 1.45 }}>
+            If your mobile companion cannot reach the relay, paste its
+            iyouhome://sync?delta=... URI or sync JSON here. New burners that
+            collide with desktop derivation indices are re-indexed automatically.
+          </p>
+          <textarea
+            rows={3}
+            value={offlineDeltaInput}
+            onChange={(e) => setOfflineDeltaInput(e.target.value)}
+            placeholder="iyouhome://sync?delta=... or {&quot;item_id&quot;:...}"
+            data-testid="offline-delta-input"
+            style={{
+              width: "100%",
+              fontSize: "0.74rem",
+              fontFamily: "var(--font-mono, monospace)",
+              padding: "0.45rem",
+              borderRadius: "6px",
+              border: "1px solid var(--border-card)",
+              boxSizing: "border-box",
+              background: "var(--surface-card)",
+              color: "var(--text-primary)",
+            }}
+          />
+          {offlineDeltaError && (
+            <p data-testid="offline-delta-error" role="alert" style={{ color: "var(--status-danger)", fontSize: "0.8rem" }}>
+              {offlineDeltaError}
+            </p>
+          )}
+          {offlineDeltaNotice && (
+            <p data-testid="offline-delta-notice" role="status" style={{ color: "var(--status-unlocked)", fontSize: "0.8rem", fontWeight: 600 }}>
+              {offlineDeltaNotice}
+            </p>
+          )}
+          <button
+            type="button"
+            data-testid="import-offline-delta-btn"
+            onClick={() => void handleImportOfflineDelta()}
+            disabled={offlineDeltaBusy}
+            className="btn-primary"
+            style={{ padding: "0.4rem 0.8rem", fontSize: "0.8rem", cursor: offlineDeltaBusy ? "wait" : "pointer" }}
+          >
+            {offlineDeltaBusy ? "Importing…" : "Import Mobile Sync"}
+          </button>
+        </div>
+      </details>
 
       {showCustodyGate && (
         <RootCustodyWarningGate

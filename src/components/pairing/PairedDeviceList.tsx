@@ -19,6 +19,7 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { CSSProperties } from "react";
 import RevokeEscalationModal from "./RevokeEscalationModal";
+import ManifestSyncQrModal from "./ManifestSyncQrModal";
 import { useSimpleMode } from "../../context/SimpleModeContext";
 
 export interface PairedDeviceRecord {
@@ -53,6 +54,9 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
   const [confirmingRemoveId, setConfirmingRemoveId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [removeError, setRemoveError] = useState<string | null>(null);
+  const [syncQrDevice, setSyncQrDevice] = useState<PairedDeviceRecord | null>(null);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const activeCount = devices.filter((d) => !d.revoked_at).length;
 
   if (devices.length === 0) {
@@ -72,6 +76,26 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
     );
   }
 
+  const handleSyncUpdate = async (device: PairedDeviceRecord) => {
+    setSyncNotice(null);
+    setSyncingId(device.device_id);
+    try {
+      const published = await invoke<number>("pair_publish_manifest_sync", {
+        deviceDid: device.device_did,
+      });
+      setSyncNotice(
+        published > 0
+          ? `Sync update published to "${device.device_name}".`
+          : `Sync update could not be confirmed for "${device.device_name}" — the mobile can still pick it up on its next Sync Now.`,
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setSyncNotice(`Sync update to "${device.device_name}" failed: ${msg}`);
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
   const handleRemove = async (device: PairedDeviceRecord) => {
     setRemoveError(null);
     setRemovingId(device.device_id);
@@ -89,6 +113,24 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
 
   return (
     <div style={{ overflowX: "auto" }}>
+      {syncNotice && (
+        <div
+          data-testid="sync-device-notice"
+          role="status"
+          style={{
+            marginBottom: "0.65rem",
+            padding: "0.5rem 0.75rem",
+            borderRadius: "6px",
+            background: "rgba(16, 185, 129, 0.1)",
+            border: "1px solid rgba(16, 185, 129, 0.35)",
+            color: "var(--status-unlocked)",
+            fontSize: "0.8rem",
+            fontWeight: 600,
+          }}
+        >
+          {syncNotice}
+        </div>
+      )}
       {removeError && (
         <div
           data-testid="remove-device-error"
@@ -251,23 +293,60 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
                       )}
                     </div>
                   ) : (
-                    <button
-                      type="button"
-                      data-testid="revoke-device-btn"
-                      onClick={() => setSelectedDeviceForRevoke(d)}
-                      style={{
-                        background: "transparent",
-                        border: "1px solid #dc2626",
-                        color: "#dc2626",
-                        fontSize: "0.78rem",
-                        padding: "4px 10px",
-                        borderRadius: "4px",
-                        fontWeight: 600,
-                        cursor: "pointer",
-                      }}
-                    >
-                      Revoke
-                    </button>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        data-testid="sync-device-btn"
+                        disabled={syncingId === d.device_id}
+                        onClick={() => void handleSyncUpdate(d)}
+                        style={{
+                          background: "transparent",
+                          border: "1px solid var(--status-unlocked)",
+                          color: "var(--status-unlocked)",
+                          fontSize: "0.78rem",
+                          padding: "4px 10px",
+                          borderRadius: "4px",
+                          fontWeight: 600,
+                          cursor: syncingId === d.device_id ? "wait" : "pointer",
+                        }}
+                      >
+                        {syncingId === d.device_id ? "Syncing…" : "Sync Update"}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="sync-device-qr-btn"
+                        onClick={() => setSyncQrDevice(d)}
+                        style={{
+                          background: "transparent",
+                          border: "1px solid var(--border-card)",
+                          color: "var(--text-secondary)",
+                          fontSize: "0.78rem",
+                          padding: "4px 10px",
+                          borderRadius: "4px",
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Sync QR
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="revoke-device-btn"
+                        onClick={() => setSelectedDeviceForRevoke(d)}
+                        style={{
+                          background: "transparent",
+                          border: "1px solid #dc2626",
+                          color: "#dc2626",
+                          fontSize: "0.78rem",
+                          padding: "4px 10px",
+                          borderRadius: "4px",
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Revoke
+                      </button>
+                    </div>
                   )}
                 </td>
               </tr>
@@ -284,6 +363,13 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
       >
         {activeCount} active · {devices.length - activeCount} revoked
       </p>
+
+      <ManifestSyncQrModal
+        open={Boolean(syncQrDevice)}
+        deviceDid={syncQrDevice?.device_did ?? null}
+        deviceName={syncQrDevice?.device_name ?? null}
+        onClose={() => setSyncQrDevice(null)}
+      />
 
       {selectedDeviceForRevoke && (
         <RevokeEscalationModal
