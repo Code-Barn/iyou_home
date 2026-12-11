@@ -838,6 +838,7 @@ where
                             });
                             broadcast_profile_sync(&app_handle, &sync_payload);
                             let _ = app_handle.emit("profile://changed", &updated);
+                            crate::pairing_transport::spawn_manifest_sync(app_handle.clone());
                         }
                         Err(e) => {
                             eprintln!("DEBUG: SET_PROFILE_METADATA failed to load vault: {}", e);

@@ -46,6 +46,11 @@ use crate::vault;
 /// Domain-separation label bound into every HKDF key expansion for pairing.
 pub const PAIRING_HKDF_INFO: &[u8] = b"iyou-home/pair/v1";
 
+/// Domain-separation label for post-pairing manifest sync envelopes. The
+/// encryption key is derived from the shared 32-byte root seed (mobile already
+/// holds it after full companion pairing), so no X25519 frame is needed.
+pub const MANIFEST_SYNC_HKDF_INFO: &[u8] = b"iyou-home/manifest-sync/v1";
+
 /// Lifetime of an un-completed pairing frame in seconds.
 pub const PAIR_FRAME_TTL_SECS: u64 = 300;
 
@@ -147,6 +152,18 @@ pub struct PairingManifestPersona {
     pub handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nip05: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub did_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nostr_pubkey_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,14 +174,13 @@ pub struct PairingManifestV2 {
     pub contacts: Vec<serde_json::Value>,
 }
 
-/// Construct the v2 pairing manifest carrying the root seed, persona profiles
-/// (strictly excluding Level 0 Master Root Anchor), and local contact graph.
-pub fn build_pairing_manifest_v2(
+/// Project vault personas to wire personas (strictly excluding the Level 0
+/// Master Root Anchor). Shared by the initial pairing manifest and the
+/// post-pairing manifest-sync payload so both carry identical metadata.
+pub fn personas_from_vault(
     vault_store: &crate::vault::VaultStore,
-    contact_store: &crate::contacts::ContactStore,
-) -> Result<PairingManifestV2, String> {
-    let seed = crate::vault::decode_root_seed(vault_store)?;
-    let personas = vault_store
+) -> Vec<PairingManifestPersona> {
+    vault_store
         .profiles
         .iter()
         .filter(|p| p.level >= 1 && p.derivation_index >= 1 && !p.is_system_reserved)
@@ -186,9 +202,25 @@ pub fn build_pairing_manifest_v2(
                 is_dependent_leaf: false,
                 handle: normalized_handle,
                 nip05: derived_nip05,
+                display_name: p.display_name.clone(),
+                avatar_url: p.avatar_url.clone(),
+                banner_url: p.banner_url.clone(),
+                bio: p.bio.clone(),
+                did_key: Some(p.did.clone()),
+                nostr_pubkey_hex: Some(p.nostr_pubkey_hex.clone()),
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Construct the v2 pairing manifest carrying the root seed, persona profiles
+/// (strictly excluding Level 0 Master Root Anchor), and local contact graph.
+pub fn build_pairing_manifest_v2(
+    vault_store: &crate::vault::VaultStore,
+    contact_store: &crate::contacts::ContactStore,
+) -> Result<PairingManifestV2, String> {
+    let seed = crate::vault::decode_root_seed(vault_store)?;
+    let personas = personas_from_vault(vault_store);
     let contacts = contact_store
         .contacts
         .iter()
@@ -201,6 +233,145 @@ pub fn build_pairing_manifest_v2(
         personas,
         contacts,
     })
+}
+
+/// Post-pairing manifest-sync plaintext. Carries the full non-L0 persona
+/// snapshot (keyed by `profile_id` on the receiver) but **never** the root
+/// seed: the paired mobile already holds it from the initial pairing.
+/// `removed_profile_ids` propagates desktop deletions to the companion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestSyncPayload {
+    pub ver: u8, // 1
+    pub exported_at: u64,
+    pub personas: Vec<PairingManifestPersona>,
+    #[serde(default)]
+    pub removed_profile_ids: Vec<String>,
+}
+
+/// Build a manifest-sync payload from the current vault snapshot.
+pub fn build_manifest_sync_payload(
+    vault_store: &crate::vault::VaultStore,
+    removed_profile_ids: &[String],
+) -> ManifestSyncPayload {
+    ManifestSyncPayload {
+        ver: 1,
+        exported_at: unix_now(),
+        personas: personas_from_vault(vault_store),
+        removed_profile_ids: removed_profile_ids.to_vec(),
+    }
+}
+
+/// Authenticated-encryption envelope for one paired device. Keyed from the
+/// shared root seed, so only that device's enclave can open it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestSyncEnvelope {
+    pub ver: u8, // 1
+    pub device_did: String,
+    pub exported_at: u64,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+}
+
+fn manifest_sync_aad(device_did: &str, exported_at: u64) -> String {
+    format!("{}\0iyou-home-manifest-sync\0{}", device_did, exported_at)
+}
+
+fn derive_manifest_sync_key(root_seed: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, String> {
+    let hk = Hkdf::<Sha256>::new(None, root_seed.as_slice());
+    let mut key = [0u8; 32];
+    hk.expand(MANIFEST_SYNC_HKDF_INFO, &mut key)
+        .map_err(|e| format!("HKDF expand failed: {}", e))?;
+    Ok(Zeroizing::new(key))
+}
+
+/// Seal a manifest-sync payload for `device_did` under a key derived from the
+/// shared root seed (HKDF-SHA256, `iyou-home/manifest-sync/v1`) with a fresh
+/// random 12-byte AES-256-GCM nonce.
+pub fn seal_manifest_sync_envelope(
+    root_seed: &[u8; 32],
+    device_did: &str,
+    payload: &ManifestSyncPayload,
+) -> Result<ManifestSyncEnvelope, String> {
+    let did = device_did.trim();
+    if did.is_empty() {
+        return Err("device_did must not be empty".to_string());
+    }
+    let plaintext = serde_json::to_vec(payload)
+        .map_err(|e| format!("Manifest sync serialization failed: {}", e))?;
+    let key = derive_manifest_sync_key(root_seed)?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_slice())
+        .map_err(|_| "AES-256-GCM key init failed".to_string())?;
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let aad = manifest_sync_aad(did, payload.exported_at);
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            aes_gcm::aead::Payload {
+                msg: &plaintext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "Manifest sync seal failed".to_string())?;
+    Ok(ManifestSyncEnvelope {
+        ver: 1,
+        device_did: did.to_string(),
+        exported_at: payload.exported_at,
+        nonce_b64: base64.encode(nonce.as_slice()),
+        ciphertext_b64: base64.encode(&ciphertext),
+    })
+}
+
+/// Open a manifest-sync envelope with the shared root seed. Fails closed on
+/// wrong seed, wrong device (AAD binding), or tampered ciphertext.
+/// Exercised by unit tests and cross-platform vector verification; desktop
+/// itself only seals outbound envelopes.
+#[allow(dead_code)]
+pub fn open_manifest_sync_envelope(
+    root_seed: &[u8; 32],
+    envelope: &ManifestSyncEnvelope,
+) -> Result<ManifestSyncPayload, String> {
+    if envelope.ver != 1 {
+        return Err(format!("Unsupported manifest sync envelope ver: {}", envelope.ver));
+    }
+    let nonce_bytes = base64
+        .decode(envelope.nonce_b64.trim())
+        .map_err(|_| "Invalid manifest sync nonce encoding".to_string())?;
+    if nonce_bytes.len() != 12 {
+        return Err("Manifest sync nonce must be exactly 12 bytes".to_string());
+    }
+    let ciphertext = base64
+        .decode(envelope.ciphertext_b64.trim())
+        .map_err(|_| "Invalid manifest sync ciphertext encoding".to_string())?;
+    let key = derive_manifest_sync_key(root_seed)?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_slice())
+        .map_err(|_| "AES-256-GCM key init failed".to_string())?;
+    let aad = manifest_sync_aad(envelope.device_did.trim(), envelope.exported_at);
+    let plaintext = cipher
+        .decrypt(
+            aes_gcm::Nonce::from_slice(&nonce_bytes),
+            aes_gcm::aead::Payload {
+                msg: &ciphertext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "Manifest sync open failed — wrong seed, device, or tampered envelope".to_string())?;
+    let payload: ManifestSyncPayload = serde_json::from_slice(&plaintext)
+        .map_err(|e| format!("Manifest sync payload parse failed: {}", e))?;
+    if payload.exported_at != envelope.exported_at {
+        return Err("Manifest sync exported_at mismatch between envelope and payload".to_string());
+    }
+    Ok(payload)
+}
+
+/// Offline QR URI for a sealed manifest-sync envelope (personas-only payload
+/// keeps QR density scannable). Mirrors `export_sealed_envelope_uri`.
+pub fn export_manifest_sync_uri(envelope: &ManifestSyncEnvelope) -> Result<String, String> {
+    let json = serde_json::to_string(envelope)
+        .map_err(|e| format!("Manifest sync envelope serialization failed: {}", e))?;
+    Ok(format!(
+        "iyouhome://manifest-sync?payload={}",
+        percent_encode(&base64.encode(json.as_bytes()))
+    ))
 }
 
 // ---------- Helpers ----------
@@ -1419,5 +1590,167 @@ mod tests {
         assert_eq!(final_store.devices[0].device_did, active.device_did);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn sample_manifest_sync_payload() -> ManifestSyncPayload {
+        ManifestSyncPayload {
+            ver: 1,
+            exported_at: 1_763_720_000,
+            personas: vec![PairingManifestPersona {
+                profile_id: "primary".to_string(),
+                name: "Primary Persona".to_string(),
+                level: 1,
+                derivation_index: 1,
+                active: true,
+                is_dependent_leaf: false,
+                handle: Some("dcbyers13".to_string()),
+                nip05: Some("dcbyers13@iyou.me".to_string()),
+                display_name: Some("Dan Byers".to_string()),
+                avatar_url: None,
+                banner_url: None,
+                bio: Some("builder".to_string()),
+                did_key: Some("did:key:z6Mkprimary".to_string()),
+                nostr_pubkey_hex: Some("11".repeat(32)),
+            }],
+            removed_profile_ids: vec!["burner_gone".to_string()],
+        }
+    }
+
+    #[test]
+    fn test_manifest_sync_seal_open_roundtrip() {
+        let root_seed = [0x5au8; 32];
+        let payload = sample_manifest_sync_payload();
+        let envelope =
+            seal_manifest_sync_envelope(&root_seed, "did:key:z6MkMobile", &payload).unwrap();
+        assert_eq!(envelope.ver, 1);
+        assert_eq!(envelope.device_did, "did:key:z6MkMobile");
+        assert_eq!(envelope.exported_at, payload.exported_at);
+        assert_eq!(base64.decode(&envelope.nonce_b64).unwrap().len(), 12);
+        // Ciphertext must not leak plaintext handles.
+        let ct_bytes = base64.decode(&envelope.ciphertext_b64).unwrap();
+        assert!(!ct_bytes.windows(9).any(|w| w == b"dcbyers13"));
+
+        let opened = open_manifest_sync_envelope(&root_seed, &envelope).unwrap();
+        assert_eq!(opened.ver, 1);
+        assert_eq!(opened.exported_at, payload.exported_at);
+        assert_eq!(opened.personas.len(), 1);
+        assert_eq!(opened.personas[0].handle.as_deref(), Some("dcbyers13"));
+        assert_eq!(opened.personas[0].did_key.as_deref(), Some("did:key:z6Mkprimary"));
+        assert_eq!(opened.removed_profile_ids, vec!["burner_gone".to_string()]);
+    }
+
+    #[test]
+    fn test_manifest_sync_open_fails_on_wrong_seed_device_and_tamper() {
+        let root_seed = [0x5au8; 32];
+        let payload = sample_manifest_sync_payload();
+        let envelope =
+            seal_manifest_sync_envelope(&root_seed, "did:key:z6MkMobile", &payload).unwrap();
+
+        // Wrong seed.
+        assert!(open_manifest_sync_envelope(&[0x6bu8; 32], &envelope).is_err());
+
+        // Wrong device (AAD binding).
+        let mut wrong_device = envelope.clone();
+        wrong_device.device_did = "did:key:z6MkAttacker".to_string();
+        assert!(open_manifest_sync_envelope(&root_seed, &wrong_device).is_err());
+
+        // Tampered ciphertext.
+        let mut tampered = envelope.clone();
+        let mut ct = base64.decode(&tampered.ciphertext_b64).unwrap();
+        ct[0] ^= 0xff;
+        tampered.ciphertext_b64 = base64.encode(&ct);
+        assert!(open_manifest_sync_envelope(&root_seed, &tampered).is_err());
+
+        // Empty device DID cannot seal.
+        assert!(seal_manifest_sync_envelope(&root_seed, "  ", &payload).is_err());
+    }
+
+    #[test]
+    fn test_export_manifest_sync_uri_roundtrips_envelope() {
+        let root_seed = [0x5au8; 32];
+        let envelope =
+            seal_manifest_sync_envelope(&root_seed, "did:key:z6MkMobile", &sample_manifest_sync_payload())
+                .unwrap();
+        let uri = export_manifest_sync_uri(&envelope).unwrap();
+        assert!(uri.starts_with("iyouhome://manifest-sync?payload="));
+        let encoded = uri.strip_prefix("iyouhome://manifest-sync?payload=").unwrap();
+        let decoded_b64 = percent_decode(encoded).unwrap();
+        let json = String::from_utf8(base64.decode(&decoded_b64).unwrap()).unwrap();
+        let decoded_envelope: ManifestSyncEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded_envelope.device_did, envelope.device_did);
+        assert_eq!(decoded_envelope.ciphertext_b64, envelope.ciphertext_b64);
+    }
+
+    #[test]
+    fn test_build_manifest_sync_payload_excludes_l0_and_root_seed() {
+        let root_seed = [0x99u8; 32];
+        let mock_vault = crate::vault::VaultStore {
+            root_seed_base58: bs58::encode(root_seed).into_string(),
+            profiles: vec![
+                crate::vault::Profile {
+                    profile_id: "anchor".to_string(),
+                    profile_name: "Master Root Anchor".to_string(),
+                    derivation_index: 0,
+                    did: "did:key:z6Mkanchor0".to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "00".repeat(32),
+                    level: 0,
+                    is_system_reserved: true,
+                    active: false,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: Some("should_never_leak".to_string()),
+                    display_name: None,
+                    avatar_url: None,
+                    banner_url: None,
+                    bio: None,
+                    nip05: Some("should_never_leak@iyou.me".to_string()),
+                    linked_credential_ids: vec![],
+                },
+                crate::vault::Profile {
+                    profile_id: "burner_2".to_string(),
+                    profile_name: "Research Alias".to_string(),
+                    derivation_index: 2,
+                    did: "did:key:z6Mkburner2".to_string(),
+                    credentials: vec![],
+                    nostr_pubkey_hex: "22".repeat(32),
+                    level: 2,
+                    is_system_reserved: false,
+                    active: false,
+                    imported_seed_b58: None,
+                    imported_nostr_sk_hex: None,
+                    handle: Some("@Research_Node".to_string()),
+                    display_name: Some("Researcher".to_string()),
+                    avatar_url: Some("https://cdn.example/a.png".to_string()),
+                    banner_url: None,
+                    bio: Some("field notes".to_string()),
+                    nip05: None,
+                    linked_credential_ids: vec![],
+                },
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+
+        let payload = build_manifest_sync_payload(&mock_vault, &[]);
+        assert_eq!(payload.ver, 1);
+        assert_eq!(payload.personas.len(), 1);
+        let persona = &payload.personas[0];
+        assert_eq!(persona.profile_id, "burner_2");
+        assert_eq!(persona.handle.as_deref(), Some("research_node"));
+        assert_eq!(persona.nip05.as_deref(), Some("research_node@iyou.me"));
+        assert_eq!(persona.display_name.as_deref(), Some("Researcher"));
+        assert_eq!(persona.avatar_url.as_deref(), Some("https://cdn.example/a.png"));
+        assert_eq!(persona.bio.as_deref(), Some("field notes"));
+        assert_eq!(persona.did_key.as_deref(), Some("did:key:z6Mkburner2"));
+        assert_eq!(persona.nostr_pubkey_hex.as_deref(), Some("22".repeat(32).as_str()));
+
+        // Serialized payload never carries root-seed material.
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(!json.contains("root_seed"));
+        assert!(!json.contains(&hex::encode(root_seed)));
     }
 }
