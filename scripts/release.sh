@@ -35,6 +35,7 @@
 #   ./scripts/release.sh --no-wait-windows # trigger/skip waiting for Windows CI
 #   ./scripts/release.sh --no-wait-linux   # trigger/skip waiting for Linux CI
 #   ./scripts/release.sh --no-seed # skip seed-box rsync + transmission registration
+#   ./scripts/release.sh --skip-minisign # do not sign SHA256SUMS.txt (not recommended)
 #   ./scripts/release.sh --mac-only # build/publish macOS only (sets SKIP_LINUX=1 SKIP_WINDOWS=1)
 #
 # Idempotent: safe to re-run when a release tag already exists (it will
@@ -65,8 +66,12 @@
 #   QNAP_TORRENT_WATCH_DIR override target .torrent watch directory on QNAP
 #   SKIP_SEED=1     skip rsync to the seed box and transmission-remote registration
 #   SKIP_UPDATER_SIGN=1 skip prompting/loading TAURI_SIGNING_PRIVATE_KEY for updater signatures
+#   SKIP_MINISIGN=1   skip SHA256SUMS.txt.minisign signing (alias: --skip-minisign)
 #   TAURI_SIGNING_PRIVATE_KEY / TAURI_SIGNING_PRIVATE_KEY_PATH  minisign key for updater bundles (default: ~/.tauri/iyou_home_signer.key)
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  optional password for encrypted minisign key
+#   MINISIGN_PASSWORD explicit password for SHA256SUMS signing (overrides the above)
+#   MINISIGN_PUBKEY / MINISIGN_PUBKEY_PATH  raw RW... pubkey / pubkey file override
+#                   (default: docs/iyou_home_minisign.pub, then tauri.conf.json updater pubkey)
 #   REMOTE_TRANSMISSION_REMOTE=name|path  remote transmission-remote binary
 #                   (default: transmission-remote; Entware /opt/bin fallback)
 #
@@ -1403,6 +1408,223 @@ find_windows_exe() {
   return 1
 }
 
+# ---------------------------------------------------------------- minisign SHA256SUMS.txt signing
+# === MINISIGN BLOCK START (extractable for isolated verification) ===
+# Detached Ed25519 signature (SHA256SUMS.txt.minisig) over the master
+# checksum file, produced with the same minisign key that signs Tauri
+# updater bundles (TAURI_SIGNING_PRIVATE_KEY_PATH, default
+# ~/.tauri/iyou_home_signer.key) and verified immediately with
+# `minisign -Vm` before anything is uploaded, seeded, or pinned.
+# The Tauri signer file is a single-line base64 blob wrapping the standard
+# 2-line minisign secret-key file; it is decoded into a 0600 mktemp file
+# (removed via trap) and key bytes are never printed.
+MINISIGN_PUBKEY_RAW=""
+MINISIGN_SECRET_KEY_FILE=""
+
+cleanup_minisign_secret_key() {
+  if [[ -n "${MINISIGN_SECRET_KEY_FILE:-}" && -f "$MINISIGN_SECRET_KEY_FILE" ]]; then
+    rm -f "$MINISIGN_SECRET_KEY_FILE"
+  fi
+  MINISIGN_SECRET_KEY_FILE=""
+}
+
+# Print the raw RW... pubkey from minisign public-key text (standard .pub
+# format, or Tauri base64-wrapped single-line blob). Returns 1 if not found.
+minisign_raw_pubkey_from_text() {
+  local text="$1"
+  local raw=""
+  raw="$(printf '%s\n' "$text" | grep -Eo '^RW[A-Za-z0-9+/=]+$' | head -n1 || true)"
+  if [[ -n "$raw" ]]; then
+    printf '%s\n' "$raw"
+    return 0
+  fi
+  if [[ -n "${PYTHON_BIN:-}" ]]; then
+    raw="$($PYTHON_BIN -c '
+import base64, sys
+blob = "".join(sys.argv[1].split())
+try:
+    decoded = base64.b64decode(blob, validate=True).decode("utf-8", "strict")
+except Exception:
+    sys.exit(1)
+for line in decoded.splitlines():
+    line = line.strip()
+    if line.startswith("RW"):
+        print(line)
+        break
+' "$text" 2>/dev/null || true)"
+    if [[ -n "$raw" ]]; then
+      printf '%s\n' "$raw"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Resolve the canonical raw minisign pubkey (RW...) into MINISIGN_PUBKEY_RAW.
+# Order: $MINISIGN_PUBKEY, $MINISIGN_PUBKEY_PATH,
+# docs/iyou_home_minisign.pub, <signer>.pub next to the private key,
+# src-tauri/tauri.conf.json updater pubkey (base64-wrapped standard format).
+resolve_minisign_pubkey() {
+  if [[ -n "${MINISIGN_PUBKEY_RAW:-}" ]]; then
+    return 0
+  fi
+  if [[ -n "${MINISIGN_PUBKEY:-}" ]]; then
+    MINISIGN_PUBKEY_RAW="$MINISIGN_PUBKEY"
+    return 0
+  fi
+  local signer_path="${TAURI_SIGNING_PRIVATE_KEY_PATH:-$HOME/.tauri/iyou_home_signer.key}"
+  local candidates=(
+    "${MINISIGN_PUBKEY_PATH:-}"
+    "$ROOT/docs/iyou_home_minisign.pub"
+    "${signer_path}.pub"
+    "$HOME/.tauri/iyou_home_signer.key.pub"
+  )
+  local cand text raw
+  for cand in "${candidates[@]}"; do
+    [[ -n "$cand" && -f "$cand" ]] || continue
+    text="$(cat "$cand")"
+    if raw="$(minisign_raw_pubkey_from_text "$text")"; then
+      MINISIGN_PUBKEY_RAW="$raw"
+      log "Minisign public key resolved from ${cand} (RW${raw:2:6}…)"
+      return 0
+    fi
+  done
+  if [[ -f "$ROOT/src-tauri/tauri.conf.json" && -n "${PYTHON_BIN:-}" ]]; then
+    text="$($PYTHON_BIN -c '
+import base64, json, sys
+try:
+    conf = json.load(open(sys.argv[1]))
+    print(base64.b64decode(conf["plugins"]["updater"]["pubkey"], validate=True).decode("utf-8"))
+except Exception:
+    sys.exit(1)
+' "$ROOT/src-tauri/tauri.conf.json" 2>/dev/null || true)"
+    if [[ -n "$text" ]] && raw="$(minisign_raw_pubkey_from_text "$text")"; then
+      MINISIGN_PUBKEY_RAW="$raw"
+      log "Minisign public key resolved from src-tauri/tauri.conf.json updater pubkey (RW${raw:2:6}…)"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Normalize the Tauri signer key (plain minisign file, or Tauri's single-line
+# base64-wrapped form) into a 0600 mktemp file in MINISIGN_SECRET_KEY_FILE.
+# Source order: $TAURI_SIGNING_PRIVATE_KEY_PATH file (default
+# ~/.tauri/iyou_home_signer.key), then $TAURI_SIGNING_PRIVATE_KEY content.
+prepare_minisign_secret_key() {
+  cleanup_minisign_secret_key
+  local key_path="${TAURI_SIGNING_PRIVATE_KEY_PATH:-$HOME/.tauri/iyou_home_signer.key}"
+  local source_bytes="" source_desc=""
+  if [[ -f "$key_path" ]]; then
+    local mode=""
+    mode="$(stat -f '%Lp' "$key_path" 2>/dev/null || stat -c '%a' "$key_path" 2>/dev/null || true)"
+    if [[ -n "$mode" && "$mode" != "600" && "$mode" != "400" ]]; then
+      warn "Minisign private key ${key_path} has mode ${mode} (expected 600) — consider: chmod 600 ${key_path}"
+    fi
+    source_bytes="$(cat "$key_path")"
+    source_desc="$key_path"
+  elif [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+    source_bytes="$TAURI_SIGNING_PRIVATE_KEY"
+    source_desc="TAURI_SIGNING_PRIVATE_KEY env"
+  else
+    return 1
+  fi
+  [[ -n "${PYTHON_BIN:-}" ]] || fail "python3 is required to normalize the Tauri-wrapped minisign key"
+  local tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/iyou_home_minisign-decoded.XXXXXX")"
+  chmod 600 "$tmp"
+  MINISIGN_SECRET_KEY_FILE="$tmp"
+  trap cleanup_minisign_secret_key EXIT
+  trap 'cleanup_minisign_secret_key; exit 130' INT
+  trap 'cleanup_minisign_secret_key; exit 143' TERM
+  if ! printf '%s' "$source_bytes" | "$PYTHON_BIN" -c '
+import base64, sys
+text = sys.stdin.read().strip()
+out_path = sys.argv[1]
+if text.startswith("untrusted comment:"):
+    payload = text.encode("utf-8") + b"\n"
+else:
+    try:
+        payload = base64.b64decode("".join(text.split()), validate=True)
+    except Exception:
+        sys.exit(1)
+    if not payload.startswith(b"untrusted comment:"):
+        sys.exit(1)
+with open(out_path, "wb") as fh:
+    fh.write(payload)
+' "$tmp"; then
+    cleanup_minisign_secret_key
+    fail "could not normalize minisign secret key from ${source_desc} (expected plain or Tauri base64-wrapped minisign key)"
+  fi
+  # Sanity: first line is the (public) untrusted-comment metadata line.
+  head -n1 "$MINISIGN_SECRET_KEY_FILE" | grep -q '^untrusted comment:' \
+    || fail "normalized minisign secret key from ${source_desc} is malformed"
+  log "Minisign secret key normalized from ${source_desc} (0600 temp copy, removed on exit)"
+}
+
+# Resolve MINISIGN_PASSWORD: caller env wins, then
+# TAURI_SIGNING_PRIVATE_KEY_PASSWORD, then an interactive /dev/tty prompt.
+resolve_minisign_password() {
+  if [[ -z "${MINISIGN_PASSWORD:-}" && -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD+x}" ]]; then
+    MINISIGN_PASSWORD="$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+  fi
+  if [[ -n "${MINISIGN_PASSWORD:-}" || -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD+x}" ]]; then
+    return 0
+  fi
+  if [[ -r /dev/tty ]]; then
+    local pw=""
+    read -rsp "Enter minisign key password for SHA256SUMS signing (blank if none): " pw </dev/tty || pw=""
+    printf '\n' >/dev/tty 2>/dev/null || true
+    MINISIGN_PASSWORD="$pw"
+    return 0
+  fi
+  return 1
+}
+
+# Sign $RELEASE_DIR/SHA256SUMS.txt -> SHA256SUMS.txt.minisig and verify the
+# signature immediately (minisign -Vm) before upload/seeding/pinning.
+# Fails fast when minisign is missing or the key/password is unavailable,
+# unless SKIP_MINISIGN=1 (--skip-minisign), which also removes any stale
+# signature so an old .minisig can never ship against new checksums.
+sign_sha256sums_with_minisign() {
+  local sums_file="$RELEASE_DIR/SHA256SUMS.txt"
+  local sig_file="${sums_file}.minisig"
+  if [[ "${SKIP_MINISIGN:-0}" == "1" ]]; then
+    warn "SKIP_MINISIGN=1 (--skip-minisign) — not signing SHA256SUMS.txt; removing any stale .minisig"
+    rm -f "$sig_file"
+    return 0
+  fi
+  # Re-install cleanup traps: generate_checksums runs in a subshell, and
+  # subshells reset caught traps, so EXIT here is what guarantees the
+  # decoded 0600 secret copy is removed on every exit path (incl. fail).
+  trap cleanup_minisign_secret_key EXIT
+  trap 'cleanup_minisign_secret_key; exit 130' INT
+  trap 'cleanup_minisign_secret_key; exit 143' TERM
+  [[ -f "$sums_file" ]] || fail "cannot sign missing ${sums_file}"
+  command -v minisign >/dev/null 2>&1 \
+    || fail "minisign not found on PATH — install with: brew install minisign (or pass --skip-minisign to skip SHA256SUMS signing)"
+  resolve_minisign_pubkey \
+    || fail "could not resolve minisign public key (checked \$MINISIGN_PUBKEY, docs/iyou_home_minisign.pub, signer .pub, src-tauri/tauri.conf.json)"
+  prepare_minisign_secret_key \
+    || fail "no minisign secret key available (checked TAURI_SIGNING_PRIVATE_KEY_PATH=${TAURI_SIGNING_PRIVATE_KEY_PATH:-$HOME/.tauri/iyou_home_signer.key} and TAURI_SIGNING_PRIVATE_KEY env)"
+  resolve_minisign_password \
+    || fail "minisign key password unavailable — set TAURI_SIGNING_PRIVATE_KEY_PASSWORD (or MINISIGN_PASSWORD), run interactively, or pass --skip-minisign"
+  local trusted_comment="iyou_home ${VERSION} SHA256SUMS.txt"
+  log "Signing SHA256SUMS.txt with minisign (trusted comment: ${trusted_comment})"
+  rm -f "$sig_file"
+  if ! MINISIGN_PASSWORD="${MINISIGN_PASSWORD:-}" minisign -S \
+        -m "$sums_file" -x "$sig_file" \
+        -s "$MINISIGN_SECRET_KEY_FILE" -t "$trusted_comment"; then
+    cleanup_minisign_secret_key
+    fail "minisign signing failed for ${sums_file} (wrong key password?)"
+  fi
+  cleanup_minisign_secret_key
+  (cd "$RELEASE_DIR" && minisign -Vm SHA256SUMS.txt -P "$MINISIGN_PUBKEY_RAW") \
+    || fail "minisign -Vm verification FAILED for SHA256SUMS.txt — aborting release before upload/seed"
+  log "[OK] Verified SHA256SUMS.txt.minisig with minisign -Vm (pubkey RW${MINISIGN_PUBKEY_RAW:2:6}…)"
+}
+# === MINISIGN BLOCK END ===
+
 # Generate master SHA256SUMS.txt from staged files in $RELEASE_DIR
 generate_checksums() {
   log "Generating master SHA256SUMS.txt"
@@ -1419,6 +1641,10 @@ generate_checksums() {
       ${HASH_TOOL} "${hash_targets[@]}" > SHA256SUMS.txt
       log "SHA256SUMS.txt generated:"
       cat "$RELEASE_DIR/SHA256SUMS.txt"
+      # Immediately sign + verify detached minisign signature (fail fast on
+      # missing minisign/key/password unless --skip-minisign). Runs before
+      # torrent/IPFS staging so SHA256SUMS.txt.minisig is carried by both.
+      sign_sha256sums_with_minisign
     else
       warn "No staged bundles found under ${RELEASE_DIR}."
     fi
@@ -1509,7 +1735,7 @@ if os.path.isdir(release_dir):
     for f in sorted(os.listdir(release_dir)):
         full = os.path.join(release_dir, f)
         if os.path.isfile(full):
-            if (f.startswith(('iyou-home_', 'iyou-home-')) and not f.endswith(('.torrent', '.txt', '.sig', '.json'))) or f.endswith(('.deb', '.AppImage', '.dmg', '.exe', '.rpm')):
+            if (f.startswith(('iyou-home_', 'iyou-home-')) and not f.endswith(('.torrent', '.txt', '.sig', '.json'))) or f.endswith(('.deb', '.AppImage', '.dmg', '.exe', '.rpm')) or f == 'SHA256SUMS.txt.minisig':
                 files.append(f)
 
 if not files:
@@ -1682,7 +1908,8 @@ printf "__IPFS_PINNED__%s\n" "$PINNED"
     log "IPFS CLI not available locally or on runner dc13; marked [PENDING_CLUSTER_PIN]"
   fi
 
-  # Assemble MIRRORS.txt
+  # Assemble MIRRORS.txt (resolve pubkey for display even on --skip-minisign)
+  resolve_minisign_pubkey >/dev/null 2>&1 || true
   cat << EOF > "$RELEASE_DIR/MIRRORS.txt"
 RELEASE_VERSION=v${VERSION}
 MAGNET_LINK=${MAGNET_LINK}
@@ -1693,6 +1920,10 @@ IPFS_GATEWAY_URL=${IPFS_GATEWAY_URL}
 IPFS_ALT_GATEWAY_URL=${IPFS_ALT_GATEWAY_URL}
 IPFS_NATIVE_URI=${IPFS_NATIVE_URI}
 IPFS_PINNED=${IPFS_PINNED:-no}
+MINISIGN_PUBLIC_KEY=${MINISIGN_PUBKEY_RAW:-[UNRESOLVED]}
+SHA256SUMS_SIGNATURE=SHA256SUMS.txt.minisig
+VERIFY_SHA256SUMS=minisign -Vm SHA256SUMS.txt -P ${MINISIGN_PUBKEY_RAW:-[UNRESOLVED]}
+VERIFY_ARTIFACTS=shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 EOF
 
   log "MIRRORS.txt:"
@@ -1844,6 +2075,7 @@ publish_release_assets() {
     "$RELEASE_DIR"/*.sig
     "$RELEASE_DIR/latest.json"
     "$RELEASE_DIR/SHA256SUMS.txt"
+    "$RELEASE_DIR/SHA256SUMS.txt.minisig"
     "$RELEASE_DIR/SHA256SUMS_LINUX.txt"
     "$RELEASE_DIR/SHA256SUMS_WINDOWS.txt"
     "$RELEASE_DIR/iyou-home_${VERSION}.torrent"
@@ -1891,6 +2123,13 @@ build_p2p_mirror_block() {
 - **Magnet URI**: ${MAGNET_LINK:-[NOT_GENERATED]}
 - **IPFS Gateway**: ${IPFS_GATEWAY_URL:-[NOT_GENERATED]}
 - **IPFS CID**: \`${IPFS_ROOT_CID:-[NOT_GENERATED]}\`
+
+### Verify downloads (minisign)
+\`\`\`bash
+minisign -Vm SHA256SUMS.txt -P ${MINISIGN_PUBKEY_RAW:-[UNRESOLVED]}
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+\`\`\`
+Public key (also in \`docs/iyou_home_minisign.pub\`): \`${MINISIGN_PUBKEY_RAW:-[UNRESOLVED]}\`
 
 <details><summary>Full P2P manifest (MIRRORS.txt)</summary>
 
@@ -2222,6 +2461,11 @@ print_release_summary() {
   printf '    macOS (.dmg)    : %s\n' "${PRIMARY_MAC_SHA:-[NOT_RESOLVED]}"
   printf '    Debian (.deb)   : %s\n' "${PRIMARY_DEB_SHA:-[NOT_RESOLVED]}"
   printf '    AppImage        : %s\n' "${PRIMARY_APP_SHA:-[NOT_RESOLVED]}"
+  if [[ -f "$RELEASE_DIR/SHA256SUMS.txt.minisig" ]]; then
+    printf '\n  Minisign verification (SHA256SUMS.txt.minisig present):\n'
+    printf '    minisign -Vm SHA256SUMS.txt -P %s\n' "${MINISIGN_PUBKEY_RAW:-[UNRESOLVED]}"
+    printf '    shasum -a 256 -c --ignore-missing SHA256SUMS.txt\n'
+  fi
   printf '\n  Seed immediately on this machine:\n'
   printf '    transmission-cli "%s/%s" -w "%s" &\n' "$RELEASE_DIR" "$TORRENT_FILE" "$RELEASE_DIR"
   printf '    # or: transmission-remote -a "%s/%s" -w "%s"\n' "$RELEASE_DIR" "$TORRENT_FILE" "$RELEASE_DIR"
@@ -2237,6 +2481,7 @@ SEED_DIR="${SEED_DIR:-releases}"
 QNAP_TORRENT_DATA_DIR="${QNAP_TORRENT_DATA_DIR:-}"
 QNAP_TORRENT_WATCH_DIR="${QNAP_TORRENT_WATCH_DIR:-}"
 SKIP_SEED="${SKIP_SEED:-0}"
+SKIP_MINISIGN="${SKIP_MINISIGN:-0}"
 REMOTE_TRANSMISSION_REMOTE="${REMOTE_TRANSMISSION_REMOTE:-transmission-remote}"
 DRY_RUN="${DRY_RUN:-0}"
 LOCAL_LINUX="${LOCAL_LINUX:-0}"
@@ -2258,6 +2503,7 @@ for arg in "$@"; do
   fi
   case "$arg" in
     --no-seed|--skip-seed) SKIP_SEED=1 ;;
+    --skip-minisign) SKIP_MINISIGN=1 ;;
     --seed-qnap|--seed) SEED_QNAP_ONLY=1 ;;
     --dry-run) DRY_RUN=1; SKIP_UPLOAD=1; SKIP_SEED=1 ;;
     --no-wait-windows) NO_WAIT_WINDOWS=1 ;;
@@ -2290,7 +2536,7 @@ for arg in "$@"; do
     continue
   fi
   case "$arg" in
-    --no-seed|--skip-seed|--seed-qnap|--seed|--dry-run|--no-wait-windows|--no-wait-linux|--sync-windows|--sync-linux|--ci-linux|--local-linux|--patch-idp|--package-only|--skip-build|--skip-bump|--skip-mac|--skip-linux|--skip-windows|--mac-only|--skip-upload)
+    --no-seed|--skip-seed|--skip-minisign|--seed-qnap|--seed|--dry-run|--no-wait-windows|--no-wait-linux|--sync-windows|--sync-linux|--ci-linux|--local-linux|--patch-idp|--package-only|--skip-build|--skip-bump|--skip-mac|--skip-linux|--skip-windows|--mac-only|--skip-upload)
       continue
       ;;
     --idp-path)
@@ -2330,6 +2576,7 @@ if [[ "${BUMP_ARG}" == "--help" || "${BUMP_ARG}" == "-h" ]]; then
   echo "  --no-wait-linux    Trigger Linux CI build without blocking on completion"
   echo "  --no-wait-windows  Dispatch Windows build without blocking on completion"
   echo "  --no-seed      Skip rsync to the seed box and transmission registration"
+  echo "  --skip-minisign  Do not sign SHA256SUMS.txt with minisign (not recommended)"
   echo "  --mac-only     Build macOS only (sets SKIP_LINUX=1 and SKIP_WINDOWS=1; skips dc13)"
   echo "  --idp-path DIR Explicit path to iyou_idp repository"
   echo ""
@@ -2583,7 +2830,7 @@ if [[ "${PACKAGE_ONLY:-0}" != "1" && "${SYNC_WINDOWS_ONLY:-0}" != "1" && "${SYNC
   if [[ "${SKIP_LINUX:-0}" != "1" ]]; then
     rm -f "$RELEASE_DIR"/iyou-home_*_amd64.deb "$RELEASE_DIR"/iyou-home_*_amd64.AppImage "$RELEASE_DIR"/iyou-home-*.rpm "$RELEASE_DIR"/SHA256SUMS_LINUX.txt
   fi
-  rm -f "$RELEASE_DIR"/SHA256SUMS.txt "$RELEASE_DIR"/MIRRORS.txt "$RELEASE_DIR"/iyou-home_*.torrent
+  rm -f "$RELEASE_DIR"/SHA256SUMS.txt "$RELEASE_DIR"/SHA256SUMS.txt.minisig "$RELEASE_DIR"/MIRRORS.txt "$RELEASE_DIR"/iyou-home_*.torrent
 fi
 
 # ---------------------------------------------------------------- Mac build
