@@ -4095,7 +4095,7 @@ fn pair_import_mobile_delta(
     if enclave_is_locked(&app) {
         return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
     }
-    pairing_transport::import_mobile_delta(&app, &item)
+    pairing_transport::import_mobile_delta(&app, &item, None)
 }
 
 /// Publish the current persona manifest snapshot to paired mobile device(s)
@@ -4131,15 +4131,6 @@ fn pair_export_manifest_sync_qr(
     if did.is_empty() {
         return Err("device_did must not be empty".to_string());
     }
-    let store = pairing::load_pairing_store(&app)?;
-    let device = store
-        .devices
-        .iter()
-        .find(|d| d.device_did == did)
-        .ok_or_else(|| format!("Device '{}' is not registered in paired devices", did))?;
-    if device.revoked_at.is_some() {
-        return Err(format!("Device '{}' is revoked and cannot sync data", did));
-    }
     let vault = vault::load_vault(&app)?;
     let seed_vec = vault::decode_root_seed(&vault)?;
     if seed_vec.len() != 32 {
@@ -4147,8 +4138,33 @@ fn pair_export_manifest_sync_qr(
     }
     let mut root_seed = [0u8; 32];
     root_seed.copy_from_slice(&seed_vec);
+    let l1_did = vault::derive_deterministic_keypair(&root_seed, 1).did;
+    let store = pairing::load_pairing_store(&app)?;
+    let has_active_companion = store.devices.iter().any(|d| d.revoked_at.is_none());
+    // Accept a registered device DID, the canonical aliases "l1"/"canonical",
+    // or the shared-seed L1 DID itself (the latter two require at least one
+    // non-revoked companion so a fully-revoked store cannot mint envelopes).
+    let target_did: String = if did == "l1" || did == "canonical" || did == l1_did {
+        if !has_active_companion {
+            return Err(
+                "No non-revoked paired companion exists for canonical L1 manifest sync"
+                    .to_string(),
+            );
+        }
+        l1_did.clone()
+    } else {
+        let device = store
+            .devices
+            .iter()
+            .find(|d| d.device_did == did)
+            .ok_or_else(|| format!("Device '{}' is not registered in paired devices", did))?;
+        if device.revoked_at.is_some() {
+            return Err(format!("Device '{}' is revoked and cannot sync data", did));
+        }
+        did.to_string()
+    };
     let payload = pairing::build_manifest_sync_payload(&vault, &[]);
-    let envelope = pairing::seal_manifest_sync_envelope(&root_seed, did, &payload)?;
+    let envelope = pairing::seal_manifest_sync_envelope(&root_seed, &target_did, &payload)?;
     let uri = pairing::export_manifest_sync_uri(&envelope)?;
     let qr_png_b64 = pairing::render_qr_png_b64(&uri)?;
     Ok(serde_json::json!({ "uri": uri, "qr_png_b64": qr_png_b64 }))
@@ -4166,7 +4182,7 @@ fn pair_import_mobile_delta_uri(
         return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
     }
     let item = pairing_transport::parse_mobile_delta_uri_or_json(&uri_or_json)?;
-    let result = pairing_transport::import_mobile_delta(&app, &item)?;
+    let result = pairing_transport::import_mobile_delta(&app, &item, None)?;
     if result.personas_imported > 0 || !result.reindexed.is_empty() {
         pairing_transport::spawn_manifest_sync(app.clone());
     }

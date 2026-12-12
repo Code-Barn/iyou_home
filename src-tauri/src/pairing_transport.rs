@@ -88,6 +88,24 @@ pub struct SyncDeltaResult {
     pub success: bool,
     #[serde(default)]
     pub reindexed: Vec<ReindexedPersona>,
+    /// Present only on failure acknowledgments (`success: false`) so mobile
+    /// can surface the exact authorization/import rejection reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// How an inbound sync delta was authorized (see `authorize_sync_delta`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorizedSyncSource {
+    /// Path R: the pre-pairing registered device identity (`device_did` in
+    /// `pairing.json`), verified by its own Ed25519 key and, when registered,
+    /// its stable Nostr pubkey. This is also the path for dependent-leaf
+    /// companions that never receive the shared root seed.
+    RegisteredDevice(String),
+    /// Path S: the companion now presents the shared vault's L1 identity
+    /// (index-1 Ed25519 DID + L1 Nostr pubkey derived from the shared root
+    /// seed). Accepted only while at least one companion is non-revoked.
+    SharedSeedL1,
 }
 
 /// Serializes vault mutation for mobile delta imports so concurrent relay
@@ -416,36 +434,123 @@ pub(crate) fn apply_mobile_persona_delta(
     Ok((personas_imported, synced_profiles, reindexed))
 }
 
+/// Pure authorization core for mobile sync deltas (no AppHandle; unit-tested
+/// directly). Mutates `store` `last_seen_at` stamps on success — the caller
+/// persists the store. Path R: active registered `device_did` + inner
+/// Ed25519 signature + (when both present) registered-pubkey author match.
+/// Path S: `item.device_did` is the shared-seed L1 DID, inner signature
+/// verifies against it, outer author (when present) is the L1 Nostr pubkey,
+/// and at least one companion remains non-revoked. Everything else — L0
+/// anchor, L2+ burner DIDs, revoked or unknown DIDs — fails closed.
+pub(crate) fn authorize_sync_delta_with_store(
+    store: &mut pairing::PairingStore,
+    vault_seed: &[u8],
+    item: &PendingSyncItem,
+    event_pubkey: Option<&str>,
+) -> Result<AuthorizedSyncSource, String> {
+    let did = item.device_did.trim();
+    if did.is_empty() {
+        return Err("device_did must not be empty".to_string());
+    }
+    let l1_did = crate::vault::derive_deterministic_keypair(vault_seed, 1).did;
+    let l1_nostr_pubkey = crate::vault::derive_secp256k1_pubkey_hex(vault_seed, 1);
+    let now = pairing::unix_now();
+
+    // Path R — registered pre-pairing (or dependent-leaf) device identity.
+    if let Some(device) = store
+        .devices
+        .iter_mut()
+        .find(|d| d.device_did == did && d.revoked_at.is_none())
+    {
+        verify_sync_item_signature(item)?;
+        if let (Some(author), Some(registered_pk)) =
+            (event_pubkey, device.device_nostr_pubkey_hex.as_deref())
+        {
+            let registered_pk = registered_pk.trim();
+            if !registered_pk.is_empty() && !author.eq_ignore_ascii_case(registered_pk) {
+                return Err(format!(
+                    "Sync delta author {} does not match registered device pubkey for {}",
+                    author, did
+                ));
+            }
+        }
+        device.last_seen_at = now;
+        return Ok(AuthorizedSyncSource::RegisteredDevice(device.device_did.clone()));
+    }
+    if store.devices.iter().any(|d| d.device_did == did) {
+        return Err(format!("Device '{}' is revoked and cannot sync data", did));
+    }
+
+    // Path S — shared-seed post-pairing L1 companion identity.
+    if did == l1_did {
+        if !store.devices.iter().any(|d| d.revoked_at.is_none()) {
+            return Err(
+                "Shared-seed L1 sync rejected: no non-revoked paired companion exists"
+                    .to_string(),
+            );
+        }
+        verify_sync_item_signature(item)?;
+        if let Some(author) = event_pubkey {
+            if !author.eq_ignore_ascii_case(&l1_nostr_pubkey) {
+                return Err(format!(
+                    "Sync delta author {} does not match shared-seed L1 nostr pubkey {}",
+                    author, l1_nostr_pubkey
+                ));
+            }
+        }
+        for device in store.devices.iter_mut().filter(|d| d.revoked_at.is_none()) {
+            device.last_seen_at = now;
+        }
+        return Ok(AuthorizedSyncSource::SharedSeedL1);
+    }
+
+    Err(format!(
+        "Device '{}' is neither a registered paired device nor the shared-seed L1 identity",
+        did
+    ))
+}
+
+/// Unified sync-delta authorization gate (single entry point used by relay,
+/// ephemeral-listener, and offline/IPC ingestion). Derives the shared-seed
+/// L1 identities from the vault root seed, resolves Path R / Path S against
+/// `pairing.json`, stamps `last_seen_at`, and persists the pairing store.
+pub(crate) fn authorize_sync_delta(
+    app: &AppHandle,
+    item: &PendingSyncItem,
+    event_pubkey: Option<&str>,
+) -> Result<AuthorizedSyncSource, String> {
+    let vault = crate::vault::load_vault(app).map_err(|e| e.to_string())?;
+    let vault_seed = crate::vault::decode_root_seed(&vault)?;
+    let mut store = pairing::load_pairing_store(app)?;
+    let source = authorize_sync_delta_with_store(&mut store, &vault_seed, item, event_pubkey)?;
+    pairing::save_pairing_store(app, &store)?;
+    Ok(source)
+}
+
 /// Import an inbound mobile sync delta (newly created or updated L2+ personas or new contacts)
 /// idempotently without overwriting desktop-authoritative L0/L1 records.
+/// `event_pubkey` is the outer Nostr author when the delta arrived over the
+/// relay (`Some`) and `None` for offline/IPC ingestion.
 pub fn import_mobile_delta(
     app: &AppHandle,
     item: &PendingSyncItem,
+    event_pubkey: Option<&str>,
 ) -> Result<SyncDeltaResult, String> {
     let did = item.device_did.trim();
     if did.is_empty() {
         return Err("device_did must not be empty".to_string());
     }
 
-    let store = pairing::load_pairing_store(app)?;
-    let device = store
-        .devices
-        .iter()
-        .find(|d| d.device_did == did)
-        .ok_or_else(|| format!("Device '{}' is not registered in paired devices", did))?;
-
-    if device.revoked_at.is_some() {
-        return Err(format!("Device '{}' is revoked and cannot sync data", did));
-    }
-
-    // Fail closed: a delta with an empty signature or an unparseable
-    // device DID must never mutate the vault.
-    verify_sync_item_signature(item)?;
-
-    // Serialize vault mutation across persistent/ephemeral/QR delta sources.
+    // Serialize authorization + vault mutation across persistent/ephemeral/QR
+    // delta sources so concurrent events cannot race load-modify-save cycles.
     let _delta_guard = mobile_delta_lock()
         .lock()
         .map_err(|_| "Mobile delta import lock poisoned".to_string())?;
+
+    // Unified dual-path gate (registered device OR shared-seed L1 companion).
+    // Fails closed on empty signature, unparseable DID, revoked/unknown DID,
+    // or outer-author mismatch — before any vault mutation.
+    authorize_sync_delta(app, item, event_pubkey)?;
 
     let mut personas_imported = 0;
     let mut contacts_imported = 0;
@@ -504,6 +609,7 @@ pub fn import_mobile_delta(
         contacts_imported,
         success: true,
         reindexed,
+        error: None,
     };
 
     let _ = app.emit("pair://sync-delta", &result);
@@ -748,13 +854,64 @@ async fn publish_manifest_sync_to_devices(
     let vault = crate::vault::load_vault(app).map_err(|e| e.to_string())?;
     let root_seed = root_seed_array(&vault)?;
     let store = pairing::load_pairing_store(app)?;
-    let devices: Vec<&pairing::PairedDeviceRecord> = store
+    let active_devices: Vec<&pairing::PairedDeviceRecord> = store
         .devices
         .iter()
         .filter(|d| d.revoked_at.is_none())
-        .filter(|d| only_device_did.map_or(true, |did| d.device_did == did))
         .collect();
-    if devices.is_empty() {
+
+    // Canonical post-pairing target: the shared-seed L1 DID. A mobile that
+    // re-identified itself with the vault seed after pairing queries
+    // `#d: ["iyou-home-manifest-sync:<l1_did>"]`, so the L1 envelope is
+    // published first, followed by each distinct legacy registered
+    // `device_did` envelope for backward compatibility.
+    let l1_did = crate::vault::derive_deterministic_keypair(&root_seed, 1).did;
+    let legacy_pk_of = |d: &pairing::PairedDeviceRecord| -> Option<String> {
+        d.device_nostr_pubkey_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let targets: Vec<(String, Option<String>)> = match only_device_did {
+        Some(only) => {
+            let only = only.trim();
+            if only == l1_did {
+                if active_devices.is_empty() {
+                    Vec::new()
+                } else {
+                    let pk = active_devices
+                        .iter()
+                        .find(|d| d.device_did == l1_did)
+                        .and_then(|d| legacy_pk_of(d));
+                    vec![(l1_did.clone(), pk)]
+                }
+            } else {
+                match active_devices.iter().find(|d| d.device_did == only) {
+                    Some(rec) => vec![(only.to_string(), legacy_pk_of(rec))],
+                    None => Vec::new(),
+                }
+            }
+        }
+        None => {
+            if active_devices.is_empty() {
+                Vec::new()
+            } else {
+                let l1_pk = active_devices
+                    .iter()
+                    .find(|d| d.device_did == l1_did)
+                    .and_then(|d| legacy_pk_of(d));
+                let mut v: Vec<(String, Option<String>)> = vec![(l1_did.clone(), l1_pk)];
+                for d in &active_devices {
+                    if d.device_did != l1_did {
+                        v.push((d.device_did.clone(), legacy_pk_of(d)));
+                    }
+                }
+                v
+            }
+        }
+    };
+    if targets.is_empty() {
         return Ok(0);
     }
 
@@ -770,24 +927,19 @@ async fn publish_manifest_sync_to_devices(
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
 
     let mut published = 0usize;
-    for device in &devices {
-        let envelope = pairing::seal_manifest_sync_envelope(&root_seed, &device.device_did, &payload)?;
+    for (target_did, legacy_pk) in &targets {
+        let envelope = pairing::seal_manifest_sync_envelope(&root_seed, target_did, &payload)?;
         let content = serde_json::to_string(&envelope)
             .map_err(|e| format!("Manifest sync envelope serialization failed: {}", e))?;
         let mut tags = vec![
             vec![
                 "d".to_string(),
-                format!("iyou-home-manifest-sync:{}", device.device_did),
+                format!("iyou-home-manifest-sync:{}", target_did),
             ],
             vec!["t".to_string(), "iyou-manifest-sync".to_string()],
         ];
-        if let Some(pk) = device
-            .device_nostr_pubkey_hex
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            tags.push(vec!["p".to_string(), pk.to_string()]);
+        if let Some(pk) = legacy_pk {
+            tags.push(vec!["p".to_string(), pk.clone()]);
         }
         let signed_event = build_signed_nostr_event(&signer, 30078, tags, &content)?;
         let event_id = signed_event
@@ -802,8 +954,8 @@ async fn publish_manifest_sync_to_devices(
             .is_err()
         {
             eprintln!(
-                "[iyou_home] Manifest sync send failed for device {}",
-                device.device_did
+                "[iyou_home] Manifest sync send failed for target {}",
+                target_did
             );
             break;
         }
@@ -822,7 +974,7 @@ async fn publish_manifest_sync_to_devices(
                             } else {
                                 eprintln!(
                                     "[iyou_home] Relay rejected manifest sync for {}: {}",
-                                    device.device_did, text
+                                    target_did, text
                                 );
                             }
                             break;
@@ -833,7 +985,7 @@ async fn publish_manifest_sync_to_devices(
                 Err(_) => {
                     eprintln!(
                         "[iyou_home] Relay OK timeout for manifest sync to {}",
-                        device.device_did
+                        target_did
                     );
                     break;
                 }
@@ -843,7 +995,7 @@ async fn publish_manifest_sync_to_devices(
 
     let _ = app.emit(
         "pair://manifest-sync",
-        serde_json::json!({ "published": published, "devices": devices.len() }),
+        serde_json::json!({ "published": published, "devices": targets.len() }),
     );
     Ok(published)
 }
@@ -1197,7 +1349,8 @@ pub async fn start_pairing_relay_listener(
                                                 || parsed.get("type").and_then(|t| t.as_str()) == Some("sync_delta")
                                             {
                                                 if let Ok(sync_item) = serde_json::from_value::<PendingSyncItem>(parsed.clone()) {
-                                                    match import_mobile_delta(&app, &sync_item) {
+                                                    let ev_pk = event.get("pubkey").and_then(|p| p.as_str());
+                                                    match import_mobile_delta(&app, &sync_item, ev_pk) {
                                                         Ok(res) => {
                                                             let ephemeral_signing_key = SecpSigningKey::random(&mut OsRng);
                                                             let res_json = serde_json::to_string(&serde_json::json!({
@@ -1472,33 +1625,11 @@ pub fn handle_sync_delta_event(app: &AppHandle, event: &serde_json::Value) {
         }
     };
 
-    // If the device registered a stable Nostr pubkey at pairing time, the
-    // event author must match it. (Unregistered devices fail closed inside
-    // `import_mobile_delta`'s paired-device check.)
-    let event_pubkey = event
-        .get("pubkey")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if let Ok(store) = pairing::load_pairing_store(app) {
-        if let Some(device) = store.devices.iter().find(|d| d.device_did == item.device_did) {
-            if let Some(registered_pk) = device
-                .device_nostr_pubkey_hex
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !registered_pk.eq_ignore_ascii_case(event_pubkey) {
-                    eprintln!(
-                        "[iyou_home] Sync delta author {} does not match registered device pubkey for {}",
-                        event_pubkey, item.device_did
-                    );
-                    return;
-                }
-            }
-        }
-    }
-
-    match import_mobile_delta(app, &item) {
+    // Single unified authorization gate inside `import_mobile_delta`
+    // (Path R registered device / Path S shared-seed L1), keyed by the
+    // outer Nostr author of this relay event.
+    let event_pubkey = event.get("pubkey").and_then(|v| v.as_str());
+    match import_mobile_delta(app, &item, event_pubkey) {
         Ok(result) => {
             let needs_manifest_pushback =
                 result.personas_imported > 0 || !result.reindexed.is_empty();
@@ -1514,6 +1645,21 @@ pub fn handle_sync_delta_event(app: &AppHandle, event: &serde_json::Value) {
         }
         Err(e) => {
             eprintln!("[iyou_home] Persistent mesh sync delta rejected: {}", e);
+            // Observable failure ack so mobile can surface the exact reason
+            // instead of timing out waiting for a sync confirmation.
+            let failure = SyncDeltaResult {
+                item_id: item.item_id.clone(),
+                personas_imported: 0,
+                contacts_imported: 0,
+                success: false,
+                reindexed: Vec::new(),
+                error: Some(e),
+            };
+            let ack_app = app.clone();
+            let ack_event = event.clone();
+            tauri::async_runtime::spawn(async move {
+                publish_sync_delta_ack(&ack_app, &ack_event, &failure).await;
+            });
         }
     }
 }
@@ -2311,5 +2457,200 @@ mod tests {
 
         assert!(parse_mobile_delta_uri_or_json("iyouhome://sync?other=1").is_err());
         assert!(parse_mobile_delta_uri_or_json("").is_err());
+    }
+
+    // ---------- dual-path sync authorization (Path R / Path S) ----------
+
+    fn signed_sync_item(root_seed: &[u8], derivation_index: u32, payload: serde_json::Value) -> PendingSyncItem {
+        use ed25519_dalek::Signer as _;
+        let kp = crate::vault::derive_deterministic_keypair(root_seed, derivation_index);
+        let item_id = "auth-item-1".to_string();
+        let item_payload_bytes = format!("{}\0{}", item_id, payload);
+        let digest: [u8; 32] = Sha256::digest(item_payload_bytes.as_bytes()).into();
+        let sig = kp.signing_key.sign(&digest);
+        PendingSyncItem {
+            item_id,
+            device_did: kp.did.clone(),
+            item_type: "batch".to_string(),
+            payload,
+            signature: bs58::encode(sig.to_bytes()).into_string(),
+            timestamp: 42,
+        }
+    }
+
+    fn auth_store(root_seed: &[u8], revoked: bool) -> pairing::PairingStore {
+        pairing::PairingStore {
+            devices: vec![pairing::PairedDeviceRecord {
+                device_id: "dev-1".to_string(),
+                // Pre-pairing identity of the test companion (deliberately
+                // NOT the L1 DID derived from the shared seed).
+                device_did: "did:key:z6MkPrePairingCompanion".to_string(),
+                device_name: "test companion".to_string(),
+                paired_at: 100,
+                last_seen_at: 111,
+                revoked_at: if revoked { Some(222) } else { None },
+                reauthorized_at: None,
+                device_nostr_pubkey_hex: Some(crate::vault::derive_secp256k1_pubkey_hex(root_seed, 9)),
+            }],
+        }
+    }
+
+    #[test]
+    fn test_authorize_path_s_shared_seed_l1_and_collision_merge() {
+        let seed = [0x42u8; 32];
+        let l1_nostr = crate::vault::derive_secp256k1_pubkey_hex(&seed, 1);
+        let payload = serde_json::json!({
+            "personas": [{
+                "profile_id": "mobile_burner",
+                "name": "Mobile Field",
+                "level": 2,
+                "derivation_index": 2,
+                "active": false,
+                "handle": "mobilefield"
+            }]
+        });
+        let item = signed_sync_item(&seed, 1, payload);
+        assert_eq!(item.device_did, crate::vault::derive_deterministic_keypair(&seed, 1).did);
+
+        let mut store = auth_store(&seed, false);
+        let source = authorize_sync_delta_with_store(&mut store, &seed, &item, Some(&l1_nostr)).unwrap();
+        assert_eq!(source, AuthorizedSyncSource::SharedSeedL1);
+        assert!(store.devices[0].last_seen_at > 111, "active companion last_seen_at must be stamped");
+
+        // The authorized delta then merges with collision re-indexing:
+        // 2 desktop burners (2, 3) + colliding mobile burner (2) → 3 at (2, 3, 4).
+        let mut vault = crate::vault::VaultStore {
+            root_seed_base58: bs58::encode(seed).into_string(),
+            profiles: vec![
+                delta_test_profile("anchor", "Anchor", 0, 0, None),
+                delta_test_profile("primary", "Primary", 1, 1, None),
+                delta_test_profile("desktop_a", "Desktop A", 2, 2, Some("desktop_a")),
+                delta_test_profile("desktop_b", "Desktop B", 3, 2, Some("desktop_b")),
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+        let incoming = extract_personas_from_payload(&item.payload);
+        let (count, _synced, reindexed) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(reindexed, vec![ReindexedPersona {
+            profile_id: "mobile_burner".to_string(),
+            from_index: 2,
+            to_index: 4,
+        }]);
+        assert_eq!(vault.profiles.iter().filter(|p| p.level >= 2).count(), 3);
+        let mobile = vault.profiles.iter().find(|p| p.profile_id == "mobile_burner").unwrap();
+        assert_eq!(mobile.derivation_index, 4);
+        assert_eq!(mobile.handle.as_deref(), Some("mobilefield"));
+    }
+
+    #[test]
+    fn test_authorize_path_s_revoked_guard_and_wrong_author_and_index() {
+        let seed = [0x42u8; 32];
+        let l1_nostr = crate::vault::derive_secp256k1_pubkey_hex(&seed, 1);
+        let payload = serde_json::json!({ "personas": [] });
+
+        // All companions revoked → Path S fails closed.
+        let item = signed_sync_item(&seed, 1, payload.clone());
+        let mut revoked_store = auth_store(&seed, true);
+        let err = authorize_sync_delta_with_store(&mut revoked_store, &seed, &item, Some(&l1_nostr)).unwrap_err();
+        assert!(err.contains("no non-revoked paired companion"), "unexpected: {}", err);
+
+        // Wrong outer author (index-2 nostr key instead of L1) → fail closed.
+        let mut store = auth_store(&seed, false);
+        let wrong_nostr = crate::vault::derive_secp256k1_pubkey_hex(&seed, 2);
+        let err = authorize_sync_delta_with_store(&mut store, &seed, &item, Some(&wrong_nostr)).unwrap_err();
+        assert!(err.contains("shared-seed L1 nostr pubkey"), "unexpected: {}", err);
+
+        // Index-2 DID (a burner identity, not L1) → fail closed even with
+        // its matching author and an active companion present.
+        let l2_item = signed_sync_item(&seed, 2, payload.clone());
+        let l2_nostr = crate::vault::derive_secp256k1_pubkey_hex(&seed, 2);
+        let mut store2 = auth_store(&seed, false);
+        assert!(authorize_sync_delta_with_store(&mut store2, &seed, &l2_item, Some(&l2_nostr)).is_err());
+
+        // Unknown DID → fail closed.
+        let unknown_item = signed_sync_item(&seed, 9, payload);
+        let mut store3 = auth_store(&seed, false);
+        assert!(authorize_sync_delta_with_store(&mut store3, &seed, &unknown_item, None).is_err());
+    }
+
+    #[test]
+    fn test_authorize_path_r_registered_device() {
+        let seed = [0x42u8; 32];
+        // Registered "pre-pairing" identity: index-2 keypair stands in for the
+        // companion's own pre-pairing Ed25519/nostr pair.
+        let reg_did = crate::vault::derive_deterministic_keypair(&seed, 2).did;
+        let reg_nostr = crate::vault::derive_secp256k1_pubkey_hex(&seed, 2);
+        let payload = serde_json::json!({ "personas": [] });
+        let item = signed_sync_item(&seed, 2, payload);
+
+        let mut store = pairing::PairingStore {
+            devices: vec![pairing::PairedDeviceRecord {
+                device_id: "dev-reg".to_string(),
+                device_did: reg_did.clone(),
+                device_name: "registered companion".to_string(),
+                paired_at: 100,
+                last_seen_at: 111,
+                revoked_at: None,
+                reauthorized_at: None,
+                device_nostr_pubkey_hex: Some(reg_nostr.clone()),
+            }],
+        };
+        let source = authorize_sync_delta_with_store(&mut store, &seed, &item, Some(&reg_nostr)).unwrap();
+        assert_eq!(source, AuthorizedSyncSource::RegisteredDevice(reg_did.clone()));
+        assert!(store.devices[0].last_seen_at > 111);
+
+        // Author mismatch against the registered pubkey → fail closed.
+        let wrong_nostr = crate::vault::derive_secp256k1_pubkey_hex(&seed, 3);
+        let err = authorize_sync_delta_with_store(&mut store, &seed, &item, Some(&wrong_nostr)).unwrap_err();
+        assert!(err.contains("registered device pubkey"), "unexpected: {}", err);
+
+        // Revoked registered device → fail closed.
+        store.devices[0].revoked_at = Some(999);
+        assert!(authorize_sync_delta_with_store(&mut store, &seed, &item, Some(&reg_nostr)).is_err());
+    }
+
+    #[test]
+    fn test_canonical_l1_manifest_envelope_roundtrip() {
+        let root_seed = [0x5au8; 32];
+        let l1_did = crate::vault::derive_deterministic_keypair(&root_seed, 1).did;
+        let payload = pairing::ManifestSyncPayload {
+            ver: 1,
+            exported_at: 1_763_720_000,
+            personas: vec![],
+            removed_profile_ids: vec![],
+        };
+        let envelope = pairing::seal_manifest_sync_envelope(&root_seed, &l1_did, &payload).unwrap();
+        assert_eq!(envelope.device_did, l1_did);
+        let opened = pairing::open_manifest_sync_envelope(&root_seed, &envelope).unwrap();
+        assert_eq!(opened.exported_at, payload.exported_at);
+
+        // AAD binding: re-targeting the envelope at another DID must fail.
+        let mut retargeted = envelope.clone();
+        retargeted.device_did = "did:key:z6MkSomethingElse".to_string();
+        assert!(pairing::open_manifest_sync_envelope(&root_seed, &retargeted).is_err());
+    }
+
+    #[test]
+    fn test_sync_delta_result_error_ack_serialization() {
+        let failure = SyncDeltaResult {
+            item_id: "auth-item-1".to_string(),
+            personas_imported: 0,
+            contacts_imported: 0,
+            success: false,
+            reindexed: vec![],
+            error: Some("rejected reason".to_string()),
+        };
+        let json = serde_json::to_string(&failure).unwrap();
+        assert!(json.contains("\"success\":false"));
+        assert!(json.contains("\"error\":\"rejected reason\""));
+
+        let ok = SyncDeltaResult { error: None, success: true, ..failure };
+        let ok_json = serde_json::to_string(&ok).unwrap();
+        assert!(!ok_json.contains("\"error\""), "ok results must omit the error field");
     }
 }

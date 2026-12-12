@@ -21,7 +21,79 @@ import { useSimpleMode } from "../../context/SimpleModeContext";
 
 export const LAST_SEEN_VERSION_KEY = "iyou_last_seen_version";
 
-const FALLBACK_VERSION = "0.2.19";
+const FALLBACK_VERSION = "0.2.22";
+
+interface WhatsNewEntry {
+  full: string[];
+  simple: string[];
+}
+
+/**
+ * Per-release banner highlights, keyed by version. Add one entry per
+ * release (and bump FALLBACK_VERSION) so the post-update banner never
+ * shows stale items from an older release. For a version with no exact
+ * entry, the highest entry at or below it is shown.
+ */
+const WHATS_NEW_BY_VERSION: Record<string, WhatsNewEntry> = {
+  "0.2.19": {
+    full: [
+      "Real tauri-plugin-updater Minisign verification with dynamic latest.json release notes.",
+      "Native macOS LAContext failover, biometric_only lock posture, and Master Seed recovery.",
+      "Workstation keyboard shortcuts (Cmd/Ctrl+L to lock, Cmd/Ctrl+1–3 tabs, ? cheat-sheet).",
+    ],
+    simple: [
+      "Verified one-click software updates with signed release notes.",
+      "Smoother Touch ID / macOS login unlock with Master Seed recovery.",
+      "Quick keyboard shortcuts — press ? anytime to view the cheat-sheet.",
+    ],
+  },
+  "0.2.22": {
+    full: [
+      "Bidirectional mobile companion sync over the live relay: paired phones share burners and @handles both ways, with shared-seed L1 authorization and canonical L1 manifest publishing.",
+      "Level 2 collision handling: a burner created offline on mobile that lands on a taken desktop index is re-indexed automatically instead of overwriting an existing persona.",
+      "Signed checksum manifest: SHA256SUMS.txt ships with a detached minisign signature (SHA256SUMS.txt.minisig) — verify downloads with minisign -Vm before installing.",
+    ],
+    simple: [
+      "Your phone and this computer now keep mobile profiles in sync both ways.",
+      "New mobile burners are added safely — no profile is overwritten when indices collide.",
+      "Download checksums are now digitally signed so you can verify your installer before opening it.",
+    ],
+  },
+};
+
+function parseVersionParts(version: string): number[] {
+  return version
+    .trim()
+    .replace(/^v/, "")
+    .split(".")
+    .map((part) => {
+      const n = parseInt(part, 10);
+      return Number.isFinite(n) ? n : 0;
+    });
+}
+
+function compareVersions(a: string, b: string): number {
+  const pa = parseVersionParts(a);
+  const pb = parseVersionParts(b);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** Highlights for `version`: exact entry, else highest entry at or below it. */
+export function whatsNewHighlightsFor(version: string, simpleMode: boolean): string[] {
+  const key = version.trim().replace(/^v/, "");
+  const known = Object.keys(WHATS_NEW_BY_VERSION).sort(compareVersions);
+  let chosen = known[0];
+  for (const candidate of known) {
+    if (compareVersions(candidate, key) <= 0) chosen = candidate;
+  }
+  const entry = WHATS_NEW_BY_VERSION[chosen];
+  return simpleMode ? entry.simple : entry.full;
+}
 
 interface WhatsNewBannerProps {
   /** Optional explicit version override for deterministic testing. */
@@ -88,17 +160,7 @@ export default function WhatsNewBanner({ versionOverride }: WhatsNewBannerProps 
     setVisible(false);
   };
 
-  const highlights = simpleMode
-    ? [
-        "Verified one-click software updates with signed release notes.",
-        "Smoother Touch ID / macOS login unlock with Master Seed recovery.",
-        "Quick keyboard shortcuts — press ? anytime to view the cheat-sheet.",
-      ]
-    : [
-        "Real tauri-plugin-updater Minisign verification with dynamic latest.json release notes.",
-        "Native macOS LAContext failover, biometric_only lock posture, and Master Seed recovery.",
-        "Workstation keyboard shortcuts (Cmd/Ctrl+L to lock, Cmd/Ctrl+1–3 tabs, ? cheat-sheet).",
-      ];
+  const highlights = whatsNewHighlightsFor(currentVersion, simpleMode);
 
   return (
     <section
