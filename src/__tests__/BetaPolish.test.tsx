@@ -155,6 +155,20 @@ describe("WhatsNewBanner", () => {
     expect(localStorage.getItem(LAST_SEEN_VERSION_KEY)).toBe("0.2.19");
   });
 
+  it("shows current v0.2.22 highlights after updating from v0.2.21", async () => {
+    mockGetVersion.mockResolvedValue("0.2.22");
+    localStorage.setItem(LAST_SEEN_VERSION_KEY, "0.2.21");
+
+    render(<WhatsNewBanner />);
+
+    const banner = await screen.findByTestId("whats-new-banner");
+    expect(banner).toHaveTextContent("✨ Updated to v0.2.22");
+    expect(banner).toHaveTextContent("from v0.2.21");
+    expect(banner).toHaveTextContent("Bidirectional mobile companion sync");
+    expect(banner).toHaveTextContent("SHA256SUMS.txt.minisig");
+    expect(banner).not.toHaveTextContent("LAContext failover");
+  });
+
   it("stays hidden when localStorage already matches the running version", async () => {
     localStorage.setItem(LAST_SEEN_VERSION_KEY, "0.2.19");
 
