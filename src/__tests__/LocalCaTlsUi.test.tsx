@@ -1,0 +1,205 @@
+/*
+ * Copyright (C) 2026 David Byers dba Byers Brands
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import ServiceSwitchPanel from "../components/ServiceSwitchPanel";
+import type { TlsStatus } from "../lib/types";
+
+const mockInvoke = vi.fn();
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn().mockResolvedValue(() => {}),
+}));
+
+function installDefaultMocks(tlsStatus: TlsStatus) {
+  mockInvoke.mockImplementation((cmd: string) => {
+    switch (cmd) {
+      case "get_auto_start_settings":
+        return Promise.resolve({ Blossom: true, Nostr: true, Chat: true });
+      case "get_service_statuses":
+        return Promise.resolve({
+          SigBridge: "running",
+          Blossom: "running",
+          Nostr: "running",
+          Chat: "stopped",
+        });
+      case "get_tls_status":
+        return Promise.resolve(tlsStatus);
+      case "get_sync_status":
+        return Promise.resolve({
+          last_synced_at: 0,
+          local_notes_count: 0,
+          local_blobs_count: 0,
+        });
+      case "get_ecosystem_footprint":
+        return Promise.resolve({
+          social_notes_count: 0,
+          governance_ballots_count: 0,
+          evidence_records_count: 0,
+          kinship_entries_count: 0,
+          media_blobs_count: 0,
+          media_storage_bytes: 0,
+          registered_ledgers_count: 0,
+          safe_beacons_count: 0,
+          talk_rooms_count: 0,
+          clar_entries_count: 0,
+          draw_manifests_count: 0,
+          ride_ledger_count: 0,
+          stay_manifests_count: 0,
+          farm_ledger_count: 0,
+          blog_posts_count: 0,
+        });
+      case "get_enclave_diagnostics":
+        return Promise.resolve(null);
+      case "admin_probe":
+        return Promise.resolve({ authorized: false });
+      case "provision_local_ca":
+        return Promise.resolve({
+          status: "trusted",
+          ca_cert_path: "/mock/certs/local_ca.crt",
+          spki_sha256: "a".repeat(64),
+          trust_store_installed: true,
+          message: "Local Enclave CA installed and trusted in macOS System Keychain.",
+          manual_instructions: null,
+          tls_status: {
+            is_production_cert: false,
+            domain: "home.iyou.me",
+            cert_path: "/mock/certs/local_ca.crt",
+            cert_mode: "local_ca_ephemeral",
+            expires_at: "2026-12-14T12:00:00+00:00",
+            expires_at_unix: 1797249600,
+            is_expired: false,
+            spki_sha256: "b".repeat(64),
+            warning: null,
+          },
+        });
+      case "revoke_local_ca":
+        return Promise.resolve({
+          status: "revoked",
+          ca_cert_path: "/mock/certs/local_ca.crt",
+          spki_sha256: "",
+          trust_store_installed: false,
+          message: "Local Enclave CA revoked from OS trust store and deleted from disk.",
+          manual_instructions: null,
+          tls_status: {
+            is_production_cert: false,
+            domain: "home.iyou.me",
+            cert_path: "ephemeral (in-memory)",
+            cert_mode: "ephemeral_untrusted",
+            expires_at: null,
+            expires_at_unix: null,
+            is_expired: false,
+            spki_sha256: "",
+            warning: null,
+          },
+        });
+      default:
+        return Promise.resolve(null);
+    }
+  });
+}
+
+describe("ServiceSwitchPanel — SEC-002 Local Enclave CA & X.509 Hygiene UI", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("shows Trust Local Enclave CA button on ephemeral_untrusted and transitions to local_ca_ephemeral", async () => {
+    installDefaultMocks({
+      is_production_cert: false,
+      domain: "home.iyou.me",
+      cert_path: "ephemeral (in-memory)",
+      cert_mode: "ephemeral_untrusted",
+      expires_at: "2026-12-14T10:00:00+00:00",
+      is_expired: false,
+      spki_sha256: "1234567890abcdef".repeat(4),
+      warning: null,
+    });
+
+    render(<ServiceSwitchPanel />);
+
+    const trustBtn = await screen.findByTestId("trust-local-ca-btn");
+    expect(trustBtn).toHaveTextContent(/Trust Local Enclave CA/i);
+    expect(screen.getByTestId("tls-mode-badge")).toHaveTextContent(/Ephemeral TLS Fallback/i);
+    expect(screen.getByTestId("tls-spki-sha256")).toHaveTextContent("1234567890abcdef");
+    expect(screen.getByTestId("sigbridge-tls-details")).toHaveTextContent(
+      /https:\/\/\*\.iyou\.me/i,
+    );
+
+    await act(async () => {
+      fireEvent.click(trustBtn);
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("provision_local_ca");
+      expect(screen.getByTestId("tls-mode-badge")).toHaveTextContent(/Local Enclave CA/i);
+      expect(screen.getByTestId("revoke-local-ca-btn")).toBeInTheDocument();
+      expect(screen.getByTestId("local-ca-feedback")).toHaveTextContent(/installed and trusted/i);
+    });
+  });
+
+  it("shows Revoke Local CA action when cert_mode is local_ca_ephemeral and invokes revoke_local_ca", async () => {
+    installDefaultMocks({
+      is_production_cert: false,
+      domain: "home.iyou.me",
+      cert_path: "/mock/certs/local_ca.crt",
+      cert_mode: "local_ca_ephemeral",
+      expires_at: "2026-12-14T12:00:00+00:00",
+      is_expired: false,
+      spki_sha256: "abcdef0123456789".repeat(4),
+      warning: null,
+    });
+
+    render(<ServiceSwitchPanel />);
+
+    const revokeBtn = await screen.findByTestId("revoke-local-ca-btn");
+    expect(screen.getByTestId("tls-mode-badge")).toHaveTextContent(/Local Enclave CA/i);
+
+    await act(async () => {
+      fireEvent.click(revokeBtn);
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("revoke_local_ca");
+      expect(screen.getByTestId("trust-local-ca-btn")).toBeInTheDocument();
+      expect(screen.getByTestId("local-ca-feedback")).toHaveTextContent(/revoked/i);
+    });
+  });
+
+  it("surfaces expiry and permission warnings when is_expired or warning is present", async () => {
+    installDefaultMocks({
+      is_production_cert: false,
+      domain: "home.iyou.me",
+      cert_path: "ephemeral (in-memory)",
+      cert_mode: "ephemeral_untrusted",
+      expires_at: null,
+      is_expired: true,
+      spki_sha256: "",
+      warning: "production.crt expired at 2026-11-30T03:13:51+00:00; falling back to local enclave TLS",
+    });
+
+    render(<ServiceSwitchPanel />);
+
+    const warningBanner = await screen.findByTestId("tls-warning-banner");
+    expect(warningBanner).toHaveTextContent(/production\.crt expired/i);
+  });
+});

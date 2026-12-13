@@ -366,10 +366,31 @@ export interface EnclaveDiagnostics {
   all_capabilities_met: boolean;
 }
 
+export type TlsCertMode =
+  | "production"
+  | "local_ca_ephemeral"
+  | "ephemeral_untrusted";
+
 export interface TlsStatus {
   is_production_cert: boolean;
   domain: string;
   cert_path: string;
+  cert_mode?: TlsCertMode;
+  expires_at?: string | null;
+  expires_at_unix?: number | null;
+  is_expired?: boolean;
+  spki_sha256?: string;
+  warning?: string | null;
+}
+
+export interface LocalCaActionResult {
+  status: string;
+  ca_cert_path: string;
+  spki_sha256: string;
+  trust_store_installed: boolean;
+  message: string;
+  manual_instructions?: string | null;
+  tls_status: TlsStatus;
 }
 
 // ---------- Invite Capability Tokens (RFC-002) ----------

@@ -6027,6 +6027,8 @@ pub fn run() {
             get_active_profile,
             biometrics::verify_biometric_auth,
             certs::get_tls_status,
+            certs::provision_local_ca,
+            certs::revoke_local_ca,
             set_enclave_locked,
             get_enclave_lock_status,
             enclave_lock,

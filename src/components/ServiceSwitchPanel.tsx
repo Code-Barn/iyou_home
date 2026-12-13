@@ -17,7 +17,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { TlsStatus } from "../lib/types";
+import { LocalCaActionResult, TlsStatus } from "../lib/types";
 import BlossomBrowser from "./BlossomBrowser";
 import SovereignFootprint from "./SovereignFootprint";
 import SovereigntyStatusPanel from "./SovereigntyStatusPanel";
@@ -96,6 +96,12 @@ export default function ServiceSwitchPanel() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [tlsStatus, setTlsStatus] = useState<TlsStatus | null>(null);
+  const [caBusy, setCaBusy] = useState(false);
+  const [caFeedback, setCaFeedback] = useState<{
+    kind: "success" | "warning" | "error";
+    message: string;
+    manualInstructions?: string | null;
+  } | null>(null);
 
   useEffect(() => {
     const loadSettings = async () => {
@@ -186,6 +192,77 @@ export default function ServiceSwitchPanel() {
     }
   };
 
+  const handleProvisionLocalCa = async () => {
+    setCaBusy(true);
+    setCaFeedback(null);
+    try {
+      const res = await invoke<LocalCaActionResult>("provision_local_ca");
+      if (res?.tls_status) {
+        setTlsStatus(res.tls_status);
+      } else {
+        const refreshed = await invoke<TlsStatus>("get_tls_status").catch(() => null);
+        if (refreshed) setTlsStatus(refreshed);
+      }
+      setCaFeedback({
+        kind: res?.trust_store_installed ? "success" : "warning",
+        message: res?.message || "Local Enclave CA provisioned.",
+        manualInstructions: res?.manual_instructions ?? null,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCaFeedback({
+        kind: "error",
+        message: msg.includes("ERR_ENCLAVE_LOCKED")
+          ? "Unlock your enclave before provisioning the Local Enclave CA."
+          : `Failed to provision Local Enclave CA: ${msg}`,
+      });
+    } finally {
+      setCaBusy(false);
+    }
+  };
+
+  const handleRevokeLocalCa = async () => {
+    setCaBusy(true);
+    setCaFeedback(null);
+    try {
+      const res = await invoke<LocalCaActionResult>("revoke_local_ca");
+      if (res?.tls_status) {
+        setTlsStatus(res.tls_status);
+      } else {
+        const refreshed = await invoke<TlsStatus>("get_tls_status").catch(() => null);
+        if (refreshed) setTlsStatus(refreshed);
+      }
+      setCaFeedback({
+        kind: "success",
+        message: res?.message || "Local Enclave CA revoked.",
+        manualInstructions: res?.manual_instructions ?? null,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCaFeedback({
+        kind: "error",
+        message: msg.includes("ERR_ENCLAVE_LOCKED")
+          ? "Unlock your enclave before revoking the Local Enclave CA."
+          : `Failed to revoke Local Enclave CA: ${msg}`,
+      });
+    } finally {
+      setCaBusy(false);
+    }
+  };
+
+  const formatTlsExpiry = (expiresAt?: string | null): string => {
+    if (!expiresAt) return "";
+    const parsed = Date.parse(expiresAt);
+    if (Number.isNaN(parsed)) return expiresAt;
+    return new Date(parsed).toLocaleString(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  };
+
   const refreshServices = useCallback(async () => {
     try {
       const [statuses, status, tls] = await Promise.all([
@@ -262,124 +339,323 @@ export default function ServiceSwitchPanel() {
                   : svc.name === "Nostr"
                   ? (simpleMode ? "Timeline Relay (Nostr)" : "Nostr")
                   : (simpleMode ? "Encrypted Chat" : "Chat");
+              const effectiveCertMode =
+                svc.name === "SigBridge" && tlsStatus
+                  ? (tlsStatus.cert_mode ??
+                    (tlsStatus.is_production_cert ? "production" : "ephemeral_untrusted"))
+                  : null;
               return (
                 <div
                   key={svc.name}
                   style={{
                     display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
+                    flexDirection: "column",
                     padding: "1rem 1.25rem",
                     borderRadius: "8px",
                     background: "var(--surface-card)",
                     border: "1px solid var(--border-card)",
-                    flexWrap: "wrap",
                     gap: "0.75rem",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-                    <span
-                      className={`status-light ${status}`}
-                      title={status}
-                    />
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: "0.95rem", color: "var(--text-primary)" }}>
-                        {friendlyName}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: "0.75rem",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                      <span
+                        className={`status-light ${status}`}
+                        title={status}
+                      />
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: "0.95rem", color: "var(--text-primary)" }}>
+                          {friendlyName}
+                        </div>
+                        <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)", marginTop: "0.15rem" }}>
+                          {svc.description}
+                        </div>
                       </div>
-                      <div style={{ fontSize: "0.8rem", color: "var(--text-secondary)", marginTop: "0.15rem" }}>
-                        {svc.description}
-                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
+                      {svc.alwaysOn ? (
+                        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+                          {svc.name === "SigBridge" && tlsStatus && effectiveCertMode && (
+                            effectiveCertMode === "production" ? (
+                              <span
+                                data-testid="tls-mode-badge"
+                                title={`Authentic domain TLS active for ${tlsStatus.domain} (${tlsStatus.cert_path})`}
+                                style={{
+                                  fontSize: "0.75rem",
+                                  padding: "0.2rem 0.55rem",
+                                  borderRadius: "999px",
+                                  background: "rgba(16, 185, 129, 0.15)",
+                                  color: "var(--status-unlocked)",
+                                  border: "1px solid rgba(16, 185, 129, 0.3)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                🔒 Let's Encrypt
+                              </span>
+                            ) : effectiveCertMode === "local_ca_ephemeral" ? (
+                              <span
+                                data-testid="tls-mode-badge"
+                                title={`24h ephemeral leaf signed by per-device Local Enclave CA (${tlsStatus.cert_path})`}
+                                style={{
+                                  fontSize: "0.75rem",
+                                  padding: "0.2rem 0.55rem",
+                                  borderRadius: "999px",
+                                  background: "rgba(16, 185, 129, 0.15)",
+                                  color: "var(--status-unlocked)",
+                                  border: "1px solid rgba(16, 185, 129, 0.3)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                🔒 Local Enclave CA
+                              </span>
+                            ) : (
+                              <span
+                                data-testid="tls-mode-badge"
+                                title="Operating on an untrusted in-memory self-signed certificate. Trust the Local Enclave CA so https://*.iyou.me can connect to wss://home.iyou.me:9001."
+                                style={{
+                                  fontSize: "0.75rem",
+                                  padding: "0.2rem 0.55rem",
+                                  borderRadius: "999px",
+                                  background: "rgba(245, 158, 11, 0.15)",
+                                  color: "var(--status-locked)",
+                                  border: "1px solid rgba(245, 158, 11, 0.3)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                ⚠️ Ephemeral TLS Fallback
+                              </span>
+                            )
+                          )}
+                          <span className="always-on-badge">Always On</span>
+                        </div>
+                      ) : (
+                        <>
+                          {svc.name === "Chat" && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void openExternalUrl(getChatAppUrl());
+                              }}
+                              style={{
+                                fontSize: "0.82rem",
+                                background: "#4f46e5",
+                                color: "#ffffff",
+                                border: "none",
+                                padding: "0.35rem 0.7rem",
+                                borderRadius: "6px",
+                                cursor: "pointer",
+                                fontWeight: 600,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "0.25rem",
+                                transition: "background 0.15s ease",
+                              }}
+                              title="Open standalone iyou_chat client"
+                            >
+                              Open iyou_chat ↗
+                            </button>
+                          )}
+                          <label className="autostart-toggle">
+                            <input
+                              type="checkbox"
+                              checked={
+                                autoStart[svc.name] ??
+                                AUTO_START_DEFAULTS[svc.name] ??
+                                false
+                              }
+                              onChange={(e) =>
+                                handleAutoStartToggle(svc.name, e.target.checked)
+                              }
+                            />
+                            Autostart
+                          </label>
+                          <button
+                            onClick={() => handleToggleService(svc.name)}
+                            style={{ fontSize: "0.85rem" }}
+                          >
+                            {status === "running" ? "Stop" : "Start"}
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
 
-                  <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
-                    {svc.alwaysOn ? (
-                      <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                        {svc.name === "SigBridge" && tlsStatus && (
-                          tlsStatus.is_production_cert ? (
-                            <span
-                              title={`Authentic Let's Encrypt TLS active for ${tlsStatus.domain} (${tlsStatus.cert_path})`}
-                              style={{
-                                fontSize: "0.75rem",
-                                padding: "0.2rem 0.55rem",
-                                borderRadius: "999px",
-                                background: "rgba(16, 185, 129, 0.15)",
-                                color: "var(--status-unlocked)",
-                                border: "1px solid rgba(16, 185, 129, 0.3)",
-                                fontWeight: 600,
-                              }}
-                            >
-                              🔒 Let's Encrypt
+                  {/* SEC-002 Local Enclave CA & X.509 Diagnostics Strip for SigBridge */}
+                  {svc.name === "SigBridge" && tlsStatus && effectiveCertMode && (
+                    <div
+                      data-testid="sigbridge-tls-details"
+                      style={{
+                        padding: "0.65rem 0.85rem",
+                        borderRadius: "6px",
+                        background: "var(--surface-sunken)",
+                        border: "1px solid var(--border-card)",
+                        fontSize: "0.78rem",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "0.45rem",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          flexWrap: "wrap",
+                          gap: "0.5rem",
+                        }}
+                      >
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: "0.75rem", color: "var(--text-secondary)" }}>
+                          <span>
+                            Mode:{" "}
+                            <strong style={{ color: "var(--text-primary)" }}>
+                              {effectiveCertMode}
+                            </strong>
+                          </span>
+                          {tlsStatus.expires_at && (
+                            <span data-testid="tls-expires-at">
+                              Expires:{" "}
+                              <strong style={{ color: "var(--text-primary)" }}>
+                                {formatTlsExpiry(tlsStatus.expires_at)}
+                              </strong>
                             </span>
-                          ) : (
+                          )}
+                          {tlsStatus.spki_sha256 && (
                             <span
-                              title="Operating on an ephemeral self-signed fallback instead of the authentic home.iyou.me Let's Encrypt certificate. Public web origins will reject WSS connections."
-                              style={{
-                                fontSize: "0.75rem",
-                                padding: "0.2rem 0.55rem",
-                                borderRadius: "999px",
-                                background: "rgba(245, 158, 11, 0.15)",
-                                color: "var(--status-locked)",
-                                border: "1px solid rgba(245, 158, 11, 0.3)",
-                                fontWeight: 600,
-                              }}
+                              data-testid="tls-spki-sha256"
+                              title={`SPKI SHA-256: ${tlsStatus.spki_sha256}`}
                             >
-                              ⚠️ Ephemeral TLS Fallback
+                              SPKI:{" "}
+                              <code style={{ color: "var(--text-mono)" }}>
+                                {tlsStatus.spki_sha256.slice(0, 16)}…
+                              </code>
                             </span>
-                          )
-                        )}
-                        <span className="always-on-badge">Always On</span>
-                      </div>
-                    ) : (
-                      <>
-                        {svc.name === "Chat" && (
+                          )}
+                        </div>
+
+                        {effectiveCertMode === "ephemeral_untrusted" && (
                           <button
                             type="button"
-                            onClick={() => {
-                              void openExternalUrl(getChatAppUrl());
-                            }}
+                            data-testid="trust-local-ca-btn"
+                            disabled={caBusy}
+                            onClick={handleProvisionLocalCa}
                             style={{
-                              fontSize: "0.82rem",
-                              background: "#4f46e5",
-                              color: "#ffffff",
-                              border: "none",
-                              padding: "0.35rem 0.7rem",
+                              fontSize: "0.78rem",
+                              padding: "0.3rem 0.7rem",
                               borderRadius: "6px",
-                              cursor: "pointer",
+                              border: "1px solid rgba(99, 102, 241, 0.45)",
+                              background: "rgba(99, 102, 241, 0.16)",
+                              color: "var(--text-primary)",
                               fontWeight: 600,
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: "0.25rem",
-                              transition: "background 0.15s ease",
+                              cursor: caBusy ? "not-allowed" : "pointer",
+                              opacity: caBusy ? 0.65 : 1,
                             }}
-                            title="Open standalone iyou_chat client"
                           >
-                            Open iyou_chat ↗
+                            {caBusy ? "Provisioning CA…" : "🛡️ Trust Local Enclave CA"}
                           </button>
                         )}
-                        <label className="autostart-toggle">
-                          <input
-                            type="checkbox"
-                            checked={
-                              autoStart[svc.name] ??
-                              AUTO_START_DEFAULTS[svc.name] ??
-                              false
-                            }
-                            onChange={(e) =>
-                              handleAutoStartToggle(svc.name, e.target.checked)
-                            }
-                          />
-                          Autostart
-                        </label>
-                        <button
-                          onClick={() => handleToggleService(svc.name)}
-                          style={{ fontSize: "0.85rem" }}
+
+                        {effectiveCertMode === "local_ca_ephemeral" && (
+                          <button
+                            type="button"
+                            data-testid="revoke-local-ca-btn"
+                            disabled={caBusy}
+                            onClick={handleRevokeLocalCa}
+                            style={{
+                              fontSize: "0.78rem",
+                              padding: "0.3rem 0.7rem",
+                              borderRadius: "6px",
+                              border: "1px solid rgba(239, 68, 68, 0.35)",
+                              background: "rgba(239, 68, 68, 0.12)",
+                              color: "var(--status-danger)",
+                              fontWeight: 600,
+                              cursor: caBusy ? "not-allowed" : "pointer",
+                              opacity: caBusy ? 0.65 : 1,
+                            }}
+                          >
+                            {caBusy ? "Revoking…" : "Revoke Local CA"}
+                          </button>
+                        )}
+                      </div>
+
+                      {effectiveCertMode === "ephemeral_untrusted" && (
+                        <div style={{ color: "var(--text-muted)", lineHeight: 1.4 }}>
+                          Trusting the device-local CA lets{" "}
+                          <code>https://*.iyou.me</code> connect to{" "}
+                          <code>wss://home.iyou.me:9001</code> without third-party
+                          certificates (ephemeral 24h leaf rotated every launch).
+                        </div>
+                      )}
+
+                      {(tlsStatus.is_expired || tlsStatus.warning) && (
+                        <div
+                          data-testid="tls-warning-banner"
+                          role="alert"
+                          style={{
+                            padding: "0.45rem 0.65rem",
+                            borderRadius: "6px",
+                            background: "rgba(245, 158, 11, 0.15)",
+                            border: "1px solid rgba(245, 158, 11, 0.4)",
+                            color: "var(--status-locked)",
+                            fontSize: "0.76rem",
+                          }}
                         >
-                          {status === "running" ? "Stop" : "Start"}
-                        </button>
-                      </>
-                    )}
-                  </div>
+                          ⚠️ {tlsStatus.warning || "An on-disk TLS certificate has expired; using local fallback TLS."}
+                        </div>
+                      )}
+
+                      {caFeedback && (
+                        <div
+                          data-testid="local-ca-feedback"
+                          role="status"
+                          style={{
+                            padding: "0.45rem 0.65rem",
+                            borderRadius: "6px",
+                            background:
+                              caFeedback.kind === "error"
+                                ? "rgba(239, 68, 68, 0.14)"
+                                : caFeedback.kind === "warning"
+                                  ? "rgba(245, 158, 11, 0.14)"
+                                  : "rgba(16, 185, 129, 0.14)",
+                            border:
+                              caFeedback.kind === "error"
+                                ? "1px solid rgba(239, 68, 68, 0.35)"
+                                : caFeedback.kind === "warning"
+                                  ? "1px solid rgba(245, 158, 11, 0.35)"
+                                  : "1px solid rgba(16, 185, 129, 0.35)",
+                            color: "var(--text-primary)",
+                            fontSize: "0.76rem",
+                          }}
+                        >
+                          <div>{caFeedback.message}</div>
+                          {caFeedback.manualInstructions && (
+                            <pre
+                              style={{
+                                margin: "0.35rem 0 0 0",
+                                padding: "0.4rem 0.55rem",
+                                borderRadius: "4px",
+                                background: "var(--surface-card)",
+                                border: "1px solid var(--border-card)",
+                                overflowX: "auto",
+                                fontSize: "0.72rem",
+                                color: "var(--text-mono)",
+                              }}
+                            >
+                              {caFeedback.manualInstructions}
+                            </pre>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
