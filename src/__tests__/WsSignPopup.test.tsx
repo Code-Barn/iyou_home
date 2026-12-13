@@ -17,7 +17,10 @@
 
 import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import { vi, describe, it, expect, beforeEach } from "vitest";
-import WsSignPopup, { isEligibleForGraceAutoSign } from "../components/WsSignPopup";
+import WsSignPopup, {
+  isTrustedFirstPartyOrigin,
+  getExplicitConfirmationNotice,
+} from "../components/WsSignPopup";
 import type { Profile } from "../lib/types";
 
 let channelCallback: ((data: string) => void) | null = null;
@@ -62,7 +65,7 @@ const mockInvoke = vi.hoisted(() =>
       case "list_profiles":
         return Promise.resolve(mockProfiles);
       case "get_active_did":
-        return Promise.resolve("did:key:z6MkBurner22222222222222222222222222"); // Burner Alpha is active
+        return Promise.resolve("did:key:z6MkBurner22222222222222222222222222");
       case "create_ephemeral_burner_cmd":
         return Promise.resolve({
           profile_id: "burner_ephemeral_test_99",
@@ -76,6 +79,9 @@ const mockInvoke = vi.hoisted(() =>
       case "submit_ws_event_response":
       case "submit_ws_credential_response":
       case "submit_ws_credential_presentation":
+      case "submit_ws_offline_challenge_response":
+      case "submit_ws_omni_sign_response":
+      case "submit_ws_handle_claim_response":
         return Promise.resolve();
       default:
         return Promise.resolve();
@@ -90,7 +96,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   })),
 }));
 
-describe("WsSignPopup - Persona Selection in Signing Modal", () => {
+describe("WsSignPopup - Persona Selection, Origin Badge & Explicit Confirmation", () => {
   beforeEach(() => {
     mockInvoke.mockClear();
     channelCallback = null;
@@ -101,40 +107,35 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
       render(<WsSignPopup />);
     });
 
-    // Send a sign request via WebSocket channel
     await act(async () => {
       channelCallback?.(
         JSON.stringify({
           __type__: "sign",
           challenge: "mock-auth-challenge-xyz",
+          origin: "https://wun.iyou.me",
         }),
       );
     });
 
-    // Modal should be visible
     expect(screen.getByText("Signature Request")).toBeInTheDocument();
     expect(screen.getByText("mock-auth-challenge-xyz")).toBeInTheDocument();
 
-    // Dropdown selector should exist
+    // Verified first-party origin badge is displayed
+    const originBadge = screen.getByTestId("requesting-origin-badge");
+    expect(originBadge).toHaveTextContent("https://wun.iyou.me");
+    expect(originBadge).toHaveTextContent("Verified iyou.me");
+
     const select = screen.getByLabelText(/Signing Persona/i) as HTMLSelectElement;
     expect(select).toBeInTheDocument();
-
-    // Level 0 Anchor identity must NOT be present in the selector
     expect(screen.queryByText(/Anchor Identity/i)).not.toBeInTheDocument();
-
-    // Level 1 and Level 2 options must be present
     expect(screen.getByRole("option", { name: /Public Persona/i })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: /Burner Alpha/i })).toBeInTheDocument();
-
-    // Default must be the currently active profile (burner_alpha)
     expect(select.value).toBe("burner_alpha");
-
-    // Profile name and truncated DID should be displayed above payload preview
     expect(screen.getByText("Burner Alpha")).toBeInTheDocument();
     expect(screen.getByText(/did:key:z6MkBurner/i)).toBeInTheDocument();
   });
 
-  it("allows switching to Level 1 (Public Persona) before clicking Approve & Sign", async () => {
+  it("allows switching to Level 1 (Public Persona) and forwards connId/reqId on submit_ws_response", async () => {
     await act(async () => {
       render(<WsSignPopup />);
     });
@@ -144,6 +145,9 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
         JSON.stringify({
           __type__: "sign",
           challenge: "challenge-to-switch-identity",
+          conn_id: 7,
+          req_id: "req-sign-01",
+          origin: "https://iyou.me",
         }),
       );
     });
@@ -151,17 +155,13 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
     const select = screen.getByLabelText(/Signing Persona/i) as HTMLSelectElement;
     expect(select.value).toBe("burner_alpha");
 
-    // Switch to Level 1 (Public Persona)
     await act(async () => {
       fireEvent.change(select, { target: { value: "primary" } });
     });
 
     expect(select.value).toBe("primary");
-    // Displayed name and DID update to Public Persona
     expect(screen.getByText("Public Persona")).toBeInTheDocument();
-    expect(screen.getByText(/did:key:z6MkPrimary/i)).toBeInTheDocument();
 
-    // Click Approve & Sign
     const approveBtn = screen.getByRole("button", { name: /Approve & Sign/i });
     await act(async () => {
       fireEvent.click(approveBtn);
@@ -173,6 +173,8 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
         challenge: "challenge-to-switch-identity",
         approved: true,
         profileId: "primary",
+        connId: 7,
+        reqId: "req-sign-01",
       });
     });
   });
@@ -193,6 +195,7 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
         JSON.stringify({
           __type__: "sign_event",
           event: mockEvent,
+          origin: "https://wun.iyou.me",
         }),
       );
     });
@@ -200,7 +203,6 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
     expect(screen.getByText("Nostr Event Signing Request")).toBeInTheDocument();
 
     const select = screen.getByLabelText(/Signing Persona/i) as HTMLSelectElement;
-    // Switch to Level 1
     await act(async () => {
       fireEvent.change(select, { target: { value: "primary" } });
     });
@@ -243,8 +245,6 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
       );
     });
 
-    expect(screen.getByText("Nostr Event Signing Request")).toBeInTheDocument();
-
     const approveBtn = screen.getByRole("button", { name: /Approve & Sign/i });
     await act(async () => {
       fireEvent.click(approveBtn);
@@ -261,7 +261,7 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
     });
   });
 
-  it("handles Deny action properly", async () => {
+  it("handles Deny action properly and forwards connId/reqId", async () => {
     await act(async () => {
       render(<WsSignPopup />);
     });
@@ -271,6 +271,8 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
         JSON.stringify({
           __type__: "sign",
           challenge: "challenge-to-deny",
+          conn_id: 11,
+          req_id: "deny-req-1",
         }),
       );
     });
@@ -286,6 +288,8 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
         challenge: "challenge-to-deny",
         approved: false,
         profileId: "burner_alpha",
+        connId: 11,
+        reqId: "deny-req-1",
       });
     });
   });
@@ -326,325 +330,243 @@ describe("WsSignPopup - Persona Selection in Signing Modal", () => {
         challenge: "ephemeral-challenge-xyz",
         approved: true,
         profileId: "burner_ephemeral_test_99",
+        connId: null,
+        reqId: null,
       });
     });
   });
 
-  describe("Lock Suppression and Session Grace Period Gate", () => {
-    it("does not render modal when isAppLocked is true and stashes pending request", async () => {
+  it("displays Explicit Confirmation Required banner for governance ballots (OMNI_SIGN_REQUEST) and submits via submit_ws_omni_sign_response", async () => {
+    await act(async () => {
+      render(<WsSignPopup />);
+    });
+
+    const ballotPayload = { poll_id: "prop-42", option_id: "yes", timestamp: 1750000000 };
+    await act(async () => {
+      channelCallback?.(
+        JSON.stringify({
+          __type__: "OMNI_SIGN_REQUEST",
+          protocol: "POLY_V2",
+          payload: ballotPayload,
+          origin: "https://poly.iyou.me",
+          conn_id: 99,
+          req_id: "ballot-1",
+          confirmation_reason: "governance_vote",
+        }),
+      );
+    });
+
+    expect(screen.getByText("Governance Ballot Signing Request")).toBeInTheDocument();
+    expect(screen.getByTestId("explicit-confirmation-banner")).toHaveTextContent(
+      /Explicit Confirmation Required — Governance Vote/i,
+    );
+
+    const confirmBtn = screen.getByRole("button", { name: /Confirm & Sign Vote/i });
+    await act(async () => {
+      fireEvent.click(confirmBtn);
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("submit_ws_omni_sign_response", {
+        protocol: "POLY_V2",
+        payloadJson: JSON.stringify(ballotPayload),
+        approved: true,
+        profileId: "burner_alpha",
+        connId: 99,
+        reqId: "ballot-1",
+      });
+    });
+  });
+
+  it("displays Explicit Confirmation Required banner for non-iyou.me origins and never auto-signs in React", async () => {
+    await act(async () => {
+      render(<WsSignPopup isAppLocked={false} />);
+    });
+
+    await act(async () => {
+      channelCallback?.(
+        JSON.stringify({
+          __type__: "sign_event",
+          event: { kind: 1, content: "From localhost dev app", tags: [] },
+          origin: "http://localhost:5173",
+          confirmation_reason: "untrusted_origin",
+          conn_id: 5,
+          req_id: "local-1",
+        }),
+      );
+    });
+
+    // Must render modal (no client-side auto-sign)
+    expect(screen.getByText("Nostr Event Signing Request")).toBeInTheDocument();
+    expect(screen.getByTestId("requesting-origin-badge")).toHaveTextContent("http://localhost:5173");
+    expect(screen.getByTestId("requesting-origin-badge")).toHaveTextContent("Non-iyou.me Origin");
+    expect(screen.getByTestId("explicit-confirmation-banner")).toHaveTextContent(
+      /Explicit Confirmation Required — Non-iyou\.me Origin/i,
+    );
+    expect(mockInvoke).not.toHaveBeenCalledWith("submit_ws_event_response", expect.anything());
+  });
+
+  it("routes OFFLINE_CHALLENGE_VERIFY manual confirmation through submit_ws_offline_challenge_response", async () => {
+    await act(async () => {
+      render(<WsSignPopup />);
+    });
+
+    await act(async () => {
+      channelCallback?.(
+        JSON.stringify({
+          __type__: "OFFLINE_CHALLENGE_VERIFY",
+          challenge: "offline_nonce_1234567890abcdef",
+          audience: "iyou-wun-satellite-client",
+          origin: "https://wun.iyou.me",
+          conn_id: 12,
+          req_id: "off-1",
+          confirmation_reason: "grace_disabled",
+        }),
+      );
+    });
+
+    expect(screen.getByText("Offline Enclave Assertion Request")).toBeInTheDocument();
+    const approveBtn = screen.getByRole("button", { name: /Approve & Sign/i });
+    await act(async () => {
+      fireEvent.click(approveBtn);
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("submit_ws_offline_challenge_response", {
+        challenge: "offline_nonce_1234567890abcdef",
+        audience: "iyou-wun-satellite-client",
+        approved: true,
+        profileId: "burner_alpha",
+        connId: 12,
+        reqId: "off-1",
+      });
+    });
+  });
+
+  it("forwards connId and reqId for sign_credential and POLY_CREDENTIAL_REQUEST", async () => {
+    await act(async () => {
+      render(<WsSignPopup />);
+    });
+
+    await act(async () => {
+      channelCallback?.(
+        JSON.stringify({
+          __type__: "POLY_CREDENTIAL_REQUEST",
+          required_credential_type: "VerifiedMember",
+          challenge: "vc-chal-123",
+          origin: "https://poly.iyou.me",
+          conn_id: 33,
+          req_id: "vc-req-33",
+          confirmation_reason: "credential_presentation",
+        }),
+      );
+    });
+
+    expect(screen.getByTestId("explicit-confirmation-banner")).toHaveTextContent(
+      /Explicit Confirmation Required — Credential Action/i,
+    );
+
+    const shareBtn = screen.getByRole("button", { name: /Share Asset/i });
+    await act(async () => {
+      fireEvent.click(shareBtn);
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("submit_ws_credential_presentation", {
+        credentialType: "VerifiedMember",
+        challenge: "vc-chal-123",
+        approved: true,
+        profileId: "burner_alpha",
+        connId: 33,
+        reqId: "vc-req-33",
+      });
+    });
+  });
+
+  describe("Lock Suppression & Origin/Notice Predicates", () => {
+    it("does not render modal when isAppLocked is true and reveals queued request for manual review on unlock", async () => {
       const { rerender } = render(<WsSignPopup isAppLocked={true} />);
 
-      // Send signing request while locked
       await act(async () => {
         channelCallback?.(
           JSON.stringify({
             __type__: "sign",
             challenge: "auth-challenge-while-locked",
+            origin: "https://wun.iyou.me",
           }),
         );
       });
 
-      // Modal must NOT be in DOM
       expect(screen.queryByText("Signature Request")).not.toBeInTheDocument();
 
-      // Unlock enclave (isAppLocked becomes false, grace period = 0)
       await act(async () => {
-        rerender(<WsSignPopup isAppLocked={false} authSessionValidUntil={0} />);
+        rerender(<WsSignPopup isAppLocked={false} />);
       });
 
-      // Now the pending request is revealed cleanly
       await waitFor(() => {
         expect(screen.getByText("Signature Request")).toBeInTheDocument();
         expect(screen.getByText("auth-challenge-while-locked")).toBeInTheDocument();
       });
+      expect(mockInvoke).not.toHaveBeenCalledWith("submit_ws_response", expect.anything());
     });
 
-    it("auto-signs standard kind: 1 note when session grace period is active", async () => {
-      const futureSessionTime = Date.now() + 3600 * 1000;
-      render(<WsSignPopup isAppLocked={false} authSessionValidUntil={futureSessionTime} />);
-
-      const noteEvent = {
-        kind: 1,
-        content: "Hello micro-post without popup fatigue!",
-        tags: [],
-      };
-
-      await act(async () => {
-        channelCallback?.(
-          JSON.stringify({
-            __type__: "sign_event",
-            event: noteEvent,
-          }),
-        );
-      });
-
-      // Does not block on modal DOM
-      expect(screen.queryByText("Nostr Event Signing Request")).not.toBeInTheDocument();
-
-      // Directly submits approval
-      await waitFor(() => {
-        expect(mockInvoke).toHaveBeenCalledWith("submit_ws_event_response", {
-          eventJson: JSON.stringify(noteEvent),
-          approved: true,
-          profileId: "burner_alpha",
-          connId: null,
-          reqId: null,
-        });
-      });
+    it("validates trusted first-party https://*.iyou.me origins strictly", () => {
+      expect(isTrustedFirstPartyOrigin("https://iyou.me")).toBe(true);
+      expect(isTrustedFirstPartyOrigin("https://wun.iyou.me")).toBe(true);
+      expect(isTrustedFirstPartyOrigin("https://sub.poly.iyou.me")).toBe(true);
+      expect(isTrustedFirstPartyOrigin("http://wun.iyou.me")).toBe(false);
+      expect(isTrustedFirstPartyOrigin("http://localhost:5173")).toBe(false);
+      expect(isTrustedFirstPartyOrigin("https://127.0.0.1:9001")).toBe(false);
+      expect(isTrustedFirstPartyOrigin("https://custom.partner.org")).toBe(false);
+      expect(isTrustedFirstPartyOrigin("https://evil-iyou.me")).toBe(false);
+      expect(isTrustedFirstPartyOrigin(null)).toBe(false);
     });
 
-    it("auto-signs standard OIDC login challenge when session grace period is active", async () => {
-      const futureSessionTime = Date.now() + 3600 * 1000;
-      render(<WsSignPopup isAppLocked={false} authSessionValidUntil={futureSessionTime} />);
-
-      await act(async () => {
-        channelCallback?.(
-          JSON.stringify({
-            __type__: "sign",
-            challenge: "https://idp.iyou.me/auth?challenge=oauth_state_12345",
-          }),
-        );
-      });
-
-      // Modal is bypassed
-      expect(screen.queryByText("Signature Request")).not.toBeInTheDocument();
-
-      await waitFor(() => {
-        expect(mockInvoke).toHaveBeenCalledWith("submit_ws_response", {
-          id: "",
-          challenge: "https://idp.iyou.me/auth?challenge=oauth_state_12345",
-          approved: true,
-          profileId: "burner_alpha",
-        });
-      });
-    });
-
-    it("ignores grace period and forces modal review for high-risk operations", async () => {
-      const futureSessionTime = Date.now() + 3600 * 1000;
-      render(<WsSignPopup isAppLocked={false} authSessionValidUntil={futureSessionTime} />);
-
-      await act(async () => {
-        channelCallback?.(
-          JSON.stringify({
-            __type__: "sign",
-            challenge: "high-risk-reveal-master-seed-challenge",
-          }),
-        );
-      });
-
-      // High-risk must ignore grace timer and display modal!
-      await waitFor(() => {
-        expect(screen.getByText("Signature Request")).toBeInTheDocument();
-        expect(screen.getByText("high-risk-reveal-master-seed-challenge")).toBeInTheDocument();
-      });
-    });
-
-    it("does not auto-sign pending request upon unlock even when grace period is active, forcing manual review", async () => {
-      const futureSessionTime = Date.now() + 3600 * 1000;
-      const { rerender } = render(<WsSignPopup isAppLocked={true} authSessionValidUntil={0} />);
-
-      const noteEvent = {
-        kind: 1,
-        content: "Queued note while locked",
-        tags: [],
-      };
-
-      // Arrives while locked
-      await act(async () => {
-        channelCallback?.(
-          JSON.stringify({
-            __type__: "sign_event",
-            event: noteEvent,
-          }),
-        );
-      });
-
-      expect(screen.queryByText("Nostr Event Signing Request")).not.toBeInTheDocument();
-
-      // Unlock with active grace period recorded
-      await act(async () => {
-        rerender(<WsSignPopup isAppLocked={false} authSessionValidUntil={futureSessionTime} />);
-      });
-
-      // Must NOT auto-approve: modal must appear with Approve/Deny buttons!
-      await waitFor(() => {
-        expect(screen.getByText("Nostr Event Signing Request")).toBeInTheDocument();
-        expect(screen.getByRole("button", { name: /Approve & Sign/i })).toBeInTheDocument();
-        expect(screen.getByRole("button", { name: /Deny/i })).toBeInTheDocument();
-      });
-      expect(mockInvoke).not.toHaveBeenCalledWith("submit_ws_event_response", expect.anything());
-
-      // User manually approves
-      const approveBtn = screen.getByRole("button", { name: /Approve & Sign/i });
-      await act(async () => {
-        fireEvent.click(approveBtn);
-      });
-
-      await waitFor(() => {
-        expect(mockInvoke).toHaveBeenCalledWith("submit_ws_event_response", {
-          eventJson: JSON.stringify(noteEvent),
-          approved: true,
-          profileId: "burner_alpha",
-          connId: null,
-          reqId: null,
-        });
-        expect(screen.queryByText("Nostr Event Signing Request")).not.toBeInTheDocument();
-      });
-
-      // Subsequent incoming request while unlocked with active grace period auto-signs normally
-      mockInvoke.mockClear();
-      const subsequentEvent = {
-        kind: 1,
-        content: "Subsequent note while unlocked",
-        tags: [],
-      };
-
-      await act(async () => {
-        channelCallback?.(
-          JSON.stringify({
-            __type__: "sign_event",
-            event: subsequentEvent,
-          }),
-        );
-      });
-
-      await waitFor(() => {
-        expect(mockInvoke).toHaveBeenCalledWith("submit_ws_event_response", {
-          eventJson: JSON.stringify(subsequentEvent),
-          approved: true,
-          profileId: "burner_alpha",
-          connId: null,
-          reqId: null,
-        });
-      });
-      expect(screen.queryByText("Nostr Event Signing Request")).not.toBeInTheDocument();
-    });
-  });
-
-  describe("isEligibleForGraceAutoSign Predicate Evaluation", () => {
-    const publicProfile: Profile = {
-      profile_id: "primary",
-      profile_name: "Public Persona",
-      derivation_index: 1,
-      did: "did:key:z6MkPrimary11111111111111111111111111",
-      level: 1,
-      is_system_reserved: false,
-    };
-
-    const anchorProfile: Profile = {
-      profile_id: "anchor",
-      profile_name: "Anchor Persona",
-      derivation_index: 0,
-      did: "did:key:z6MkAnchor00000000000000000000000000",
-      level: 0,
-      is_system_reserved: true,
-    };
-
-    it("permits standard Nostr kind: 1 notes for public persona", () => {
+    it("produces explicit confirmation notices for high-risk kinds, credentials, governance votes, and external origins", () => {
       expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign_event", event: { kind: 1, content: "hello" } },
-          publicProfile,
-        ),
-      ).toBe(true);
-    });
-
-    it("rejects requests flagged with wasQueued: true", () => {
+        getExplicitConfirmationNotice({
+          type: "OMNI_SIGN_REQUEST",
+          protocol: "POLY_V2",
+          payload: {},
+          origin: "https://poly.iyou.me",
+        })?.title,
+      ).toMatch(/Governance Vote/i);
       expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign_event", event: { kind: 1, content: "hello" }, wasQueued: true },
-          publicProfile,
-        ),
-      ).toBe(false);
+        getExplicitConfirmationNotice({
+          type: "sign_event",
+          event: { kind: 1112, content: "ballot" },
+          origin: "https://poly.iyou.me",
+        })?.title,
+      ).toMatch(/Governance Vote/i);
       expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign", challenge: "random-nonce-12345", wasQueued: true },
-          publicProfile,
-        ),
-      ).toBe(false);
-    });
-
-    it("rejects non-kind-1 Nostr events (e.g. kind 0, 3, 1063)", () => {
+        getExplicitConfirmationNotice({
+          type: "sign_event",
+          event: { kind: 0, content: "{}" },
+          origin: "https://wun.iyou.me",
+        })?.title,
+      ).toMatch(/High-Risk Nostr Event/i);
       expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign_event", event: { kind: 0, content: "{}" } },
-          publicProfile,
-        ),
-      ).toBe(false);
+        getExplicitConfirmationNotice({
+          type: "sign_credential",
+          credential: {},
+          holder_did: "did:key:123",
+          origin: "https://iyou.me",
+        })?.title,
+      ).toMatch(/Credential Action/i);
       expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign_event", event: { kind: 1063, content: "file" } },
-          publicProfile,
-        ),
-      ).toBe(false);
-    });
-
-    it("permits standard OIDC challenges for public persona", () => {
+        getExplicitConfirmationNotice({
+          type: "sign",
+          challenge: "normal-nonce",
+          origin: "http://localhost:3000",
+        })?.title,
+      ).toMatch(/Non-iyou\.me Origin/i);
       expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign", challenge: "random-nonce-12345" },
-          publicProfile,
-        ),
-      ).toBe(true);
-    });
-
-    it("rejects high risk challenges mentioning seed, export, rotate", () => {
-      expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign", challenge: "reveal master seed" },
-          publicProfile,
-        ),
-      ).toBe(false);
-      expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign", challenge: "export root seed" },
-          publicProfile,
-        ),
-      ).toBe(false);
-      expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign", challenge: "rotate keys" },
-          publicProfile,
-        ),
-      ).toBe(false);
-    });
-
-    it("strictly rejects any signing request targeting Level 0 Anchor", () => {
-      expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign_event", event: { kind: 1, content: "hello" } },
-          anchorProfile,
-        ),
-      ).toBe(false);
-      expect(
-        isEligibleForGraceAutoSign(
-          { type: "sign", challenge: "random-nonce-12345" },
-          anchorProfile,
-        ),
-      ).toBe(false);
-    });
-
-    it("rejects credentials and credential presentations", () => {
-      expect(
-        isEligibleForGraceAutoSign(
-          {
-            type: "sign_credential",
-            credential: {},
-            holder_did: "did:key:123",
-          },
-          publicProfile,
-        ),
-      ).toBe(false);
-      expect(
-        isEligibleForGraceAutoSign(
-          {
-            type: "POLY_CREDENTIAL_REQUEST",
-            required_credential_type: "Passport",
-            challenge: "123",
-          },
-          publicProfile,
-        ),
-      ).toBe(false);
+        getExplicitConfirmationNotice({
+          type: "sign",
+          challenge: "normal-nonce",
+          origin: "https://wun.iyou.me",
+        }),
+      ).toBeNull();
     });
   });
 });

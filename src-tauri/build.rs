@@ -19,6 +19,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         println!("cargo:rustc-link-lib=framework=LocalAuthentication");
+        println!("cargo:rustc-link-lib=framework=AppKit");
         cc::Build::new()
             .file("src/biometrics_macos.m")
             .compile("biometrics_macos");

@@ -35,9 +35,17 @@ export const INACTIVITY_TIMEOUT_OPTIONS = [
 export const SIGNING_GRACE_PERIOD_OPTIONS = [
   { value: 0, label: "Always Prompt (off)" },
   { value: 15, label: "15 minutes" },
-  { value: 60, label: "1 hour" },
-  { value: 240, label: "4 hours" },
+  { value: 30, label: "30 minutes" },
+  { value: 60, label: "60 minutes" },
 ] as const;
+
+/** Clamp any grace window value into the supported {0, 15, 30, 60} set (legacy 240 -> 60). */
+export function clampSigningGraceMinutes(minutes?: number | null): 0 | 15 | 30 | 60 {
+  if (!minutes || minutes <= 0) return 0;
+  if (minutes <= 15) return 15;
+  if (minutes <= 30) return 30;
+  return 60;
+}
 
 export async function loadUserPreferences(): Promise<UserPreferences> {
   try {
@@ -48,8 +56,18 @@ export async function loadUserPreferences(): Promise<UserPreferences> {
   }
 }
 
-export async function saveUserPreferences(prefs: UserPreferences): Promise<void> {
-  await invoke("save_user_preferences", { preferences: prefs });
+export async function saveUserPreferences(
+  prefs: UserPreferences,
+  freshCredential?: string | null,
+): Promise<void> {
+  if (freshCredential) {
+    await invoke("save_user_preferences", {
+      preferences: prefs,
+      freshCredential,
+    });
+  } else {
+    await invoke("save_user_preferences", { preferences: prefs });
+  }
 }
 
 /** SHA-256 hex digest of a UTF-8 string, via the platform Web Crypto API. */

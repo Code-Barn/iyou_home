@@ -23,6 +23,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type { Profile, UpdateMetadata, UpdatePolicy, UpdatePreferences, UserPreferences } from "../lib/types";
 import { DEFAULT_USER_PREFERENCES } from "../lib/types";
 import {
+  clampSigningGraceMinutes,
   INACTIVITY_TIMEOUT_OPTIONS,
   isValidAppLockPin,
   loadUserPreferences,
@@ -529,15 +530,16 @@ export default function KeysManager({
   };
 
   const handleChangeGracePeriod = async (minutes: number) => {
+    const clamped = clampSigningGraceMinutes(minutes);
     const current = appPrefs || DEFAULT_USER_PREFERENCES;
     const updated: UserPreferences = {
       ...current,
-      signing_grace_period_minutes: minutes,
+      signing_grace_period_minutes: clamped,
     };
     try {
       await saveUserPreferences(updated);
       try {
-        localStorage.setItem("iyou_home_signing_grace_period", String(minutes));
+        localStorage.setItem("iyou_home_signing_grace_period", String(clamped));
       } catch {}
       setAppPrefs(updated);
       onLockSettingsChange?.(updated);
@@ -1161,30 +1163,6 @@ export default function KeysManager({
                 />
               </div>
 
-              {/* Grace Period Segmented Pill */}
-              <div style={{ marginTop: "0.5rem" }}>
-                <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "inline-flex", alignItems: "center", marginBottom: "0.4rem" }}>
-                  Signing Grace Window:
-                  <InfoTooltip
-                    label="Signing Grace Window"
-                    align="left"
-                    content="Controls how long your enclave stays authorized for Port 9001 satellite signing requests after unlock. Choose Always Prompt for per-request verification, or a timed window (15 min, 1 hour, 4 hours)."
-                  />
-                </label>
-                <EnclaveSegmentedPill
-                  ariaLabel="Signing session grace window pill"
-                  options={[
-                    { value: 0, label: "Always Prompt" },
-                    { value: 15, label: "15 min" },
-                    { value: 60, label: "1 hour" },
-                    { value: 240, label: "4 hours" },
-                  ]}
-                  value={appPrefs.signing_grace_period_minutes ?? 0}
-                  onChange={(v) => handleChangeGracePeriod(Number(v))}
-                  size="sm"
-                />
-              </div>
-
               <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginTop: "0.25rem", flexWrap: "wrap" }}>
                 {appPrefs.app_lock_prf_hash ? (
                   <>
@@ -1231,6 +1209,40 @@ export default function KeysManager({
               </div>
             </div>
           )}
+
+          {/* Signing Grace Window (opt-in, in-memory, Rust-enforced) */}
+          <div style={{ marginTop: "0.9rem", paddingTop: "0.75rem", borderTop: "1px solid var(--border-card)" }}>
+            <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "inline-flex", alignItems: "center", marginBottom: "0.4rem" }}>
+              Signing Grace Window:
+              <InfoTooltip
+                label="Signing Grace Window"
+                align="left"
+                content="Opt-in in-memory grace window after enclave unlock. Auto-approves only routine requests from trusted https://*.iyou.me origins. High-risk actions (governance votes, credentials, backups, key exports, non-iyou.me origins) always require explicit confirmation. Cleared immediately on lock, sleep, or exit."
+              />
+            </label>
+            <EnclaveSegmentedPill
+              ariaLabel="Signing session grace window pill"
+              options={[
+                { value: 0, label: "Always Prompt" },
+                { value: 15, label: "15m" },
+                { value: 30, label: "30m" },
+                { value: 60, label: "60m" },
+              ]}
+              value={clampSigningGraceMinutes(appPrefs?.signing_grace_period_minutes)}
+              onChange={(v) => handleChangeGracePeriod(Number(v))}
+              size="sm"
+            />
+            <p
+              data-testid="grace-window-helper-text"
+              className="muted"
+              style={{ fontSize: "0.76rem", margin: "0.45rem 0 0 0", lineHeight: 1.45 }}
+            >
+              Auto-sign applies only to routine requests from trusted{" "}
+              <code>https://*.iyou.me</code> origins after unlock and clears automatically on
+              lock, sleep, or exit. Governance votes, credentials, and other origins always
+              require explicit confirmation.
+            </p>
+          </div>
 
           {/* Simple Mode Toggle & Workstation Appearance */}
           <div style={{ marginTop: "1rem", paddingTop: "0.75rem", borderTop: "1px solid var(--border-card)" }}>

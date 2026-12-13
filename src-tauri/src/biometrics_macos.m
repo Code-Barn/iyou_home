@@ -17,6 +17,7 @@
 
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -144,4 +145,30 @@ int verify_biometric_auth_macos(const char* reason_str, char** error_out, int* e
         }
         return -1;
     }
+}
+
+typedef void (*sleep_callback_t)(void);
+
+void register_macos_sleep_observer(sleep_callback_t callback) {
+    if (callback == NULL) {
+        return;
+    }
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSNotificationCenter *workspaceCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
+        NSArray<NSNotificationName> *notifications = @[
+            NSWorkspaceWillSleepNotification,
+            NSWorkspaceScreensDidSleepNotification,
+            NSWorkspaceSessionDidResignActiveNotification
+        ];
+        for (NSNotificationName name in notifications) {
+            [workspaceCenter addObserverForName:name
+                                         object:nil
+                                          queue:nil
+                                     usingBlock:^(NSNotification * _Nonnull note) {
+                (void)note;
+                callback();
+            }];
+        }
+    });
 }

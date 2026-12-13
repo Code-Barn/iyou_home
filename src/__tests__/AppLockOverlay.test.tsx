@@ -140,7 +140,6 @@ describe("AppLockOverlay lock modes, native biometrics & Master Seed recovery", 
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("enclave_unlock", {
         credential: pin,
-        biometricVerified: true,
       });
       expect(onUnlock).toHaveBeenCalledTimes(1);
     });

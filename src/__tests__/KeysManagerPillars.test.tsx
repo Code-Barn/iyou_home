@@ -337,20 +337,31 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
       expect(await screen.findByTestId("revoke-success-msg")).toBeInTheDocument();
     });
 
-    it("renders signing grace window segmented pill without duplicate dropdown in Pillar 2", async () => {
-      const lockedPrefs: UserPreferences = {
+    it("renders signing grace window segmented pill (0 | 15m | 30m | 60m) with helper copy and clamps legacy 240m", async () => {
+      const legacyPrefs: UserPreferences = {
         ...defaultPrefs,
-        app_lock_enabled: true,
-        app_lock_pin_hash: PIN_123456_HASH,
+        app_lock_enabled: false,
+        signing_grace_period_minutes: 240,
       };
 
-      render(<KeysManager prefs={lockedPrefs} />);
+      render(<KeysManager prefs={legacyPrefs} />);
 
       const pillar2 = await screen.findByTestId("pillar-enclave-security");
       fireEvent.click(pillar2);
 
-      // Verify canonical segmented pill exists
-      expect(await screen.findByLabelText(/Signing session grace window pill/i)).toBeInTheDocument();
+      // Verify canonical segmented pill exists even when app_lock_enabled is false
+      const pill = await screen.findByLabelText(/Signing session grace window pill/i);
+      expect(pill).toBeInTheDocument();
+      expect(pill).toHaveTextContent("Always Prompt");
+      expect(pill).toHaveTextContent("15m");
+      expect(pill).toHaveTextContent("30m");
+      expect(pill).toHaveTextContent("60m");
+      expect(pill).not.toHaveTextContent("4 hours");
+
+      // Helper copy explains https://*.iyou.me scoping and lock/sleep/exit clearing
+      expect(screen.getByTestId("grace-window-helper-text")).toHaveTextContent(
+        /https:\/\/\*\.iyou\.me/i,
+      );
 
       // Verify redundant select dropdown does NOT exist
       expect(screen.queryByLabelText(/^Signing session grace period$/i)).not.toBeInTheDocument();

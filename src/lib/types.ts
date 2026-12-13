@@ -184,7 +184,7 @@ export interface UserPreferences {
   app_lock_enabled: boolean;
   /** Inactivity auto-lock timeout in minutes (5, 15, 60, or 0 = never). */
   inactivity_timeout_minutes: number;
-  /** Signing session grace period in minutes (0 = Always Prompt, 15, 60, 240). */
+  /** Signing session grace period in minutes (0 = Always Prompt, 15, 30, 60). */
   signing_grace_period_minutes?: number;
   /** SHA-256 of the local 6-digit PIN (never the PIN itself). */
   app_lock_pin_hash?: string | null;
@@ -217,6 +217,8 @@ export interface EnclaveStatusPayload {
   lock_mode: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase";
   grace_window_minutes: number;
   grace_remaining_secs: number;
+  grace_expires_at_unix?: number;
+  auto_sign_count?: number;
 }
 
 /** RFC-004 three-tier minor framework (mirror of Rust `compliance::AgeTier`). */

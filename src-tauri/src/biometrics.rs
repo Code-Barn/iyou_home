@@ -25,11 +25,13 @@ extern "C" {
     fn free_biometric_error_string(ptr: *mut std::os::raw::c_char);
 }
 
-/// Native Biometric / Touch ID verification for application lock and authentication.
-/// On macOS, directly invokes LocalAuthentication `evaluatePolicy` for native Touch ID UI.
-/// On other platforms, returns `Ok(true)` as fallback.
-#[tauri::command]
-pub async fn verify_biometric_auth(reason: String) -> Result<bool, String> {
+/// Run native OS biometric authentication directly inside Rust.
+///
+/// On macOS, invokes LocalAuthentication `evaluatePolicy` for native Touch ID /
+/// macOS login password failover.
+/// On non-macOS platforms, fails closed with `ERR_BIOMETRIC_UNAVAILABLE` rather
+/// than returning `Ok(true)`.
+pub async fn run_native_biometric_auth(reason: String) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::{CStr, CString};
@@ -77,6 +79,22 @@ pub async fn verify_biometric_auth(reason: String) -> Result<bool, String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = reason;
-        Ok(true)
+        Err("ERR_BIOMETRIC_UNAVAILABLE: Native biometric authentication is unavailable on this platform".to_string())
     }
+}
+
+/// Native Biometric / Touch ID verification command for application lock and
+/// two-step 2FA flows. On success, stamps a short-lived, single-use Rust-only
+/// biometric proof inside `ServiceState` so subsequent `enclave_unlock` /
+/// `verify_fresh_credentials` calls never rely on a frontend-supplied boolean.
+#[tauri::command]
+pub async fn verify_biometric_auth(
+    reason: String,
+    state: tauri::State<'_, crate::ServiceState>,
+) -> Result<bool, String> {
+    let ok = run_native_biometric_auth(reason).await?;
+    if ok {
+        state.record_biometric_proof();
+    }
+    Ok(ok)
 }

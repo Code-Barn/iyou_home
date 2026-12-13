@@ -477,13 +477,14 @@ Origin forbidden"
     }
 }
 
-/// Validate the WebSocket upgrade `Origin` header before completing the 101 handshake.
+/// Validate the WebSocket upgrade `Origin` header before completing the 101 handshake,
+/// returning both the upgraded `WsResponse` and the verified `Origin` string.
 /// Rejects missing or non-allowlisted origins with HTTP `403 Forbidden`.
-pub fn validate_ws_upgrade_origin(
+pub fn validate_ws_upgrade_origin_capturing(
     req: &WsRequest,
     mut res: WsResponse,
     custom_origin: Option<&str>,
-) -> Result<WsResponse, WsErrorResponse> {
+) -> Result<(WsResponse, String), WsErrorResponse> {
     let origin_header = req
         .headers()
         .get("Origin")
@@ -491,7 +492,7 @@ pub fn validate_ws_upgrade_origin(
         .map(str::trim);
 
     let allowed_origin = match origin_header {
-        Some(o) if is_allowed_origin_with_custom(o, custom_origin) => o,
+        Some(o) if is_allowed_origin_with_custom(o, custom_origin) => o.to_string(),
         _ => {
             let mut err_res = WsErrorResponse::new(Some("Origin forbidden".to_string()));
             *err_res.status_mut() = WsStatusCode::FORBIDDEN;
@@ -499,7 +500,7 @@ pub fn validate_ws_upgrade_origin(
         }
     };
 
-    if let Ok(val) = WsHeaderValue::from_str(allowed_origin) {
+    if let Ok(val) = WsHeaderValue::from_str(&allowed_origin) {
         res.headers_mut().insert("Access-Control-Allow-Origin", val);
     }
     res.headers_mut()
@@ -516,7 +517,17 @@ pub fn validate_ws_upgrade_origin(
         "Access-Control-Allow-Private-Network",
         WsHeaderValue::from_static("true"),
     );
-    Ok(res)
+    Ok((res, allowed_origin))
+}
+
+/// Validate the WebSocket upgrade `Origin` header before completing the 101 handshake.
+/// Rejects missing or non-allowlisted origins with HTTP `403 Forbidden`.
+pub fn validate_ws_upgrade_origin(
+    req: &WsRequest,
+    res: WsResponse,
+    custom_origin: Option<&str>,
+) -> Result<WsResponse, WsErrorResponse> {
+    validate_ws_upgrade_origin_capturing(req, res, custom_origin).map(|(r, _)| r)
 }
 
 fn extract_header(http_request: &str, header_name: &str) -> Option<String> {
@@ -532,15 +543,93 @@ fn extract_header(http_request: &str, header_name: &str) -> Option<String> {
     None
 }
 
-/// Remove a disconnected connection from the client_senders map, and only
-/// clear response_sender if there are no remaining live connections.
+/// Remove a disconnected connection from the client_senders and client_origins
+/// maps, and only clear response_sender if there are no remaining live connections.
 pub fn unregister_client(ws_state: &WsState, conn_id: u64) {
     let mut clients = ws_state.client_senders.lock().unwrap();
     clients.remove(&conn_id);
+    ws_state.client_origins.lock().unwrap().remove(&conn_id);
     if clients.is_empty() {
         *ws_state.response_sender.lock().unwrap() = None;
     } else if let Some(last_sender) = clients.values().next() {
         *ws_state.response_sender.lock().unwrap() = Some(last_sender.clone());
+    }
+}
+
+fn evaluate_connection_policy(
+    app: &AppHandle,
+    conn_id: u64,
+    target_profile: &crate::vault::Profile,
+    request: &crate::grace::SigningRequestKind<'_>,
+) -> crate::grace::PolicyDecision {
+    let locked = crate::enclave_is_locked(app);
+    let prefs = crate::load_preferences(app);
+    let grace_remaining = app
+        .try_state::<crate::ServiceState>()
+        .and_then(|s| crate::grace::active_grace_remaining_secs(&s.grace_session));
+    let verified_origin = app
+        .try_state::<WsState>()
+        .and_then(|ws| ws.client_origins.lock().ok().and_then(|m| m.get(&conn_id).cloned()));
+
+    crate::grace::evaluate_signing_policy(
+        locked,
+        prefs.signing_grace_period_minutes,
+        grace_remaining,
+        verified_origin.as_deref(),
+        target_profile,
+        request,
+    )
+}
+
+fn emit_auto_signed_event(
+    app: &AppHandle,
+    origin: &str,
+    action: &str,
+    profile_id: &str,
+    did: &str,
+) {
+    let (auto_sign_count, grace_remaining_secs) = app
+        .try_state::<crate::ServiceState>()
+        .and_then(|s| crate::grace::record_grace_auto_sign(&s.grace_session))
+        .unwrap_or((0, 0));
+    let _ = app.emit(
+        "enclave://auto-signed",
+        serde_json::json!({
+            "origin": origin,
+            "action": action,
+            "profile_id": profile_id,
+            "did": did,
+            "auto_sign_count": auto_sign_count,
+            "grace_remaining_secs": grace_remaining_secs,
+        }),
+    );
+    crate::emit_enclave_status_changed(app);
+}
+
+fn extract_req_id(json: &serde_json::Value) -> Option<String> {
+    json.get("req_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| json.get("id").and_then(|v| v.as_str()))
+        .map(String::from)
+}
+
+fn resolve_bridge_signing_profile(
+    vault: &crate::vault::VaultStore,
+    profile_id: &str,
+) -> Result<crate::vault::Profile, String> {
+    if !profile_id.is_empty() {
+        vault
+            .get_profile_by_id(profile_id)
+            .cloned()
+            .ok_or_else(|| format!("Profile not found: '{}'", profile_id))
+    } else {
+        crate::vault::get_active_profile(vault)
+            .or_else(|_| {
+                vault
+                    .public_persona()
+                    .cloned()
+                    .ok_or_else(|| "No eligible signing persona found in vault".to_string())
+            })
     }
 }
 
@@ -549,10 +638,17 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let custom_origin = crate::load_preferences(&app_handle).custom_origin;
+    let captured_origin: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let captured_origin_cb = captured_origin.clone();
     let cors_callback = move |req: &WsRequest, res: WsResponse| {
         println!("DEBUG: Handshake callback triggered");
         println!("DEBUG: Request method: {:?}", req.method());
-        validate_ws_upgrade_origin(req, res, custom_origin.as_deref())
+        let (ws_res, verified_origin) =
+            validate_ws_upgrade_origin_capturing(req, res, custom_origin.as_deref())?;
+        if let Ok(mut slot) = captured_origin_cb.lock() {
+            *slot = Some(verified_origin);
+        }
+        Ok(ws_res)
     };
 
     let ws_stream = match accept_hdr_async(stream, cors_callback).await {
@@ -565,6 +661,12 @@ where
             return;
         }
     };
+
+    let conn_origin = captured_origin
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default();
 
     let (response_tx, response_rx) = mpsc::unbounded_channel::<Message>();
 
@@ -580,6 +682,11 @@ where
             .lock()
             .unwrap()
             .insert(conn_id, response_tx.clone());
+        ws_state
+            .client_origins
+            .lock()
+            .unwrap()
+            .insert(conn_id, conn_origin.clone());
 
         // Register this connection in the `profile_sync` broadcast fan-out
         // registry (RFC-006 §6.3). Every open satellite tab joins here; the
@@ -616,6 +723,7 @@ where
                                 || t.contains("\"profile_sync\"")
                                 || t.contains("\"signature\"")
                                 || t.contains("\"OMNI_SIGN_RESPONSE\"")
+                                || t.contains("\"OFFLINE_CHALLENGE_RESPONSE\"")
                                 || t.contains("\"OFFLINE_ASSERTION\"")
                         }
                         _ => false,
@@ -868,16 +976,128 @@ where
                         continue;
                     }
 
+                    let req_id = extract_req_id(&json);
                     match crate::vault::load_vault(&app_handle) {
-                        Ok(vault) => match handle_sign_handle_claim(&vault, &json) {
-                            Ok(resp) => {
-                                let _ = response_tx.send(Message::Text(resp.to_string().into()));
+                        Ok(vault) => {
+                            let requested_did = json
+                                .get("did")
+                                .and_then(|v| if v.is_null() { None } else { v.as_str() })
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let requested_profile_id = json
+                                .get("profile_id")
+                                .and_then(|v| if v.is_null() { None } else { v.as_str() })
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let raw_handle = json
+                                .get("handle")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+
+                            let target_res = if !requested_did.is_empty() {
+                                vault
+                                    .profiles
+                                    .iter()
+                                    .find(|p| p.did == requested_did)
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "code": "ERR_PROFILE_NOT_FOUND",
+                                            "message": format!("ERR_PROFILE_NOT_FOUND: No persona matching DID '{}'", requested_did)
+                                        })
+                                    })
+                            } else {
+                                crate::vault::resolve_metadata_target(&vault, &requested_profile_id)
+                                    .map_err(|e| {
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "code": "ERR_PROFILE_NOT_FOUND",
+                                            "message": e
+                                        })
+                                    })
+                            };
+
+                            let target = match target_res {
+                                Ok(p) => p,
+                                Err(err_json) => {
+                                    let _ = response_tx.send(Message::Text(err_json.to_string().into()));
+                                    continue;
+                                }
+                            };
+
+                            match evaluate_connection_policy(
+                                &app_handle,
+                                conn_id,
+                                &target,
+                                &crate::grace::SigningRequestKind::SignHandleClaim,
+                            ) {
+                                crate::grace::PolicyDecision::AutoApprove => {
+                                    match handle_sign_handle_claim(&vault, &json) {
+                                        Ok(mut resp) => {
+                                            if let Some(ref rid) = req_id {
+                                                resp["req_id"] = serde_json::Value::String(rid.clone());
+                                            }
+                                            emit_auto_signed_event(
+                                                &app_handle,
+                                                &conn_origin,
+                                                "SIGN_HANDLE_CLAIM",
+                                                &target.profile_id,
+                                                &target.did,
+                                            );
+                                            let _ = response_tx
+                                                .send(Message::Text(resp.to_string().into()));
+                                        }
+                                        Err(err_json) => {
+                                            let _ = response_tx
+                                                .send(Message::Text(err_json.to_string().into()));
+                                        }
+                                    }
+                                }
+                                crate::grace::PolicyDecision::RequireExplicitConfirmation { reason } => {
+                                    // Validate handle format before prompting user.
+                                    if let Err(err_json) = handle_sign_handle_claim(&vault, &json) {
+                                        let _ = response_tx
+                                            .send(Message::Text(err_json.to_string().into()));
+                                        continue;
+                                    }
+                                    let app = app_handle.clone();
+                                    let origin_str = conn_origin.clone();
+                                    let pid = target.profile_id.clone();
+                                    let did_out = target.did.clone();
+                                    tokio::spawn(async move {
+                                        crate::focus_main_window(&app);
+                                        pipe_or_queue(
+                                            &app,
+                                            serde_json::json!({
+                                                "__type__": "SIGN_HANDLE_CLAIM",
+                                                "did": did_out,
+                                                "handle": raw_handle,
+                                                "profile_id": pid,
+                                                "conn_id": conn_id,
+                                                "req_id": req_id,
+                                                "origin": origin_str,
+                                                "confirmation_reason": reason
+                                            }),
+                                        );
+                                    });
+                                }
+                                crate::grace::PolicyDecision::Deny { code, reason } => {
+                                    let _ = response_tx.send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "code": code,
+                                            "message": reason
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ));
+                                }
                             }
-                            Err(err_json) => {
-                                let _ =
-                                    response_tx.send(Message::Text(err_json.to_string().into()));
-                            }
-                        },
+                        }
                         Err(e) => {
                             eprintln!("DEBUG: SIGN_HANDLE_CLAIM failed to load vault: {}", e);
                             let _ = response_tx.send(Message::Text(
@@ -971,6 +1191,18 @@ where
                     || json["type"] == "switch_persona"
                 {
                     println!("DEBUG: set_active_profile / SET_ACTIVE_PROFILE / switch_persona received");
+
+                    // Enclave lock gate: persona switching mutates vault state and
+                    // active signer — fail closed while locked.
+                    if crate::enclave_is_locked(&app_handle) {
+                        println!("DEBUG: Rejected set_active_profile — enclave locked");
+                        crate::focus_main_window(&app_handle);
+                        let _ = response_tx.send(Message::Text(
+                            crate::enclave_locked_error().to_string().into(),
+                        ));
+                        continue;
+                    }
+
                     let profile_id = json
                         .get("profile_id")
                         .and_then(|v| if v.is_null() { None } else { v.as_str() })
@@ -1088,13 +1320,132 @@ where
                         continue;
                     }
 
+                    let req_id = extract_req_id(&json);
+                    let req_profile_id = json
+                        .get("profile_id")
+                        .and_then(|v| if v.is_null() { None } else { v.as_str() })
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
                     match crate::vault::load_vault(&app_handle) {
                         Ok(vault) => {
-                            let resp = match handle_offline_challenge_verify(&vault, &json) {
-                                Ok(assertion) => assertion,
-                                Err(err) => err,
+                            // Pre-validate challenge, audience, and target persona air-gap.
+                            let target_profile = if req_profile_id.is_empty() {
+                                vault
+                                    .profiles
+                                    .iter()
+                                    .find(|p| p.level == 1 && p.profile_id == crate::vault::DEFAULT_PERSONA_PROFILE_ID)
+                                    .or_else(|| vault.profiles.iter().find(|p| p.level == 1 && p.derivation_index >= 1))
+                                    .or_else(|| vault.profiles.iter().find(|p| p.level == 1))
+                                    .or_else(|| vault.public_persona())
+                                    .cloned()
+                            } else {
+                                vault.get_profile_by_id(&req_profile_id).cloned()
                             };
-                            let _ = response_tx.send(Message::Text(resp.to_string().into()));
+
+                            let challenge_str = json
+                                .get("challenge")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let audience_str = json
+                                .get("audience")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+
+                            // Let handle_offline_challenge_verify reject malformed/air-gapped requests immediately.
+                            let Some(target) = target_profile else {
+                                let err = handle_offline_challenge_verify(&vault, &json)
+                                    .err()
+                                    .unwrap_or_else(|| {
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "code": "ERR_PROFILE_NOT_FOUND",
+                                            "message": "Target persona not found"
+                                        })
+                                    });
+                                let _ = response_tx.send(Message::Text(err.to_string().into()));
+                                continue;
+                            };
+
+                            if challenge_str.trim().is_empty()
+                                || challenge_str.chars().count() < 16
+                                || audience_str.trim().is_empty()
+                            {
+                                let err = handle_offline_challenge_verify(&vault, &json)
+                                    .err()
+                                    .unwrap_or_else(|| {
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "code": "ERR_INVALID_CHALLENGE",
+                                            "message": "Invalid offline challenge or audience"
+                                        })
+                                    });
+                                let _ = response_tx.send(Message::Text(err.to_string().into()));
+                                continue;
+                            }
+
+                            match evaluate_connection_policy(
+                                &app_handle,
+                                conn_id,
+                                &target,
+                                &crate::grace::SigningRequestKind::OfflineChallengeVerify {
+                                    ttl_secs: crate::grace::MAX_OFFLINE_CHALLENGE_TTL_SECS,
+                                },
+                            ) {
+                                crate::grace::PolicyDecision::AutoApprove => {
+                                    let mut resp = match handle_offline_challenge_verify(&vault, &json) {
+                                        Ok(assertion) => {
+                                            emit_auto_signed_event(
+                                                &app_handle,
+                                                &conn_origin,
+                                                "OFFLINE_CHALLENGE_VERIFY",
+                                                &target.profile_id,
+                                                &target.did,
+                                            );
+                                            assertion
+                                        }
+                                        Err(err) => err,
+                                    };
+                                    if let Some(ref rid) = req_id {
+                                        resp["req_id"] = serde_json::Value::String(rid.clone());
+                                    }
+                                    let _ = response_tx.send(Message::Text(resp.to_string().into()));
+                                }
+                                crate::grace::PolicyDecision::RequireExplicitConfirmation { reason } => {
+                                    let app = app_handle.clone();
+                                    let origin_str = conn_origin.clone();
+                                    let pid = target.profile_id.clone();
+                                    tokio::spawn(async move {
+                                        crate::focus_main_window(&app);
+                                        pipe_or_queue(
+                                            &app,
+                                            serde_json::json!({
+                                                "__type__": "OFFLINE_CHALLENGE_VERIFY",
+                                                "challenge": challenge_str,
+                                                "audience": audience_str,
+                                                "profile_id": pid,
+                                                "conn_id": conn_id,
+                                                "req_id": req_id,
+                                                "origin": origin_str,
+                                                "confirmation_reason": reason
+                                            }),
+                                        );
+                                    });
+                                }
+                                crate::grace::PolicyDecision::Deny { code, reason } => {
+                                    let _ = response_tx.send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "code": code,
+                                            "message": reason
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ));
+                                }
+                            }
                         }
                         Err(e) => {
                             let _ = response_tx.send(Message::Text(
@@ -1248,99 +1599,248 @@ where
                         .or_else(|| json["message"].as_str())
                         .unwrap()
                         .to_string();
+                    let req_id = extract_req_id(&json);
                     println!("Triggering Signature for Challenge/Data: {}", challenge);
                     println!("DEBUG: Signing with Ed25519 (OIDC/VP compliant) for profile '{}'", profile_id);
 
-                    let app_handle = app_handle.clone();
-                    tokio::spawn(async move {
-                        let app = app_handle;
+                    let decision = crate::vault::load_vault(&app_handle)
+                        .map_err(|e| e.to_string())
+                        .and_then(|v| resolve_bridge_signing_profile(&v, &profile_id))
+                        .map(|target| {
+                            let d = evaluate_connection_policy(
+                                &app_handle,
+                                conn_id,
+                                &target,
+                                &crate::grace::SigningRequestKind::SignChallenge {
+                                    challenge: &challenge,
+                                },
+                            );
+                            (target, d)
+                        });
 
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.unminimize();
-                            let _ = window.show();
-                            let _ = window.set_focus();
+                    match decision {
+                        Ok((target, crate::grace::PolicyDecision::AutoApprove)) => {
+                            let app = app_handle.clone();
+                            let tx = response_tx.clone();
+                            let origin_str = conn_origin.clone();
+                            let pid = target.profile_id.clone();
+                            tokio::spawn(async move {
+                                match crate::resolve_profile_keypair(&app, Some(pid.clone()))
+                                    .and_then(|(sk, did)| {
+                                        let vp_str = crate::sign_challenge_with_keypair(&sk, &did, &challenge)?;
+                                        let vp_val: serde_json::Value = serde_json::from_str(&vp_str)
+                                            .map_err(|e| format!("Failed to parse signed VP: {}", e))?;
+                                        Ok((did, vp_val))
+                                    }) {
+                                    Ok((did, vp_val)) => {
+                                        let mut response = serde_json::json!({
+                                            "type": "signature",
+                                            "vp": vp_val
+                                        });
+                                        if let Some(ref rid) = req_id {
+                                            response["req_id"] = serde_json::Value::String(rid.clone());
+                                        }
+                                        emit_auto_signed_event(&app, &origin_str, "sign", &pid, &did);
+                                        let _ = tx.send(Message::Text(response.to_string().into()));
+                                    }
+                                    Err(e) => {
+                                        let _ = tx.send(Message::Text(
+                                            serde_json::json!({
+                                                "type": "error",
+                                                "message": e
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ));
+                                    }
+                                }
+                            });
                         }
-
-                        pipe_or_queue(
-                            &app,
-                            serde_json::json!({
-                                "__type__": "sign",
-                                "challenge": challenge,
-                                "profile_id": profile_id
-                            }),
-                        );
-                    });
+                        Ok((_target, crate::grace::PolicyDecision::RequireExplicitConfirmation { reason })) => {
+                            let app_handle = app_handle.clone();
+                            let origin_str = conn_origin.clone();
+                            tokio::spawn(async move {
+                                crate::focus_main_window(&app_handle);
+                                pipe_or_queue(
+                                    &app_handle,
+                                    serde_json::json!({
+                                        "__type__": "sign",
+                                        "challenge": challenge,
+                                        "profile_id": profile_id,
+                                        "conn_id": conn_id,
+                                        "req_id": req_id,
+                                        "origin": origin_str,
+                                        "confirmation_reason": reason
+                                    }),
+                                );
+                            });
+                        }
+                        Ok((_target, crate::grace::PolicyDecision::Deny { code, reason })) => {
+                            let _ = response_tx.send(Message::Text(
+                                serde_json::json!({
+                                    "type": "error",
+                                    "code": code,
+                                    "message": reason
+                                })
+                                .to_string()
+                                .into(),
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = response_tx.send(Message::Text(
+                                serde_json::json!({
+                                    "type": "error",
+                                    "message": e
+                                })
+                                .to_string()
+                                .into(),
+                            ));
+                        }
+                    }
                 } else if json["type"] == "sign_event" || json["action"] == "sign_event" {
                     if json["event"].is_object() {
-                        let event = json["event"].clone();
-                        let req_id = json["req_id"]
-                            .as_str()
-                            .or_else(|| json["id"].as_str())
-                            .map(|s| s.to_string());
-                        println!("Triggering Nostr Event signing for profile '{}'", profile_id);
+                        let mut event = json["event"].clone();
+                        let req_id = extract_req_id(&json);
+                        let event_kind = event["kind"].as_i64().unwrap_or(-1);
+                        println!("Triggering Nostr Event signing for profile '{}' (kind {})", profile_id, event_kind);
                         println!("DEBUG: Signing Nostr event via secp256k1 Schnorr (NIP-01 standard)");
 
-                        let app_handle = app_handle.clone();
-                        tokio::spawn(async move {
-                            let app = app_handle;
+                        let decision = crate::vault::load_vault(&app_handle)
+                            .map_err(|e| e.to_string())
+                            .and_then(|v| resolve_bridge_signing_profile(&v, &profile_id))
+                            .map(|target| {
+                                let d = evaluate_connection_policy(
+                                    &app_handle,
+                                    conn_id,
+                                    &target,
+                                    &crate::grace::SigningRequestKind::NostrEvent {
+                                        kind: event_kind,
+                                    },
+                                );
+                                (target, d)
+                            });
 
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.unminimize();
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                        match decision {
+                            Ok((target, crate::grace::PolicyDecision::AutoApprove)) => {
+                                let app = app_handle.clone();
+                                let tx = response_tx.clone();
+                                let origin_str = conn_origin.clone();
+                                let pid = target.profile_id.clone();
+                                let did = target.did.clone();
+                                tokio::spawn(async move {
+                                    match crate::sign_event_with_vault_for_profile(&app, &mut event, Some(&pid)) {
+                                        Ok(_event_id) => {
+                                            let mut response = serde_json::json!({
+                                                "type": "signed_event",
+                                                "event": event
+                                            });
+                                            if let Some(ref rid) = req_id {
+                                                response["req_id"] = serde_json::Value::String(rid.clone());
+                                            }
+                                            emit_auto_signed_event(&app, &origin_str, "sign_event", &pid, &did);
+                                            let _ = tx.send(Message::Text(response.to_string().into()));
+                                        }
+                                        Err(e) => {
+                                            let code = if e.contains("ERR_AIR_GAP_VIOLATION") {
+                                                "ERR_AIR_GAP_VIOLATION"
+                                            } else if e.contains("ERR_PROFILE_PUBKEY_MISMATCH") {
+                                                "ERR_PROFILE_PUBKEY_MISMATCH"
+                                            } else {
+                                                "ERR_SIGNING_FAILED"
+                                            };
+                                            let _ = tx.send(Message::Text(
+                                                serde_json::json!({
+                                                    "type": "error",
+                                                    "code": code,
+                                                    "message": e
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ));
+                                        }
+                                    }
+                                });
                             }
-
-                            pipe_or_queue(
-                                &app,
-                                serde_json::json!({
-                                    "__type__": "sign_event",
-                                    "event": event,
-                                    "profile_id": profile_id,
-                                    "conn_id": conn_id,
-                                    "req_id": req_id
-                                }),
-                            );
-                        });
+                            Ok((_target, crate::grace::PolicyDecision::RequireExplicitConfirmation { reason })) => {
+                                let app_handle = app_handle.clone();
+                                let origin_str = conn_origin.clone();
+                                tokio::spawn(async move {
+                                    crate::focus_main_window(&app_handle);
+                                    pipe_or_queue(
+                                        &app_handle,
+                                        serde_json::json!({
+                                            "__type__": "sign_event",
+                                            "event": event,
+                                            "profile_id": profile_id,
+                                            "conn_id": conn_id,
+                                            "req_id": req_id,
+                                            "origin": origin_str,
+                                            "confirmation_reason": reason
+                                        }),
+                                    );
+                                });
+                            }
+                            Ok((_target, crate::grace::PolicyDecision::Deny { code, reason })) => {
+                                let _ = response_tx.send(Message::Text(
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "code": code,
+                                        "message": reason
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = response_tx.send(Message::Text(
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "message": e
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ));
+                            }
+                        }
                     } else {
                         println!("DEBUG: Received sign_event without event object: {}", text);
                     }
                 } else if json["type"] == "sign_credential" {
                     if json["credential"].is_object() {
                         let credential = json["credential"].clone();
+                        let req_id = extract_req_id(&json);
                         let holder_did = if json["holder_did"].is_string() {
                             json["holder_did"].as_str().unwrap().to_string()
                         } else {
-                        let default_did = crate::vault::load_vault(&app_handle)
-                            .ok()
-                            .and_then(|v| crate::vault::get_active_profile(&v).ok())
-                            .map(|p| p.did)
-                            .unwrap_or_else(|| "did:vault:unknown".to_string());
-                        println!(
-                            "DEBUG: No holder_did in message, defaulting to active persona DID: {}",
-                            default_did
-                        );
+                            let default_did = crate::vault::load_vault(&app_handle)
+                                .ok()
+                                .and_then(|v| crate::vault::get_active_profile(&v).ok())
+                                .map(|p| p.did)
+                                .unwrap_or_else(|| "did:vault:unknown".to_string());
+                            println!(
+                                "DEBUG: No holder_did in message, defaulting to active persona DID: {}",
+                                default_did
+                            );
                             default_did
                         };
                         println!("Triggering Credential signing for holder: {}", holder_did);
                         println!("DEBUG: Signing VC with Ed25519 (issuer key)");
 
                         let app_handle = app_handle.clone();
+                        let origin_str = conn_origin.clone();
                         tokio::spawn(async move {
-                            let app = app_handle;
-
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.unminimize();
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
-
+                            crate::focus_main_window(&app_handle);
                             pipe_or_queue(
-                                &app,
+                                &app_handle,
                                 serde_json::json!({
                                     "__type__": "sign_credential",
                                     "credential": credential,
                                     "holder_did": holder_did,
-                                    "profile_id": profile_id
+                                    "profile_id": profile_id,
+                                    "conn_id": conn_id,
+                                    "req_id": req_id,
+                                    "origin": origin_str,
+                                    "confirmation_reason": "credential_issuance"
                                 }),
                             );
                         });
@@ -1361,6 +1861,7 @@ where
                         .as_str()
                         .unwrap_or("")
                         .to_string();
+                    let req_id = extract_req_id(&json);
                     if required_type.is_empty() || challenge.is_empty() {
                         println!("DEBUG: POLY_CREDENTIAL_REQUEST missing required_credential_type or challenge");
                         let _ = response_tx.send(Message::Text(
@@ -1370,27 +1871,25 @@ where
                     }
                     println!("Triggering Credential Presentation for type: {}", required_type);
                     let app_handle = app_handle.clone();
+                    let origin_str = conn_origin.clone();
                     tokio::spawn(async move {
-                        let app = app_handle;
-
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.unminimize();
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
-
+                        crate::focus_main_window(&app_handle);
                         pipe_or_queue(
-                            &app,
+                            &app_handle,
                             serde_json::json!({
                                 "__type__": "POLY_CREDENTIAL_REQUEST",
                                 "required_credential_type": required_type,
                                 "challenge": challenge,
-                                "profile_id": profile_id
+                                "profile_id": profile_id,
+                                "conn_id": conn_id,
+                                "req_id": req_id,
+                                "origin": origin_str,
+                                "confirmation_reason": "credential_presentation"
                             }),
                         );
                     });
                 } else if json["type"] == "OMNI_SIGN_REQUEST" {
-                    handle_omni_sign_request(json, &app_handle, &response_tx).await;
+                    handle_omni_sign_request(json, &app_handle, &response_tx, conn_id, &conn_origin).await;
                 } else if json["type"] == "SYNC_TO_HOME_REQUEST" {
                     // Sync-to-Home: batch-ingest Nostr events and mirror blobs
                     let events = json["events"]
@@ -1633,6 +2132,8 @@ async fn handle_omni_sign_request(
     json: serde_json::Value,
     app_handle: &AppHandle,
     response_tx: &mpsc::UnboundedSender<Message>,
+    conn_id: u64,
+    conn_origin: &str,
 ) {
     if crate::enclave_is_locked(app_handle) {
         println!("DEBUG: Rejected OMNI_SIGN_REQUEST — enclave locked");
@@ -1664,36 +2165,91 @@ async fn handle_omni_sign_request(
         }
     };
 
+    if payload.get("poll_id").and_then(|v| v.as_str()).is_none()
+        || payload.get("option_id").and_then(|v| v.as_str()).is_none()
+        || payload.get("timestamp").and_then(|v| v.as_i64()).is_none()
+    {
+        let _ = response_tx.send(Message::Text(
+            "{\"status\":\"error\",\"reason\":\"invalid_ballot_payload\"}".into(),
+        ));
+        return;
+    }
+
     let payload_value = serde_json::Value::Object(payload.clone());
     let profile_id = json
         .get("profile_id")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let req_id = extract_req_id(&json);
     let protocol_out = protocol.to_string();
 
-    let app = app_handle.clone();
-    let tx = response_tx.clone();
-    tokio::spawn(async move {
-        match crate::sign_omni_payload(&app, &payload_value, profile_id) {
-            Ok(envelope) => {
-                let response = serde_json::json!({
-                    "type": "OMNI_SIGN_RESPONSE",
-                    "protocol": protocol_out,
-                    "envelope": envelope,
-                });
-                println!("OMNI_SIGN_REQUEST signed successfully");
-                let _ = tx.send(Message::Text(response.to_string().into()));
-            }
-            Err(e) => {
-                eprintln!("OMNI_SIGN_REQUEST signing failed: {}", e);
-                let err = serde_json::json!({
-                    "status": "error",
-                    "reason": e,
-                });
-                let _ = tx.send(Message::Text(err.to_string().into()));
-            }
+    // Governance votes (POLY_V2 Kind 1112 ballots) ALWAYS require explicit
+    // confirmation via WsSignPopup regardless of active grace session.
+    let vault = match crate::vault::load_vault(app_handle) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = response_tx.send(Message::Text(
+                serde_json::json!({ "status": "error", "reason": e })
+                    .to_string()
+                    .into(),
+            ));
+            return;
         }
-    });
+    };
+    let target = match resolve_bridge_signing_profile(&vault, &profile_id) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = response_tx.send(Message::Text(
+                serde_json::json!({ "status": "error", "reason": e })
+                    .to_string()
+                    .into(),
+            ));
+            return;
+        }
+    };
+
+    match evaluate_connection_policy(
+        app_handle,
+        conn_id,
+        &target,
+        &crate::grace::SigningRequestKind::OmniGovernanceBallot,
+    ) {
+        crate::grace::PolicyDecision::Deny { code, reason } => {
+            let _ = response_tx.send(Message::Text(
+                serde_json::json!({
+                    "type": "error",
+                    "code": code,
+                    "message": reason
+                })
+                .to_string()
+                .into(),
+            ));
+        }
+        crate::grace::PolicyDecision::RequireExplicitConfirmation { .. }
+        | crate::grace::PolicyDecision::AutoApprove => {
+            let app = app_handle.clone();
+            let origin_str = conn_origin.to_string();
+            let pid = target.profile_id.clone();
+            tokio::spawn(async move {
+                crate::focus_main_window(&app);
+                pipe_or_queue(
+                    &app,
+                    serde_json::json!({
+                        "__type__": "OMNI_SIGN_REQUEST",
+                        "protocol": protocol_out,
+                        "payload": payload_value,
+                        "profile_id": pid,
+                        "conn_id": conn_id,
+                        "req_id": req_id,
+                        "origin": origin_str,
+                        "confirmation_reason": "governance_vote"
+                    }),
+                );
+            });
+        }
+    }
 }
 
 /// Handler for SEC-004 Central SPOF mitigation offline challenge verification (`OFFLINE_CHALLENGE_VERIFY`).
@@ -1900,9 +2456,11 @@ pub fn handle_offline_challenge_verify_at(
         }
     };
 
-    // 7. Return offline assertion response
+    // 7. Return offline assertion response per AUTH_FLOW_SPECIFICATION.md §18.2
+    //    with backward-compatible `vp` alias alongside `verifiablePresentation`.
     Ok(serde_json::json!({
-        "type": "OFFLINE_ASSERTION",
+        "type": "OFFLINE_CHALLENGE_RESPONSE",
+        "verifiablePresentation": vp_val,
         "vp": vp_val,
         "expires_at": expires_at
     }))
@@ -2437,10 +2995,11 @@ mod tests {
 
         let res = handle_offline_challenge_verify(&vault, &req)
             .expect("L1 default assertion must succeed");
-        assert_eq!(res["type"], "OFFLINE_ASSERTION");
+        assert_eq!(res["type"], "OFFLINE_CHALLENGE_RESPONSE");
         assert!(res["expires_at"].is_u64());
+        assert_eq!(res["verifiablePresentation"], res["vp"]);
 
-        let vp = &res["vp"];
+        let vp = &res["verifiablePresentation"];
         let l1_p = vault.profiles.iter().find(|p| p.level == 1).unwrap();
         assert_eq!(vp["holder"], l1_p.did);
         assert_eq!(vp["issuer"], l1_p.did);
@@ -2469,9 +3028,10 @@ mod tests {
 
         let res = handle_offline_challenge_verify(&vault, &req)
             .expect("L1 explicit assertion must succeed");
-        assert_eq!(res["type"], "OFFLINE_ASSERTION");
+        assert_eq!(res["type"], "OFFLINE_CHALLENGE_RESPONSE");
+        assert_eq!(res["verifiablePresentation"], res["vp"]);
 
-        let vp = &res["vp"];
+        let vp = &res["verifiablePresentation"];
         let l1_p = vault.profiles.iter().find(|p| p.profile_id == "primary").unwrap();
         assert_eq!(vp["holder"], l1_p.did);
         assert_eq!(vp["issuer"], l1_p.did);
@@ -2495,9 +3055,10 @@ mod tests {
 
         let res = handle_offline_challenge_verify(&vault, &req)
             .expect("L2 burner assertion must succeed");
-        assert_eq!(res["type"], "OFFLINE_ASSERTION");
+        assert_eq!(res["type"], "OFFLINE_CHALLENGE_RESPONSE");
+        assert_eq!(res["verifiablePresentation"], res["vp"]);
 
-        let vp = &res["vp"];
+        let vp = &res["verifiablePresentation"];
         let l2_p = vault.profiles.iter().find(|p| p.profile_id == "dad_bod").unwrap();
         assert_eq!(vp["holder"], l2_p.did);
         assert_eq!(vp["issuer"], l2_p.did);
@@ -2522,7 +3083,8 @@ mod tests {
 
         let res = handle_offline_challenge_verify_at(&vault, &req, Some(fixed_now))
             .expect("Should succeed with fixed timestamp");
-        assert_eq!(res["type"], "OFFLINE_ASSERTION");
+        assert_eq!(res["type"], "OFFLINE_CHALLENGE_RESPONSE");
+        assert_eq!(res["verifiablePresentation"], res["vp"]);
         let expires_at = res["expires_at"].as_u64().unwrap();
         assert_eq!(expires_at, fixed_now + 300);
 

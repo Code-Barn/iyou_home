@@ -68,7 +68,6 @@ describe("RootCustodyWarningGate (OMNI-ENCLAVE-SPEC-V1 §5.5.1)", () => {
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("verify_fresh_credentials", {
         credential: "123456",
-        biometricVerified: false,
       });
       expect(onProceed).toHaveBeenCalled();
     });
@@ -100,7 +99,6 @@ describe("RootCustodyWarningGate (OMNI-ENCLAVE-SPEC-V1 §5.5.1)", () => {
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("verify_fresh_credentials", {
         credential: null,
-        biometricVerified: true,
       });
       expect(onProceed).toHaveBeenCalled();
     });

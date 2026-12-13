@@ -145,7 +145,6 @@ function App() {
   const [gatewayActive, setGatewayActive] = useState(false);
   const [isAppLocked, setIsAppLocked] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
-  const [authSessionValidUntil, setAuthSessionValidUntil] = useState<number>(0);
   const lastActivityRef = useRef<number>(Date.now());
 
   const isVaultReady = vaultStatus === "Ready";
@@ -178,13 +177,7 @@ function App() {
   const unlockApp = useCallback(() => {
     lastActivityRef.current = Date.now();
     setIsAppLocked(false);
-    const graceMinutes = prefs?.signing_grace_period_minutes ?? 0;
-    if (graceMinutes > 0) {
-      setAuthSessionValidUntil(Date.now() + graceMinutes * 60 * 1000);
-    } else {
-      setAuthSessionValidUntil(0);
-    }
-  }, [prefs?.signing_grace_period_minutes]);
+  }, []);
 
   const handleSeedConfirmed = useCallback(() => {
     setPrefs((prev) => (prev ? { ...prev, seed_backup_confirmed: true } : prev));
@@ -197,16 +190,9 @@ function App() {
       if (next.app_lock_enabled && !wasEnabled) {
         lastActivityRef.current = Date.now();
         setIsAppLocked(true);
-        setAuthSessionValidUntil(0);
       } else if (!next.app_lock_enabled) {
         lastActivityRef.current = Date.now();
         setIsAppLocked(false);
-        const graceMinutes = next.signing_grace_period_minutes ?? 0;
-        if (graceMinutes > 0) {
-          setAuthSessionValidUntil(Date.now() + graceMinutes * 60 * 1000);
-        } else {
-          setAuthSessionValidUntil(0);
-        }
       }
     },
     [prefs?.app_lock_enabled],
@@ -284,12 +270,6 @@ function App() {
           enclaveStatus?.locked === true
         );
       setIsAppLocked(shouldLock);
-      if (!shouldLock) {
-        const graceMinutes = loadedPrefs.signing_grace_period_minutes ?? 0;
-        if (graceMinutes > 0) {
-          setAuthSessionValidUntil(Date.now() + graceMinutes * 60 * 1000);
-        }
-      }
     })();
     return () => {
       mounted = false;
@@ -314,7 +294,6 @@ function App() {
             inactivityMinutesToMs(prefs.inactivity_timeout_minutes)
         ) {
           setIsAppLocked(true);
-          setAuthSessionValidUntil(0);
         }
         lastActivityRef.current = Date.now();
       }
@@ -334,17 +313,10 @@ function App() {
 
     const handleLock = () => {
       setIsAppLocked(true);
-      setAuthSessionValidUntil(0);
     };
 
     const handleUnlock = () => {
       setIsAppLocked(false);
-      const graceMinutes = prefs?.signing_grace_period_minutes ?? 0;
-      if (graceMinutes > 0) {
-        setAuthSessionValidUntil(Date.now() + graceMinutes * 60 * 1000);
-      } else {
-        setAuthSessionValidUntil(0);
-      }
     };
 
     listen("app://lock", handleLock).then((fn) => {
@@ -364,7 +336,7 @@ function App() {
       unlistenEnclaveLocked?.();
       unlistenEnclaveUnlocked?.();
     };
-  }, [prefs?.signing_grace_period_minutes]);
+  }, []);
 
   // Prevent default browser right-click context menu in production.
   useEffect(() => {
@@ -392,7 +364,6 @@ function App() {
         Date.now() - lastActivityRef.current >= timeoutMs
       ) {
         setIsAppLocked(true);
-        setAuthSessionValidUntil(0);
       }
     }, 5000);
     return () => clearInterval(interval);
@@ -407,7 +378,6 @@ function App() {
   const handleLockEnclave = useCallback(() => {
     setShowShortcutsModal(false);
     setIsAppLocked(true);
-    setAuthSessionValidUntil(0);
     invoke("enclave_lock").catch(() => {});
   }, []);
 
@@ -585,10 +555,7 @@ function App() {
         setSimpleMode: handleToggleSimpleMode,
       }}
     >
-      <WsSignPopup
-        isAppLocked={isAppLocked}
-        authSessionValidUntil={authSessionValidUntil}
-      />
+      <WsSignPopup isAppLocked={isAppLocked} />
       <header className="sticky-nav-shell">
         <GlobalStatusBar
           onNavigateEnclave={() => setActiveTab("enclave")}

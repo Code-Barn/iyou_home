@@ -112,7 +112,6 @@ export default function AppLockOverlay({
       try {
         await invoke("enclave_unlock", {
           credential: pin,
-          biometricVerified: isTwoFactor ? biometricPassed2FA : false,
         });
         onUnlock();
         return;
@@ -147,7 +146,6 @@ export default function AppLockOverlay({
         }
         await invoke("enclave_unlock", {
           credential: null,
-          biometricVerified: true,
         });
         onUnlock();
         return;

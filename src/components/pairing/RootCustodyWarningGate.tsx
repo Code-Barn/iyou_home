@@ -71,7 +71,6 @@ export default function RootCustodyWarningGate({
     try {
       await invoke("verify_fresh_credentials", {
         credential: credential.trim().length > 0 ? credential.trim() : null,
-        biometricVerified,
       });
       onProceed();
     } catch (e) {

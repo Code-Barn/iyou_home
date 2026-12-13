@@ -39,6 +39,7 @@ pub mod bridge;
 pub mod certs;
 mod compliance;
 mod contacts;
+pub mod grace;
 mod invites;
 pub mod local_gate_crypto;
 mod moderation;
@@ -74,11 +75,40 @@ pub struct ServiceState {
     pub secure_seed_buffer: Arc<Mutex<Option<Zeroizing<[u8; 32]>>>>,
     /// Timestamp of the last unlock event for signing grace window evaluation.
     pub last_unlocked_at: Arc<Mutex<Option<u64>>>,
+    /// Authoritative in-memory signing grace session (never persisted to disk).
+    pub grace_session: Arc<Mutex<Option<grace::GraceSession>>>,
+    /// Short-lived, single-use Rust-internal proof stamped only when native
+    /// `biometrics::verify_biometric_auth` succeeds. Prevents frontend spoofing
+    /// while avoiding double Touch ID prompts in 2FA flows.
+    pub biometric_verified_at: Arc<Mutex<Option<std::time::Instant>>>,
     /// RFC-003 live-connection registry: DID → count of active sockets to a
     /// (future) satellite node. The client relay only serves the local vault
     /// identity, so this is typically empty; severance counts derive from
     /// here and are committed to `banned_identities.severed_conns`.
     pub moderation_connections: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+impl ServiceState {
+    pub fn record_biometric_proof(&self) {
+        if let Ok(mut slot) = self.biometric_verified_at.lock() {
+            *slot = Some(std::time::Instant::now());
+        }
+    }
+
+    pub fn consume_biometric_proof(&self, max_age: std::time::Duration) -> bool {
+        if let Ok(mut slot) = self.biometric_verified_at.lock() {
+            if let Some(ts) = slot.take() {
+                return ts.elapsed() <= max_age;
+            }
+        }
+        false
+    }
+
+    pub fn clear_biometric_proof(&self) {
+        if let Ok(mut slot) = self.biometric_verified_at.lock() {
+            *slot = None;
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -105,7 +135,7 @@ pub struct UserPreferences {
     /// Inactivity auto-lock timeout in minutes (5, 15, 60, or 0 = disabled).
     #[serde(default)]
     pub inactivity_timeout_minutes: u32,
-    /// Signing session grace period in minutes (0 = Always Prompt, 15, 60, 240).
+    /// Signing session grace period in minutes (0 = Always Prompt, 15, 30, 60).
     #[serde(default)]
     pub signing_grace_period_minutes: u32,
     /// SHA-256 of the local 6-digit PIN, never the PIN itself.
@@ -214,6 +244,9 @@ impl Default for UserPreferences {
 pub struct WsState {
     pub response_sender: Mutex<Option<mpsc::UnboundedSender<Message>>>,
     pub client_senders: Mutex<HashMap<u64, mpsc::UnboundedSender<Message>>>,
+    /// Verified HTTP `Origin` captured at WebSocket upgrade for each `conn_id`.
+    /// Used as the authoritative origin input to `grace::evaluate_signing_policy`.
+    pub client_origins: Mutex<HashMap<u64, String>>,
     /// Multi-client fan-out registry for `profile_sync` broadcasts (RFC-006
     /// §6.3). Every active Port 9001 connection registers its response sender
     /// here under a monotonic connection id; broadcasts are best-effort to
@@ -287,6 +320,7 @@ impl Default for WsState {
         Self {
             response_sender: Mutex::new(None),
             client_senders: Mutex::new(HashMap::new()),
+            client_origins: Mutex::new(HashMap::new()),
             broadcast_clients: Mutex::new(Vec::new()),
             next_conn_id: std::sync::atomic::AtomicU64::new(0),
             challenge_channel: Mutex::new(None),
@@ -298,7 +332,7 @@ impl Default for WsState {
 
 // ---------- signing helpers ----------
 
-fn sign_challenge_with_keypair(
+pub(crate) fn sign_challenge_with_keypair(
     signing_key: &ed25519_dalek::SigningKey,
     did: &str,
     challenge: &str,
@@ -384,7 +418,7 @@ pub fn sign_omni_payload(
     Ok(envelope)
 }
 
-fn resolve_profile_keypair(
+pub(crate) fn resolve_profile_keypair(
     app: &AppHandle,
     profile_id: Option<String>,
 ) -> Result<(ed25519_dalek::SigningKey, String), String> {
@@ -413,76 +447,183 @@ pub fn enclave_locked_error() -> serde_json::Value {
     })
 }
 
-#[tauri::command]
-fn enclave_lock(app: AppHandle, state: State<'_, ServiceState>) -> Result<(), String> {
-    state.enclave_locked.store(true, Ordering::SeqCst);
-    if let Ok(mut buf) = state.secure_seed_buffer.lock() {
-        *buf = None;
+/// Constant-time comparison of two byte slices to prevent timing leaks on PIN
+/// hash verification.
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    if let Ok(mut ts) = state.last_unlocked_at.lock() {
-        *ts = None;
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Fail-closed PIN verification against the stored SHA-256 PIN hash.
+///
+/// Explicitly rejects missing (`None`) or empty `stored_pin_hash` so PIN-gated
+/// lock modes can never be bypassed with arbitrary non-empty strings.
+pub(crate) fn verify_pin_against_stored_hash(
+    stored_pin_hash: Option<&str>,
+    candidate: Option<&str>,
+) -> Result<(), String> {
+    let pin_hash = match stored_pin_hash {
+        Some(h) if !h.trim().is_empty() => h.trim(),
+        _ => {
+            return Err(
+                "No PIN configured — set a 6-digit PIN or recover with Master Seed".to_string(),
+            );
+        }
+    };
+    let cred = match candidate {
+        Some(c) if !c.is_empty() => c,
+        _ => return Err("PIN / Passphrase required".to_string()),
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(cred.as_bytes());
+    let cred_hash = hex::encode(hasher.finalize());
+    if !constant_time_eq_bytes(pin_hash.as_bytes(), cred_hash.as_bytes())
+        && !constant_time_eq_bytes(pin_hash.as_bytes(), cred.as_bytes())
+    {
+        return Err("Incorrect PIN / Passphrase".to_string());
+    }
+    Ok(())
+}
+
+/// Rust-authoritative credential verifier shared by `enclave_unlock`,
+/// `verify_fresh_credentials`, and security-sensitive `save_user_preferences`.
+///
+/// Never accepts a frontend boolean for biometric verification; either consumes
+/// a short-lived Rust-minted proof from `biometrics::verify_biometric_auth` or
+/// directly invokes `biometrics::run_native_biometric_auth` inside Rust.
+async fn verify_credentials_internal(
+    prefs: &UserPreferences,
+    state: &ServiceState,
+    credential: Option<String>,
+    biometric_reason: String,
+) -> Result<grace::UnlockMethod, String> {
+    let lock_mode = prefs.enclave_lock_mode.as_str();
+    let biometric_proof_ttl = std::time::Duration::from_secs(120);
+
+    match lock_mode {
+        "passphrase_only" => {
+            // Clear any stale biometric proof in anti-coercion mode.
+            state.clear_biometric_proof();
+            verify_pin_against_stored_hash(
+                prefs.app_lock_pin_hash.as_deref(),
+                credential.as_deref(),
+            )?;
+            Ok(grace::UnlockMethod::Passphrase)
+        }
+        "biometric_plus_passphrase" => {
+            if !state.consume_biometric_proof(biometric_proof_ttl) {
+                let ok = biometrics::run_native_biometric_auth(biometric_reason).await?;
+                if !ok {
+                    return Err("Biometric verification required".to_string());
+                }
+            }
+            verify_pin_against_stored_hash(
+                prefs.app_lock_pin_hash.as_deref(),
+                credential.as_deref(),
+            )?;
+            Ok(grace::UnlockMethod::BiometricPlusPassphrase)
+        }
+        _ => {
+            // "biometric_only" (default): PIN fallback allowed only when a valid
+            // PIN hash is stored and matched; otherwise native OS biometrics.
+            if let Some(ref cred) = credential {
+                if !cred.is_empty() {
+                    verify_pin_against_stored_hash(
+                        prefs.app_lock_pin_hash.as_deref(),
+                        Some(cred.as_str()),
+                    )?;
+                    return Ok(grace::UnlockMethod::Passphrase);
+                }
+            }
+            if !state.consume_biometric_proof(biometric_proof_ttl) {
+                let ok = biometrics::run_native_biometric_auth(biometric_reason).await?;
+                if !ok {
+                    return Err("Biometric verification required".to_string());
+                }
+            }
+            Ok(grace::UnlockMethod::Biometric)
+        }
+    }
+}
+
+/// Immediately lock the enclave, zeroize the in-memory root seed, clear the
+/// in-memory `GraceSession` and biometric proof, and emit frontend status events.
+pub fn lock_enclave_from_handle(app: &AppHandle) {
+    if let Some(state) = app.try_state::<ServiceState>() {
+        state.enclave_locked.store(true, Ordering::SeqCst);
+        if let Ok(mut buf) = state.secure_seed_buffer.lock() {
+            *buf = None;
+        }
+        grace::clear_grace_session(&state.grace_session);
+        if let Ok(mut ts) = state.last_unlocked_at.lock() {
+            *ts = None;
+        }
+        state.clear_biometric_proof();
     }
     let _ = app.emit("enclave-locked", ());
+    emit_enclave_status_changed(app);
+}
+
+pub(crate) fn emit_enclave_status_changed(app: &AppHandle) {
+    if let Some(state) = app.try_state::<ServiceState>() {
+        if let Ok(payload) = build_enclave_status_payload(app, &state) {
+            let _ = app.emit("enclave://status-changed", payload);
+        }
+    }
+}
+
+fn build_enclave_status_payload(
+    app: &AppHandle,
+    state: &ServiceState,
+) -> Result<serde_json::Value, String> {
+    let locked = state.enclave_locked.load(Ordering::SeqCst);
+    let has_vault = vault::vault_status(app) == vault::VaultStatus::Ready;
+    let prefs = load_preferences(app);
+    let lock_mode = prefs.enclave_lock_mode;
+    let grace_window_minutes = grace::clamp_grace_minutes(prefs.signing_grace_period_minutes);
+    let (grace_remaining_secs, grace_expires_at_unix, auto_sign_count) = if locked {
+        grace::clear_grace_session(&state.grace_session);
+        (0, 0, 0)
+    } else {
+        grace::active_grace_snapshot(&state.grace_session).unwrap_or((0, 0, 0))
+    };
+    Ok(serde_json::json!({
+        "locked": locked,
+        "has_vault": has_vault,
+        "lock_mode": lock_mode,
+        "grace_window_minutes": grace_window_minutes,
+        "grace_remaining_secs": grace_remaining_secs,
+        "grace_expires_at_unix": grace_expires_at_unix,
+        "auto_sign_count": auto_sign_count,
+    }))
+}
+
+#[tauri::command]
+fn enclave_lock(app: AppHandle, _state: State<'_, ServiceState>) -> Result<(), String> {
+    lock_enclave_from_handle(&app);
     Ok(())
 }
 
 #[tauri::command]
-fn enclave_unlock(
+async fn enclave_unlock(
     app: AppHandle,
     state: State<'_, ServiceState>,
     credential: Option<String>,
-    biometric_verified: bool,
 ) -> Result<bool, String> {
     let prefs = load_preferences(&app);
-    let lock_mode = prefs.enclave_lock_mode.as_str();
-
-    match lock_mode {
-        "passphrase_only" => {
-            if biometric_verified && credential.is_none() {
-                return Err("Passphrase required: biometrics disabled in anti-coercion mode".to_string());
-            }
-            let cred = credential.ok_or_else(|| "PIN / Passphrase required".to_string())?;
-            let mut hasher = Sha256::new();
-            hasher.update(cred.as_bytes());
-            let cred_hash = hex::encode(hasher.finalize());
-            if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
-                if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
-                    return Err("Incorrect PIN / Passphrase".to_string());
-                }
-            }
-        }
-        "biometric_plus_passphrase" => {
-            if !biometric_verified {
-                return Err("Biometric verification required".to_string());
-            }
-            let cred = credential.ok_or_else(|| "PIN / Passphrase required".to_string())?;
-            let mut hasher = Sha256::new();
-            hasher.update(cred.as_bytes());
-            let cred_hash = hex::encode(hasher.finalize());
-            if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
-                if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
-                    return Err("Incorrect PIN / Passphrase".to_string());
-                }
-            }
-        }
-        _ => {
-            // "biometric_only" (default)
-            if !biometric_verified {
-                if let Some(ref cred) = credential {
-                    let mut hasher = Sha256::new();
-                    hasher.update(cred.as_bytes());
-                    let cred_hash = hex::encode(hasher.finalize());
-                    if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
-                        if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
-                            return Err("Biometric or valid PIN required".to_string());
-                        }
-                    }
-                } else {
-                    return Err("Biometric verification required".to_string());
-                }
-            }
-        }
-    }
+    let unlock_method = verify_credentials_internal(
+        &prefs,
+        &state,
+        credential,
+        "Unlock iyou_home Enclave".to_string(),
+    )
+    .await?;
 
     state.enclave_locked.store(false, Ordering::SeqCst);
     if let Ok(v) = vault::load_vault(&app) {
@@ -496,14 +637,15 @@ fn enclave_unlock(
             }
         }
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = grace::current_unix_secs();
     if let Ok(mut ts) = state.last_unlocked_at.lock() {
         *ts = Some(now);
     }
+    if let Ok(mut gs) = state.grace_session.lock() {
+        *gs = grace::GraceSession::start(prefs.signing_grace_period_minutes, unlock_method);
+    }
     let _ = app.emit("enclave-unlocked", ());
+    emit_enclave_status_changed(&app);
     // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation against iyou_link
     // for non-L0 personas (strictly excludes Level 0 Master Root Anchor).
     let reconcile_app = app.clone();
@@ -548,14 +690,19 @@ fn enclave_unlock_with_seed(
             *active = Some(primary.did.clone());
         }
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = grace::current_unix_secs();
     if let Ok(mut ts) = state.last_unlocked_at.lock() {
         *ts = Some(now);
     }
+    let prefs = load_preferences(&app);
+    if let Ok(mut gs) = state.grace_session.lock() {
+        *gs = grace::GraceSession::start(
+            prefs.signing_grace_period_minutes,
+            grace::UnlockMethod::SeedRecovery,
+        );
+    }
     let _ = app.emit("enclave-unlocked", ());
+    emit_enclave_status_changed(&app);
 
     // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation against iyou_link
     // for non-L0 personas (strictly excludes Level 0 Master Root Anchor).
@@ -681,29 +828,7 @@ fn get_enclave_status(
     app: AppHandle,
     state: State<'_, ServiceState>,
 ) -> Result<serde_json::Value, String> {
-    let locked = state.enclave_locked.load(Ordering::SeqCst);
-    let has_vault = vault::vault_status(&app) == vault::VaultStatus::Ready;
-    let prefs = load_preferences(&app);
-    let lock_mode = prefs.enclave_lock_mode;
-    let grace_window_minutes = prefs.signing_grace_period_minutes;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let last_unlocked = state.last_unlocked_at.lock().map(|g| *g).unwrap_or(None).unwrap_or(0);
-    let grace_secs = (grace_window_minutes as u64) * 60;
-    let grace_remaining_secs = if last_unlocked > 0 && grace_secs > 0 && (now < last_unlocked + grace_secs) {
-        (last_unlocked + grace_secs) - now
-    } else {
-        0
-    };
-    Ok(serde_json::json!({
-        "locked": locked,
-        "has_vault": has_vault,
-        "lock_mode": lock_mode,
-        "grace_window_minutes": grace_window_minutes,
-        "grace_remaining_secs": grace_remaining_secs,
-    }))
+    build_enclave_status_payload(&app, &state)
 }
 
 #[tauri::command]
@@ -2364,7 +2489,7 @@ async fn submit_ws_event_response(
     approved: bool,
     app: AppHandle,
     ws_state: State<'_, WsState>,
-    _profile_id: Option<String>,
+    profile_id: Option<String>,
     conn_id: Option<u64>,
     req_id: Option<String>,
 ) -> Result<(), String> {
@@ -2399,7 +2524,7 @@ async fn submit_ws_event_response(
         .map_err(|e| format!("Failed to parse event JSON: {}", e))?;
 
     let kind = event["kind"].as_i64().unwrap_or(1);
-    let event_id = sign_event_with_vault(&app, &mut event)?;
+    let event_id = sign_event_with_vault_for_profile(&app, &mut event, profile_id.as_deref())?;
 
     let mut response = serde_json::json!({
         "type": "signed_event",
@@ -2421,23 +2546,113 @@ async fn submit_ws_event_response(
     Ok(())
 }
 
-/// Sign a NIP-01 event with the vault persona whose secp256k1 pubkey matches
-/// `event["pubkey"]`. Populates `id` and `sig` and returns the event id.
+/// Sign a NIP-01 event in `vault` with strict Level 0 Anchor air-gap isolation
+/// and optional `requested_profile_id` binding.
 ///
-/// Shared by interactive WS signing (`submit_ws_event_response`) and the
-/// RFC-003 moderation tombstone broadcast (kind:1605).
-pub fn sign_event_with_vault(
-    app: &AppHandle,
+/// Security invariants:
+/// - Rejects any profile where `is_anchor() || level == 0 || derivation_index == 0
+///   || is_system_reserved || level >= 3`, as well as dependent/role/business IDs,
+///   with `ERR_AIR_GAP_VIOLATION`.
+/// - When `requested_profile_id` is provided and non-empty, requires that the
+///   resolved persona's derived secp256k1 pubkey matches `event["pubkey"]`
+///   (or populates `event["pubkey"]` only if explicitly empty).
+pub(crate) fn sign_event_in_vault_for_profile(
+    vault: &vault::VaultStore,
     event: &mut serde_json::Value,
+    requested_profile_id: Option<&str>,
 ) -> Result<String, String> {
+    use k256::schnorr::SigningKey as SecpSigningKey;
+
+    let seed = vault::decode_root_seed(vault)?;
+    let derive_secp_key = |profile: &vault::Profile| -> Option<(SecpSigningKey, String)> {
+        let sk_bytes = if let Some(ref sk_hex) = profile.imported_nostr_sk_hex {
+            let bytes = hex::decode(sk_hex).ok()?;
+            if bytes.len() != 32 {
+                return None;
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            arr
+        } else {
+            vault::derive_secp256k1_secret_key(&seed, profile.derivation_index)
+        };
+        let key = SecpSigningKey::from_bytes(&sk_bytes).ok()?;
+        let pubkey_hex = hex::encode(key.verifying_key().to_bytes());
+        Some((key, pubkey_hex))
+    };
+
+    let req_pid = requested_profile_id.map(str::trim).filter(|s| !s.is_empty());
+    let event_pubkey_raw = event["pubkey"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    let (secp_key, effective_pubkey) = if let Some(pid) = req_pid {
+        if vault.dependents.iter().any(|d| d.dependent_id == pid)
+            || vault.roles.iter().any(|r| r.role_id == pid)
+            || vault.businesses.iter().any(|b| b.business_id == pid)
+        {
+            return Err(
+                "ERR_AIR_GAP_VIOLATION: Requested identity is air-gapped from Nostr signing"
+                    .to_string(),
+            );
+        }
+        let profile = vault
+            .get_profile_by_id(pid)
+            .ok_or_else(|| format!("ERR_PROFILE_NOT_FOUND: Profile '{}' not found", pid))?;
+        if grace::is_persona_bridge_prohibited(profile) {
+            return Err(
+                "ERR_AIR_GAP_VIOLATION: Level 0 Anchor and system-reserved/L3+ personas cannot sign Nostr events"
+                    .to_string(),
+            );
+        }
+        let (key, derived_pubkey) = derive_secp_key(profile)
+            .ok_or_else(|| format!("Failed to derive secp256k1 key for profile '{}'", pid))?;
+        if event_pubkey_raw.is_empty() {
+            event["pubkey"] = serde_json::Value::String(derived_pubkey.clone());
+        } else if derived_pubkey != event_pubkey_raw {
+            return Err(format!(
+                "ERR_PROFILE_PUBKEY_MISMATCH: Requested profile '{}' pubkey does not match event pubkey",
+                pid
+            ));
+        }
+        (key, derived_pubkey)
+    } else {
+        if event_pubkey_raw.is_empty() {
+            return Err("Missing pubkey field in event".to_string());
+        }
+        let mut matched: Option<(SecpSigningKey, String)> = None;
+        for profile in &vault.profiles {
+            let Some((key, derived_pubkey)) = derive_secp_key(profile) else {
+                continue;
+            };
+            if derived_pubkey == event_pubkey_raw {
+                if grace::is_persona_bridge_prohibited(profile) {
+                    return Err(
+                        "ERR_AIR_GAP_VIOLATION: Level 0 Anchor and system-reserved/L3+ personas cannot sign Nostr events"
+                            .to_string(),
+                    );
+                }
+                matched = Some((key, derived_pubkey));
+                break;
+            }
+        }
+        matched.ok_or_else(|| {
+            format!(
+                "Persona not found: no eligible secp256k1 keypair matches pubkey `{}`",
+                event_pubkey_raw
+            )
+        })?
+    };
+
     let kind = event["kind"].as_i64().unwrap_or(1);
-    let pubkey = event["pubkey"].as_str().unwrap_or("").to_string();
     let created_at = event["created_at"].as_i64().unwrap_or(0);
     let tags = event.get("tags").cloned().unwrap_or(serde_json::json!([]));
     let content = event["content"].as_str().unwrap_or("");
 
     let canonical = serde_json::json!([
-        0, pubkey, created_at, kind, tags, content
+        0, effective_pubkey, created_at, kind, tags, content
     ]);
     let canonical_json = serde_json::to_string(&canonical)
         .map_err(|e| format!("Failed to serialize event: {}", e))?;
@@ -2445,49 +2660,6 @@ pub fn sign_event_with_vault(
     // SHA-256 of canonical NIP-01 event array
     let event_hash = Sha256::digest(canonical_json.as_bytes());
     let id_hex = hex::encode(event_hash);
-
-    let event_pubkey = event["pubkey"]
-        .as_str()
-        .ok_or_else(|| "Missing pubkey field in event".to_string())?
-        .to_string();
-
-    let vault = vault::load_vault(app)?;
-    let seed = vault::decode_root_seed(&vault)?;
-
-    // All Nostr events use secp256k1 Schnorr (NIP-01 standard).
-    // Find the persona whose secp256k1 pubkey matches the event's pubkey.
-    use k256::schnorr::SigningKey as SecpSigningKey;
-
-    let (secp_key, _index) = vault
-        .profiles
-        .iter()
-        .filter_map(|profile| {
-            let sk_bytes = if let Some(ref sk_hex) = profile.imported_nostr_sk_hex {
-                let bytes = hex::decode(sk_hex).ok()?;
-                if bytes.len() != 32 {
-                    return None;
-                }
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&bytes);
-                arr
-            } else {
-                vault::derive_secp256k1_secret_key(&seed, profile.derivation_index)
-            };
-            let key = SecpSigningKey::from_bytes(&sk_bytes).ok()?;
-            let pubkey_hex = hex::encode(key.verifying_key().to_bytes());
-            if pubkey_hex == event_pubkey {
-                Some((key, profile.derivation_index))
-            } else {
-                None
-            }
-        })
-        .next()
-        .ok_or_else(|| {
-            format!(
-                "Persona not found: no secp256k1 keypair matches pubkey `{}`",
-                event_pubkey
-            )
-        })?;
 
     // sign_raw signs the 32-byte prehash directly (BIP-340 message).
     // DO NOT use sign() here — it applies an extra SHA-256, producing
@@ -2500,6 +2672,29 @@ pub fn sign_event_with_vault(
     event["id"] = serde_json::Value::String(id_hex.clone());
     event["sig"] = serde_json::Value::String(sig_hex);
     Ok(id_hex)
+}
+
+/// Sign a NIP-01 event with strict profile-to-pubkey binding and Level 0 air-gap
+/// enforcement.
+pub fn sign_event_with_vault_for_profile(
+    app: &AppHandle,
+    event: &mut serde_json::Value,
+    requested_profile_id: Option<&str>,
+) -> Result<String, String> {
+    let vault = vault::load_vault(app)?;
+    sign_event_in_vault_for_profile(&vault, event, requested_profile_id)
+}
+
+/// Sign a NIP-01 event with the eligible (non-L0, non-L3+) vault persona whose
+/// secp256k1 pubkey matches `event["pubkey"]`.
+///
+/// Shared by internal enclave callers (RFC-003 moderation tombstones and
+/// supervisory revocations).
+pub fn sign_event_with_vault(
+    app: &AppHandle,
+    event: &mut serde_json::Value,
+) -> Result<String, String> {
+    sign_event_with_vault_for_profile(app, event, None)
 }
 
 #[tauri::command]
@@ -2773,9 +2968,194 @@ async fn submit_ws_credential_presentation(
     if response.get("type").and_then(|v| v.as_str()) == Some("POLY_CREDENTIAL_PRESENTATION") {
         println!("Signed credential presentation for type: {}", credential_type);
     }
+    let mut response = response;
+    if let Some(ref rid) = req_id {
+        response["req_id"] = serde_json::Value::String(rid.clone());
+    }
     let _ = sender.send(Message::Text(response.to_string().into()));
 
     guard.release();
+    Ok(())
+}
+
+#[tauri::command]
+async fn submit_ws_offline_challenge_response(
+    challenge: String,
+    audience: String,
+    approved: bool,
+    app: AppHandle,
+    ws_state: State<'_, WsState>,
+    profile_id: Option<String>,
+    conn_id: Option<u64>,
+    req_id: Option<String>,
+) -> Result<(), String> {
+    let sender = {
+        let sender_opt = if let Some(cid) = conn_id {
+            ws_state.client_senders.lock().unwrap().get(&cid).cloned()
+        } else {
+            None
+        };
+        sender_opt
+            .or_else(|| ws_state.response_sender.lock().unwrap().clone())
+            .ok_or("No WebSocket connected")?
+    };
+
+    if !approved {
+        let mut denied = serde_json::json!({"status": "denied"});
+        if let Some(ref rid) = req_id {
+            denied["req_id"] = serde_json::Value::String(rid.clone());
+        }
+        let _ = sender.send(Message::Text(denied.to_string().into()));
+        return Ok(());
+    }
+
+    if crate::enclave_is_locked(&app) {
+        let _ = sender.send(Message::Text(crate::enclave_locked_error().to_string().into()));
+        return Ok(());
+    }
+
+    let vault = vault::load_vault(&app)?;
+    let req_json = serde_json::json!({
+        "type": "OFFLINE_CHALLENGE_VERIFY",
+        "challenge": challenge,
+        "audience": audience,
+        "profile_id": profile_id,
+    });
+    let mut resp = match bridge::handle_offline_challenge_verify(&vault, &req_json) {
+        Ok(assertion) => assertion,
+        Err(err) => err,
+    };
+    if let Some(ref rid) = req_id {
+        resp["req_id"] = serde_json::Value::String(rid.clone());
+    }
+    let _ = sender.send(Message::Text(resp.to_string().into()));
+    Ok(())
+}
+
+#[tauri::command]
+async fn submit_ws_omni_sign_response(
+    protocol: String,
+    payload_json: String,
+    approved: bool,
+    app: AppHandle,
+    ws_state: State<'_, WsState>,
+    profile_id: Option<String>,
+    conn_id: Option<u64>,
+    req_id: Option<String>,
+) -> Result<(), String> {
+    let sender = {
+        let sender_opt = if let Some(cid) = conn_id {
+            ws_state.client_senders.lock().unwrap().get(&cid).cloned()
+        } else {
+            None
+        };
+        sender_opt
+            .or_else(|| ws_state.response_sender.lock().unwrap().clone())
+            .ok_or("No WebSocket connected")?
+    };
+
+    if !approved {
+        let mut denied = serde_json::json!({"status": "denied"});
+        if let Some(ref rid) = req_id {
+            denied["req_id"] = serde_json::Value::String(rid.clone());
+        }
+        let _ = sender.send(Message::Text(denied.to_string().into()));
+        return Ok(());
+    }
+
+    if crate::enclave_is_locked(&app) {
+        let _ = sender.send(Message::Text(crate::enclave_locked_error().to_string().into()));
+        return Ok(());
+    }
+
+    if protocol != "POLY_V2" && protocol != "POLLY_V2" {
+        let _ = sender.send(Message::Text(
+            "{\"status\":\"error\",\"reason\":\"unsupported_protocol\"}".into(),
+        ));
+        return Ok(());
+    }
+
+    let payload_val: serde_json::Value = serde_json::from_str(&payload_json)
+        .map_err(|e| format!("Failed to parse OMNI_SIGN_REQUEST payload JSON: {}", e))?;
+
+    match sign_omni_payload(&app, &payload_val, profile_id) {
+        Ok(envelope) => {
+            let mut response = serde_json::json!({
+                "type": "OMNI_SIGN_RESPONSE",
+                "protocol": protocol,
+                "envelope": envelope,
+            });
+            if let Some(ref rid) = req_id {
+                response["req_id"] = serde_json::Value::String(rid.clone());
+            }
+            let _ = sender.send(Message::Text(response.to_string().into()));
+            Ok(())
+        }
+        Err(e) => {
+            let mut err = serde_json::json!({
+                "status": "error",
+                "reason": e,
+            });
+            if let Some(ref rid) = req_id {
+                err["req_id"] = serde_json::Value::String(rid.clone());
+            }
+            let _ = sender.send(Message::Text(err.to_string().into()));
+            Ok(())
+        }
+    }
+}
+
+#[tauri::command]
+async fn submit_ws_handle_claim_response(
+    did: String,
+    handle: String,
+    approved: bool,
+    app: AppHandle,
+    ws_state: State<'_, WsState>,
+    profile_id: Option<String>,
+    conn_id: Option<u64>,
+    req_id: Option<String>,
+) -> Result<(), String> {
+    let sender = {
+        let sender_opt = if let Some(cid) = conn_id {
+            ws_state.client_senders.lock().unwrap().get(&cid).cloned()
+        } else {
+            None
+        };
+        sender_opt
+            .or_else(|| ws_state.response_sender.lock().unwrap().clone())
+            .ok_or("No WebSocket connected")?
+    };
+
+    if !approved {
+        let mut denied = serde_json::json!({"status": "denied"});
+        if let Some(ref rid) = req_id {
+            denied["req_id"] = serde_json::Value::String(rid.clone());
+        }
+        let _ = sender.send(Message::Text(denied.to_string().into()));
+        return Ok(());
+    }
+
+    if crate::enclave_is_locked(&app) {
+        let _ = sender.send(Message::Text(crate::enclave_locked_error().to_string().into()));
+        return Ok(());
+    }
+
+    let vault = vault::load_vault(&app)?;
+    let req_json = serde_json::json!({
+        "type": "SIGN_HANDLE_CLAIM",
+        "did": did,
+        "handle": handle,
+        "profile_id": profile_id,
+    });
+    let mut resp = match bridge::handle_sign_handle_claim(&vault, &req_json) {
+        Ok(signed) => signed,
+        Err(err) => err,
+    };
+    if let Some(ref rid) = req_id {
+        resp["req_id"] = serde_json::Value::String(rid.clone());
+    }
+    let _ = sender.send(Message::Text(resp.to_string().into()));
     Ok(())
 }
 
@@ -2838,13 +3218,17 @@ pub(crate) fn load_preferences(app: &AppHandle) -> UserPreferences {
         }
         return prefs;
     }
-    std::fs::read_to_string(&path)
+    let mut prefs = std::fs::read_to_string(&path)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str::<UserPreferences>(&s).ok())
         .unwrap_or_else(|| {
             eprintln!("Failed to parse preferences, using defaults");
             UserPreferences::default()
-        })
+        });
+    // Clamp any legacy grace window duration (e.g. 240m) to the supported <= 60m ceiling.
+    prefs.signing_grace_period_minutes =
+        grace::clamp_grace_minutes(prefs.signing_grace_period_minutes);
+    prefs
 }
 
 pub(crate) fn save_preferences(app: &AppHandle, prefs: &UserPreferences) -> Result<(), String> {
@@ -2859,6 +3243,19 @@ pub(crate) fn save_preferences(app: &AppHandle, prefs: &UserPreferences) -> Resu
     Ok(())
 }
 
+/// Returns true if any security-sensitive preference changed between `current`
+/// and `next`, requiring fresh Rust-verified re-authentication.
+pub(crate) fn security_preferences_changed(
+    current: &UserPreferences,
+    next: &UserPreferences,
+) -> bool {
+    current.app_lock_enabled != next.app_lock_enabled
+        || current.enclave_lock_mode != next.enclave_lock_mode
+        || grace::clamp_grace_minutes(current.signing_grace_period_minutes)
+            != grace::clamp_grace_minutes(next.signing_grace_period_minutes)
+        || current.custom_origin != next.custom_origin
+}
+
 #[tauri::command]
 fn get_auto_start_settings(state: State<'_, ServiceState>) -> HashMap<String, bool> {
     state.auto_start_settings.lock().unwrap().clone()
@@ -2870,8 +3267,41 @@ fn get_user_preferences(app: AppHandle) -> Result<UserPreferences, String> {
 }
 
 #[tauri::command]
-fn save_user_preferences(app: AppHandle, preferences: UserPreferences) -> Result<(), String> {
-    save_preferences(&app, &preferences)
+async fn save_user_preferences(
+    app: AppHandle,
+    state: State<'_, ServiceState>,
+    mut preferences: UserPreferences,
+    fresh_credential: Option<String>,
+) -> Result<(), String> {
+    if enclave_is_locked(&app) {
+        return Err(
+            "ERR_ENCLAVE_LOCKED: Enclave must be unlocked to modify preferences".to_string(),
+        );
+    }
+
+    preferences.signing_grace_period_minutes =
+        grace::clamp_grace_minutes(preferences.signing_grace_period_minutes);
+
+    let current = load_preferences(&app);
+    if security_preferences_changed(&current, &preferences) {
+        verify_credentials_internal(
+            &current,
+            &state,
+            fresh_credential,
+            "Verify your identity to update iyou_home security preferences".to_string(),
+        )
+        .await?;
+    }
+
+    save_preferences(&app, &preferences)?;
+
+    // Enforce preference reduction immediately on any active in-memory grace session.
+    grace::apply_preference_grace_limit(
+        &state.grace_session,
+        preferences.signing_grace_period_minutes,
+    );
+    emit_enclave_status_changed(&app);
+    Ok(())
 }
 
 // ---------- RFC-004 neutral age gate & compliance ----------
@@ -4307,65 +4737,22 @@ fn pair_remove_device(app: AppHandle, device_id: String) -> Result<bool, String>
 }
 
 #[tauri::command]
-fn verify_fresh_credentials(
+async fn verify_fresh_credentials(
     app: AppHandle,
-    _state: State<'_, ServiceState>,
+    state: State<'_, ServiceState>,
     credential: Option<String>,
-    biometric_verified: bool,
 ) -> Result<bool, String> {
     if enclave_is_locked(&app) {
         return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
     }
     let prefs = load_preferences(&app);
-    let lock_mode = prefs.enclave_lock_mode.as_str();
-
-    match lock_mode {
-        "passphrase_only" => {
-            if biometric_verified && credential.is_none() {
-                return Err("Passphrase required: biometrics disabled in anti-coercion mode".to_string());
-            }
-            let cred = credential.ok_or_else(|| "PIN / Passphrase required".to_string())?;
-            let mut hasher = Sha256::new();
-            hasher.update(cred.as_bytes());
-            let cred_hash = hex::encode(hasher.finalize());
-            if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
-                if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
-                    return Err("Incorrect PIN / Passphrase".to_string());
-                }
-            }
-        }
-        "biometric_plus_passphrase" => {
-            if !biometric_verified {
-                return Err("Biometric verification required".to_string());
-            }
-            let cred = credential.ok_or_else(|| "PIN / Passphrase required".to_string())?;
-            let mut hasher = Sha256::new();
-            hasher.update(cred.as_bytes());
-            let cred_hash = hex::encode(hasher.finalize());
-            if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
-                if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
-                    return Err("Incorrect PIN / Passphrase".to_string());
-                }
-            }
-        }
-        _ => {
-            // "biometric_only" (default)
-            if !biometric_verified {
-                if let Some(ref cred) = credential {
-                    let mut hasher = Sha256::new();
-                    hasher.update(cred.as_bytes());
-                    let cred_hash = hex::encode(hasher.finalize());
-                    if let Some(ref pin_hash) = prefs.app_lock_pin_hash {
-                        if pin_hash.as_str() != cred_hash.as_str() && pin_hash.as_str() != cred.as_str() {
-                            return Err("Biometric or valid PIN required".to_string());
-                        }
-                    }
-                } else if prefs.app_lock_enabled {
-                    return Err("Biometric verification required".to_string());
-                }
-            }
-        }
-    }
+    verify_credentials_internal(
+        &prefs,
+        &state,
+        credential,
+        "Verify your identity for a sensitive enclave action".to_string(),
+    )
+    .await?;
     Ok(true)
 }
 
@@ -5381,6 +5768,8 @@ pub fn run() {
         enclave_locked: Arc::new(AtomicBool::new(true)),
         secure_seed_buffer: Arc::new(Mutex::new(None)),
         last_unlocked_at: Arc::new(Mutex::new(None)),
+        grace_session: Arc::new(Mutex::new(None)),
+        biometric_verified_at: Arc::new(Mutex::new(None)),
         moderation_connections: Arc::new(Mutex::new(HashMap::new())),
     };
     let ws_state = WsState::default();
@@ -5490,6 +5879,10 @@ pub fn run() {
             let app_menu = tray::build_app_menu(app)?;
             let _ = app.set_menu(app_menu);
 
+            // Register OS sleep / screen-lock / session-resign observers to
+            // clear in-memory GraceSession and zeroize root seed on suspend.
+            grace::register_system_sleep_observer(app_handle.clone());
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -5529,6 +5922,9 @@ pub fn run() {
             submit_ws_response,
             submit_ws_event_response,
             submit_ws_credential_response,
+            submit_ws_offline_challenge_response,
+            submit_ws_omni_sign_response,
+            submit_ws_handle_claim_response,
             show_main_window,
             register_challenge_pipe,
             get_auto_start_settings,
@@ -5673,6 +6069,8 @@ pub fn run() {
                 }
             }
             RunEvent::Exit => {
+                // Explicitly zeroize in-memory root seed and clear grace session on exit.
+                lock_enclave_from_handle(app_handle);
                 let state = app_handle.state::<ServiceState>();
                 let shutdown_signals = state.shutdown_signals.lock().unwrap();
                 for (_, tx) in shutdown_signals.iter() {
@@ -5700,6 +6098,8 @@ mod tests {
             enclave_locked: Arc::new(AtomicBool::new(false)),
             secure_seed_buffer: Arc::new(Mutex::new(None)),
             last_unlocked_at: Arc::new(Mutex::new(None)),
+            grace_session: Arc::new(Mutex::new(None)),
+            biometric_verified_at: Arc::new(Mutex::new(None)),
             moderation_connections: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -6672,5 +7072,139 @@ mod tests {
         // Empty or malformed input fails closed
         assert!(verify_seed_against_vault(&mock_vault, "").is_err());
         assert!(verify_seed_against_vault(&mock_vault, "not-a-valid-seed").is_err());
+    }
+
+    #[test]
+    fn test_sign_event_in_vault_blocks_level0_anchor_and_enforces_profile_pubkey_binding() {
+        let mock_vault = build_signed_claim_test_vault();
+        let anchor = mock_vault
+            .profiles
+            .iter()
+            .find(|p| p.is_anchor() || p.level == 0)
+            .expect("anchor profile");
+        let primary = mock_vault
+            .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+            .expect("primary profile");
+        let burner = mock_vault
+            .get_profile_by_id("burner_2")
+            .expect("burner profile");
+
+        // 1. Direct Anchor profile_id must fail closed with ERR_AIR_GAP_VIOLATION
+        let mut ev_anchor_id = serde_json::json!({
+            "kind": 1,
+            "pubkey": anchor.nostr_pubkey_hex,
+            "created_at": 1750000000,
+            "tags": [],
+            "content": "attempt anchor signing"
+        });
+        let err1 = sign_event_in_vault_for_profile(&mock_vault, &mut ev_anchor_id, Some("anchor"))
+            .unwrap_err();
+        assert!(err1.contains("ERR_AIR_GAP_VIOLATION"), "got: {}", err1);
+
+        // 2. Omitted profile_id with Anchor pubkey in event must STILL fail closed with ERR_AIR_GAP_VIOLATION
+        let mut ev_anchor_pk = serde_json::json!({
+            "kind": 1,
+            "pubkey": anchor.nostr_pubkey_hex,
+            "created_at": 1750000000,
+            "tags": [],
+            "content": "attempt anchor signing via pubkey scan"
+        });
+        let err2 = sign_event_in_vault_for_profile(&mock_vault, &mut ev_anchor_pk, None)
+            .unwrap_err();
+        assert!(err2.contains("ERR_AIR_GAP_VIOLATION"), "got: {}", err2);
+
+        // 3. Spoofed profile_id = "primary" with Anchor pubkey must fail closed with ERR_PROFILE_PUBKEY_MISMATCH
+        let mut ev_spoof = serde_json::json!({
+            "kind": 1,
+            "pubkey": anchor.nostr_pubkey_hex,
+            "created_at": 1750000000,
+            "tags": [],
+            "content": "spoofed primary id with anchor pubkey"
+        });
+        let err3 = sign_event_in_vault_for_profile(&mock_vault, &mut ev_spoof, Some("primary"))
+            .unwrap_err();
+        assert!(err3.contains("ERR_PROFILE_PUBKEY_MISMATCH"), "got: {}", err3);
+
+        // 4. Mismatched L1 profile_id with L2 burner pubkey must fail closed
+        let mut ev_cross = serde_json::json!({
+            "kind": 1,
+            "pubkey": burner.nostr_pubkey_hex,
+            "created_at": 1750000000,
+            "tags": [],
+            "content": "cross persona pubkey mismatch"
+        });
+        let err4 = sign_event_in_vault_for_profile(&mock_vault, &mut ev_cross, Some("primary"))
+            .unwrap_err();
+        assert!(err4.contains("ERR_PROFILE_PUBKEY_MISMATCH"), "got: {}", err4);
+
+        // 5. Valid L1 Primary profile_id + matching pubkey succeeds and populates id + sig
+        let mut ev_ok = serde_json::json!({
+            "kind": 1,
+            "pubkey": primary.nostr_pubkey_hex,
+            "created_at": 1750000000,
+            "tags": [],
+            "content": "legitimate primary note"
+        });
+        let id_hex = sign_event_in_vault_for_profile(&mock_vault, &mut ev_ok, Some("primary"))
+            .expect("matching L1 event must sign");
+        assert_eq!(id_hex.len(), 64);
+        assert_eq!(ev_ok["id"].as_str(), Some(id_hex.as_str()));
+        assert_eq!(ev_ok["sig"].as_str().map(str::len), Some(128));
+    }
+
+    #[test]
+    fn test_verify_pin_fails_closed_when_pin_hash_unset() {
+        // Missing stored PIN hash must ALWAYS reject arbitrary non-empty strings
+        assert!(verify_pin_against_stored_hash(None, Some("123456")).is_err());
+        assert!(verify_pin_against_stored_hash(Some(""), Some("123456")).is_err());
+        assert!(verify_pin_against_stored_hash(Some("   "), Some("123456")).is_err());
+
+        // Stored SHA-256 hash matches exact PIN and rejects wrong/empty PIN
+        let mut hasher = Sha256::new();
+        hasher.update(b"654321");
+        let pin_hash = hex::encode(hasher.finalize());
+
+        assert!(verify_pin_against_stored_hash(Some(&pin_hash), Some("654321")).is_ok());
+        assert!(verify_pin_against_stored_hash(Some(&pin_hash), Some("123456")).is_err());
+        assert!(verify_pin_against_stored_hash(Some(&pin_hash), Some("")).is_err());
+        assert!(verify_pin_against_stored_hash(Some(&pin_hash), None).is_err());
+    }
+
+    #[test]
+    fn test_security_preferences_changed_and_single_use_biometric_proof() {
+        let base = UserPreferences::default();
+
+        // Cosmetic change does NOT trigger fresh-auth requirement
+        let mut cosmetic = base.clone();
+        cosmetic.appearance = "daylight".to_string();
+        cosmetic.simple_mode = true;
+        assert!(!security_preferences_changed(&base, &cosmetic));
+
+        // Security-sensitive fields DO trigger fresh-auth requirement
+        let mut lock_toggle = base.clone();
+        lock_toggle.app_lock_enabled = true;
+        assert!(security_preferences_changed(&base, &lock_toggle));
+
+        let mut mode_change = base.clone();
+        mode_change.enclave_lock_mode = "passphrase_only".to_string();
+        assert!(security_preferences_changed(&base, &mode_change));
+
+        let mut grace_change = base.clone();
+        grace_change.signing_grace_period_minutes = 30;
+        assert!(security_preferences_changed(&base, &grace_change));
+
+        let mut origin_change = base.clone();
+        origin_change.custom_origin = Some("https://satellite.example.org".to_string());
+        assert!(security_preferences_changed(&base, &origin_change));
+
+        // Rust-internal biometric proof is single-use and cleared on lock
+        let state = create_test_state();
+        assert!(!state.consume_biometric_proof(std::time::Duration::from_secs(60)));
+        state.record_biometric_proof();
+        assert!(state.consume_biometric_proof(std::time::Duration::from_secs(60)));
+        assert!(!state.consume_biometric_proof(std::time::Duration::from_secs(60)));
+        state.record_biometric_proof();
+        state.clear_biometric_proof();
+        assert!(!state.consume_biometric_proof(std::time::Duration::from_secs(60)));
     }
 }
