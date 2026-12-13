@@ -70,8 +70,36 @@ export default function GlobalStatusBar({
     message: string;
   } | null>(null);
   const [enclaveStatus, setEnclaveStatus] = useState<EnclaveStatusPayload | null>(null);
+  const [nowUnix, setNowUnix] = useState<number>(() => Math.floor(Date.now() / 1000));
 
   const isEffectiveLocked = Boolean(propIsLocked ?? enclaveStatus?.locked);
+  const graceExpiresAtUnix =
+    !isEffectiveLocked && typeof enclaveStatus?.grace_expires_at_unix === "number"
+      ? enclaveStatus.grace_expires_at_unix
+      : 0;
+  const remainingGraceSecs = isEffectiveLocked
+    ? 0
+    : graceExpiresAtUnix > 0
+      ? Math.max(0, graceExpiresAtUnix - nowUnix)
+      : (enclaveStatus?.grace_remaining_secs ?? 0);
+
+  useEffect(() => {
+    const currentUnix = Math.floor(Date.now() / 1000);
+    setNowUnix(currentUnix);
+    if (isEffectiveLocked || graceExpiresAtUnix <= currentUnix) {
+      return;
+    }
+    // SEC-005: Locally update remaining grace minutes once per minute only
+    // while grace_expires_at_unix is in the future — zero idle polling.
+    const timer = setInterval(() => {
+      const nextUnix = Math.floor(Date.now() / 1000);
+      setNowUnix(nextUnix);
+      if (nextUnix >= graceExpiresAtUnix) {
+        clearInterval(timer);
+      }
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [isEffectiveLocked, graceExpiresAtUnix]);
 
   useEffect(() => {
     if (isEffectiveLocked && isDispatchOpen) {
@@ -175,30 +203,62 @@ export default function GlobalStatusBar({
   }, [updateCheckNotice]);
 
   useEffect(() => {
+    let disposed = false;
     loadProfile();
     loadEnclaveStatus();
     checkUpdates(false);
 
-    const interval = setInterval(() => {
-      loadEnclaveStatus();
-    }, 10_000);
+    const register = <T,>(
+      eventName: string,
+      handler: (payload: T) => void,
+    ) => {
+      const promise = listen<T>(eventName, (event) => {
+        if (!disposed) handler(event.payload);
+      });
+      return () => {
+        promise
+          .then((unlisten) => unlisten())
+          .catch(() => {});
+      };
+    };
 
-    const unlistenUpdates = listen("app://check-updates", () => {
+    const unlistenUpdates = register<unknown>("app://check-updates", () => {
       checkUpdates(true);
     });
-    const unlistenLocked = listen("enclave-locked", () => {
-      loadEnclaveStatus();
+    const unlistenStatusChanged = register<EnclaveStatusPayload>(
+      "enclave://status-changed",
+      (payload) => {
+        if (payload && typeof payload === "object") {
+          setEnclaveStatus(payload);
+          setNowUnix(Math.floor(Date.now() / 1000));
+        }
+      },
+    );
+    const unlistenLocked = register<unknown>("enclave-locked", () => {
+      setEnclaveStatus((prev) =>
+        prev
+          ? { ...prev, locked: true, grace_remaining_secs: 0, grace_expires_at_unix: 0 }
+          : {
+              locked: true,
+              has_vault: true,
+              lock_mode: "biometric_plus_passphrase",
+              grace_window_minutes: 0,
+              grace_remaining_secs: 0,
+              grace_expires_at_unix: 0,
+            },
+      );
     });
-    const unlistenUnlocked = listen("enclave-unlocked", () => {
+    const unlistenUnlocked = register<unknown>("enclave-unlocked", () => {
       loadEnclaveStatus();
       loadProfile();
     });
 
     return () => {
-      clearInterval(interval);
-      unlistenUpdates.then((unlisten) => unlisten());
-      unlistenLocked.then((unlisten) => unlisten());
-      unlistenUnlocked.then((unlisten) => unlisten());
+      disposed = true;
+      unlistenUpdates();
+      unlistenStatusChanged();
+      unlistenLocked();
+      unlistenUnlocked();
     };
   }, [loadProfile, loadEnclaveStatus, checkUpdates]);
 
@@ -336,8 +396,8 @@ export default function GlobalStatusBar({
                 }}
               />
               <span style={{ whiteSpace: "nowrap" }}>
-                {enclaveStatus?.grace_remaining_secs && enclaveStatus.grace_remaining_secs > 0
-                  ? `Enclave Active (${Math.ceil(enclaveStatus.grace_remaining_secs / 60)}m grace)`
+                {remainingGraceSecs > 0
+                  ? `Enclave Active (${Math.ceil(remainingGraceSecs / 60)}m grace)`
                   : (simpleMode ? "Safe Active" : "Enclave Active")}
               </span>
             </div>

@@ -107,6 +107,21 @@ fn resolve_target_profile<'a>(
 
 fn pipe_or_queue(app: &AppHandle, msg_json: serde_json::Value) {
     let state = app.state::<WsState>();
+    // SEC-005: Notify the requesting Port 9001 client immediately that this
+    // signing request is awaiting manual WsSignPopup approval so bridge_client.js
+    // extends its interactive review timeout automatically.
+    if let Some(conn_id) = msg_json.get("conn_id").and_then(|v| v.as_u64()) {
+        let req_id = msg_json.get("req_id").and_then(|v| v.as_str());
+        let action = msg_json
+            .get("__type__")
+            .and_then(|v| v.as_str())
+            .unwrap_or("sign");
+        let reason = msg_json
+            .get("confirmation_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("explicit_confirmation_required");
+        let _ = send_signing_pending_to_conn(&state, conn_id, req_id, action, reason);
+    }
     let serialized = msg_json.to_string();
     let popup = state.popup_active.lock().unwrap();
     if *popup {
@@ -123,6 +138,91 @@ fn pipe_or_queue(app: &AppHandle, msg_json: serde_json::Value) {
         state.pending_messages.lock().unwrap().push(serialized);
         println!("!!! CHALLENGE QUEUED — React pipe not registered yet !!!");
     }
+}
+
+/// SEC-005: Build the Port 9001 `enclave_lock_state` push frame broadcast to
+/// connected satellite tabs whenever the enclave locks, unlocks, or updates
+/// its active grace posture.
+pub(crate) fn build_enclave_lock_state_frame(
+    locked: bool,
+    grace_remaining_secs: u64,
+) -> serde_json::Value {
+    let effective_grace_secs = if locked { 0 } else { grace_remaining_secs };
+    serde_json::json!({
+        "type": "enclave_lock_state",
+        "locked": locked,
+        "grace_active": !locked && effective_grace_secs > 0,
+        "grace_remaining_secs": effective_grace_secs,
+    })
+}
+
+/// SEC-005: Fan out an `enclave_lock_state` frame to every connected Port 9001
+/// client in `WsState.broadcast_clients`, pruning closed channels. Returns the
+/// number of live clients that received the frame.
+pub(crate) fn broadcast_enclave_lock_state_to_state(
+    ws_state: &WsState,
+    locked: bool,
+    grace_remaining_secs: u64,
+) -> usize {
+    let serialized = build_enclave_lock_state_frame(locked, grace_remaining_secs).to_string();
+    let mut delivered = 0usize;
+    if let Ok(mut clients) = ws_state.broadcast_clients.lock() {
+        clients.retain(|(_conn_id, sender)| {
+            if sender.send(Message::Text(serialized.clone().into())).is_ok() {
+                delivered += 1;
+                true
+            } else {
+                false
+            }
+        });
+    }
+    delivered
+}
+
+/// Best-effort AppHandle wrapper for `broadcast_enclave_lock_state_to_state`.
+pub(crate) fn broadcast_enclave_lock_state(
+    app: &AppHandle,
+    locked: bool,
+    grace_remaining_secs: u64,
+) {
+    if let Some(ws_state) = app.try_state::<WsState>() {
+        let _ = broadcast_enclave_lock_state_to_state(&ws_state, locked, grace_remaining_secs);
+    }
+}
+
+/// SEC-005: Build the Port 9001 `signing_pending` push frame sent to a
+/// requesting connection when its signing request is queued for manual
+/// `WsSignPopup` confirmation rather than auto-signed.
+pub(crate) fn build_signing_pending_frame(
+    req_id: Option<&str>,
+    action: &str,
+    reason: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "signing_pending",
+        "req_id": req_id,
+        "requires_approval": true,
+        "action": action,
+        "reason": reason,
+    })
+}
+
+/// SEC-005: Deliver a `signing_pending` frame directly to the requesting
+/// `conn_id` without broadcasting to unrelated satellite tabs.
+pub(crate) fn send_signing_pending_to_conn(
+    ws_state: &WsState,
+    conn_id: u64,
+    req_id: Option<&str>,
+    action: &str,
+    reason: &str,
+) -> bool {
+    let serialized = build_signing_pending_frame(req_id, action, reason).to_string();
+    if let Ok(senders) = ws_state.client_senders.lock() {
+        if let Some(sender) = senders.get(&conn_id) {
+            return sender.send(Message::Text(serialized.into())).is_ok();
+        }
+    }
+    false
 }
 
 /// Best-effort fan-out of a `profile_sync` frame to every active Port 9001
@@ -684,9 +784,20 @@ fn evaluate_connection_policy(
 ) -> crate::grace::PolicyDecision {
     let locked = crate::enclave_is_locked(app);
     let prefs = crate::load_preferences(app);
-    let grace_remaining = app
+    let (had_grace, grace_remaining) = app
         .try_state::<crate::ServiceState>()
-        .and_then(|s| crate::grace::active_grace_remaining_secs(&s.grace_session));
+        .map(|s| {
+            let had = s.grace_session.lock().map(|g| g.is_some()).unwrap_or(false);
+            let rem = crate::grace::active_grace_remaining_secs(&s.grace_session);
+            (had, rem)
+        })
+        .unwrap_or((false, None));
+    if had_grace && grace_remaining.is_none() {
+        // Grace session just expired or was invalidated due to sleep/clock drift.
+        // Push the transition immediately so UI and satellites drop grace indicators.
+        crate::emit_enclave_status_changed(app);
+        broadcast_enclave_lock_state(app, locked, 0);
+    }
     let verified_origin = app
         .try_state::<WsState>()
         .and_then(|ws| ws.client_origins.lock().ok().and_then(|m| m.get(&conn_id).cloned()));
@@ -853,6 +964,8 @@ where
                                 || t.contains("\"BRIDGE_HELLO\"")
                                 || t.contains("\"OFFLINE_CHALLENGE_RESPONSE\"")
                                 || t.contains("\"OFFLINE_ASSERTION\"")
+                                || t.contains("\"enclave_lock_state\"")
+                                || t.contains("\"signing_pending\"")
                         }
                         _ => false,
                     };
@@ -3922,6 +4035,99 @@ mod tests {
         let err = build_bridge_hello_attestation("   ", spki, false, Some(&vault), 1_760_000_000)
             .unwrap_err();
         assert_eq!(err["code"], "ERR_INVALID_NONCE");
+    }
+
+    #[test]
+    fn test_sec005_enclave_lock_state_broadcast_fans_out_and_prunes_dead_clients() {
+        let ws_state = WsState::default();
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        let (tx_dead, rx_dead) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        drop(rx_dead);
+
+        {
+            let mut clients = ws_state.broadcast_clients.lock().unwrap();
+            clients.push((1, tx1));
+            clients.push((2, tx_dead));
+            clients.push((3, tx2));
+        }
+
+        // 1. Unlock with active 900s grace broadcasts grace_active=true to live clients and prunes dead client
+        let delivered = broadcast_enclave_lock_state_to_state(&ws_state, false, 900);
+        assert_eq!(delivered, 2);
+        assert_eq!(ws_state.broadcast_clients.lock().unwrap().len(), 2);
+
+        let frame1: serde_json::Value = match rx1.try_recv().unwrap() {
+            Message::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("unexpected frame: {:?}", other),
+        };
+        assert_eq!(frame1["type"], "enclave_lock_state");
+        assert_eq!(frame1["locked"], false);
+        assert_eq!(frame1["grace_active"], true);
+        assert_eq!(frame1["grace_remaining_secs"], 900);
+
+        let frame2: serde_json::Value = match rx2.try_recv().unwrap() {
+            Message::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("unexpected frame: {:?}", other),
+        };
+        assert_eq!(frame2, frame1);
+
+        // 2. Lock transition forces grace_active=false and grace_remaining_secs=0
+        let delivered_lock = broadcast_enclave_lock_state_to_state(&ws_state, true, 900);
+        assert_eq!(delivered_lock, 2);
+        let lock_frame: serde_json::Value = match rx1.try_recv().unwrap() {
+            Message::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("unexpected frame: {:?}", other),
+        };
+        assert_eq!(lock_frame["type"], "enclave_lock_state");
+        assert_eq!(lock_frame["locked"], true);
+        assert_eq!(lock_frame["grace_active"], false);
+        assert_eq!(lock_frame["grace_remaining_secs"], 0);
+    }
+
+    #[test]
+    fn test_sec005_signing_pending_routes_only_to_requesting_conn_id() {
+        let ws_state = WsState::default();
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<Message>();
+
+        {
+            let mut senders = ws_state.client_senders.lock().unwrap();
+            senders.insert(10, tx_a);
+            senders.insert(20, tx_b);
+        }
+
+        let sent = send_signing_pending_to_conn(
+            &ws_state,
+            10,
+            Some("req-omni-42"),
+            "OMNI_SIGN_REQUEST",
+            "governance_vote",
+        );
+        assert!(sent);
+
+        // Requesting connection 10 receives signing_pending with req_id + requires_approval=true
+        let frame: serde_json::Value = match rx_a.try_recv().unwrap() {
+            Message::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("unexpected frame: {:?}", other),
+        };
+        assert_eq!(frame["type"], "signing_pending");
+        assert_eq!(frame["req_id"], "req-omni-42");
+        assert_eq!(frame["requires_approval"], true);
+        assert_eq!(frame["action"], "OMNI_SIGN_REQUEST");
+        assert_eq!(frame["reason"], "governance_vote");
+
+        // Unrelated connection 20 must NOT receive another tab's signing_pending frame
+        assert!(rx_b.try_recv().is_err());
+
+        // Unknown conn_id returns false cleanly
+        assert!(!send_signing_pending_to_conn(
+            &ws_state,
+            999,
+            None,
+            "sign",
+            "always_prompt"
+        ));
     }
 }
 

@@ -573,6 +573,7 @@ pub fn lock_enclave_from_handle(app: &AppHandle) {
     }
     let _ = app.emit("enclave-locked", ());
     emit_enclave_status_changed(app);
+    bridge::broadcast_enclave_lock_state(app, true, 0);
 }
 
 pub(crate) fn emit_enclave_status_changed(app: &AppHandle) {
@@ -649,8 +650,11 @@ async fn enclave_unlock(
     if let Ok(mut gs) = state.grace_session.lock() {
         *gs = grace::GraceSession::start(prefs.signing_grace_period_minutes, unlock_method);
     }
+    let grace_remaining_secs =
+        grace::active_grace_remaining_secs(&state.grace_session).unwrap_or(0);
     let _ = app.emit("enclave-unlocked", ());
     emit_enclave_status_changed(&app);
+    bridge::broadcast_enclave_lock_state(&app, false, grace_remaining_secs);
     // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation against iyou_link
     // for non-L0 personas (strictly excludes Level 0 Master Root Anchor).
     let reconcile_app = app.clone();
@@ -706,8 +710,11 @@ fn enclave_unlock_with_seed(
             grace::UnlockMethod::SeedRecovery,
         );
     }
+    let grace_remaining_secs =
+        grace::active_grace_remaining_secs(&state.grace_session).unwrap_or(0);
     let _ = app.emit("enclave-unlocked", ());
     emit_enclave_status_changed(&app);
+    bridge::broadcast_enclave_lock_state(&app, false, grace_remaining_secs);
 
     // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation against iyou_link
     // for non-L0 personas (strictly excludes Level 0 Master Root Anchor).
@@ -773,13 +780,14 @@ fn wipe_and_regenerate_vault(
         return Err("ERR_ENCLAVE_LOCKED: Enclave must be unlocked before wiping the vault".to_string());
     }
 
-    // Zeroize active in-memory root seed and clear active DID before wiping disk state.
+    // Zeroize active in-memory root seed and clear active DID/grace before wiping disk state.
     if let Ok(mut buf) = state.secure_seed_buffer.lock() {
         *buf = None;
     }
     if let Ok(mut active) = state.active_did.lock() {
         *active = None;
     }
+    grace::clear_grace_session(&state.grace_session);
 
     let data_dir = app
         .path()
@@ -818,6 +826,8 @@ fn wipe_and_regenerate_vault(
     }
 
     let _ = app.emit("profile://changed", &primary_profile);
+    emit_enclave_status_changed(&app);
+    bridge::broadcast_enclave_lock_state(&app, false, 0);
 
     Ok(serde_json::json!({
         "status": "wiped",
@@ -3314,7 +3324,8 @@ async fn save_user_preferences(
         grace::clamp_grace_minutes(preferences.signing_grace_period_minutes);
 
     let current = load_preferences(&app);
-    if security_preferences_changed(&current, &preferences) {
+    let security_changed = security_preferences_changed(&current, &preferences);
+    if security_changed {
         verify_credentials_internal(
             &current,
             &state,
@@ -3332,6 +3343,15 @@ async fn save_user_preferences(
         preferences.signing_grace_period_minutes,
     );
     emit_enclave_status_changed(&app);
+    if security_changed {
+        let locked = state.enclave_locked.load(Ordering::SeqCst);
+        let grace_remaining_secs = if locked {
+            0
+        } else {
+            grace::active_grace_remaining_secs(&state.grace_session).unwrap_or(0)
+        };
+        bridge::broadcast_enclave_lock_state(&app, locked, grace_remaining_secs);
+    }
     Ok(())
 }
 

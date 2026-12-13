@@ -146,6 +146,7 @@ function App() {
   const [isAppLocked, setIsAppLocked] = useState(false);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const lastActivityRef = useRef<number>(Date.now());
+  const inactivityTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const isVaultReady = vaultStatus === "Ready";
   const vaultExists = vaultStatus !== null && vaultStatus !== "Uninitialized";
@@ -276,46 +277,99 @@ function App() {
     };
   }, []);
 
-  // Reset the inactivity clock on any user interaction.
+  // SEC-005: Replace periodic 5s inactivity polling with a single resettable
+  // setTimeout scheduled for the exact inactivity deadline. Only arms when the
+  // vault is Ready, unlocked, app lock is enabled, and timeoutMs > 0.
   useEffect(() => {
+    const timeoutMs = inactivityMinutesToMs(prefs?.inactivity_timeout_minutes ?? 0);
+    const isArmed = Boolean(
+      prefs?.app_lock_enabled && isVaultReady && !isAppLocked && timeoutMs > 0,
+    );
+
+    const clearInactivityTimer = () => {
+      if (inactivityTimerRef.current !== null) {
+        clearTimeout(inactivityTimerRef.current);
+        inactivityTimerRef.current = null;
+      }
+    };
+
+    if (!isArmed) {
+      clearInactivityTimer();
+      return;
+    }
+
+    const scheduleDeadline = (delayMs: number) => {
+      clearInactivityTimer();
+      if (delayMs <= 0) {
+        setIsAppLocked(true);
+        return;
+      }
+      inactivityTimerRef.current = setTimeout(() => {
+        inactivityTimerRef.current = null;
+        const elapsed = Date.now() - lastActivityRef.current;
+        if (elapsed >= timeoutMs) {
+          setIsAppLocked(true);
+        } else {
+          scheduleDeadline(timeoutMs - elapsed);
+        }
+      }, delayMs);
+    };
+
     const resetActivity = () => {
       lastActivityRef.current = Date.now();
+      scheduleDeadline(timeoutMs);
     };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        const elapsed = Date.now() - lastActivityRef.current;
+        if (elapsed >= timeoutMs) {
+          clearInactivityTimer();
+          setIsAppLocked(true);
+        } else {
+          lastActivityRef.current = Date.now();
+          scheduleDeadline(timeoutMs);
+        }
+      }
+    };
+
+    const initialRemaining = Math.max(
+      0,
+      timeoutMs - (Date.now() - lastActivityRef.current),
+    );
+    scheduleDeadline(initialRemaining);
+
     const events: (keyof WindowEventMap)[] = ["mousemove", "keydown", "touchstart"];
     events.forEach((event) =>
       window.addEventListener(event, resetActivity, { passive: true }),
     );
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        if (
-          prefs?.app_lock_enabled &&
-          inactivityMinutesToMs(prefs.inactivity_timeout_minutes) > 0 &&
-          Date.now() - lastActivityRef.current >=
-            inactivityMinutesToMs(prefs.inactivity_timeout_minutes)
-        ) {
-          setIsAppLocked(true);
-        }
-        lastActivityRef.current = Date.now();
-      }
-    };
     document.addEventListener("visibilitychange", onVisibilityChange);
+
     return () => {
+      clearInactivityTimer();
       events.forEach((event) => window.removeEventListener(event, resetActivity));
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [prefs?.app_lock_enabled, prefs?.inactivity_timeout_minutes]);
+  }, [
+    prefs?.app_lock_enabled,
+    prefs?.inactivity_timeout_minutes,
+    isVaultReady,
+    isAppLocked,
+  ]);
 
-  // Listen for native system tray and backend enclave lock/unlock events.
+  // Listen for native system tray and backend enclave lock/unlock push events.
   useEffect(() => {
     let unlistenLock: (() => void) | undefined;
     let unlistenEnclaveLocked: (() => void) | undefined;
     let unlistenEnclaveUnlocked: (() => void) | undefined;
+    let unlistenStatusChanged: (() => void) | undefined;
 
     const handleLock = () => {
       setIsAppLocked(true);
     };
 
     const handleUnlock = () => {
+      lastActivityRef.current = Date.now();
       setIsAppLocked(false);
     };
 
@@ -331,10 +385,24 @@ function App() {
       unlistenEnclaveUnlocked = fn;
     }).catch(() => {});
 
+    listen<{ locked?: boolean }>("enclave://status-changed", (event) => {
+      if (event.payload && typeof event.payload.locked === "boolean") {
+        if (event.payload.locked) {
+          setIsAppLocked(true);
+        } else {
+          lastActivityRef.current = Date.now();
+          setIsAppLocked(false);
+        }
+      }
+    }).then((fn) => {
+      unlistenStatusChanged = fn;
+    }).catch(() => {});
+
     return () => {
       unlistenLock?.();
       unlistenEnclaveLocked?.();
       unlistenEnclaveUnlocked?.();
+      unlistenStatusChanged?.();
     };
   }, []);
 
@@ -351,23 +419,6 @@ function App() {
     window.addEventListener("contextmenu", handleContextMenu);
     return () => window.removeEventListener("contextmenu", handleContextMenu);
   }, []);
-
-  // Periodic inactivity check while the app lock is armed. Only arms for a
-  // Ready vault — the onboarding gateway and corrupt state are never locked.
-  useEffect(() => {
-    if (!prefs?.app_lock_enabled || !isVaultReady) return;
-    const timeoutMs = inactivityMinutesToMs(prefs.inactivity_timeout_minutes);
-    if (timeoutMs <= 0) return;
-    const interval = setInterval(() => {
-      if (
-        !isAppLocked &&
-        Date.now() - lastActivityRef.current >= timeoutMs
-      ) {
-        setIsAppLocked(true);
-      }
-    }, 5000);
-    return () => clearInterval(interval);
-  }, [prefs?.app_lock_enabled, prefs?.inactivity_timeout_minutes, isVaultReady, isAppLocked]);
 
   // Keep the backend enclave lock flag in sync with the frontend lock state.
   // This gates external signing at the signature bridge while locked.
