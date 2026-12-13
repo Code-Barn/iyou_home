@@ -188,6 +188,10 @@ pub struct UserPreferences {
     /// `iyou.me` and loopback origin allowlist on Port 9001.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_origin: Option<String>,
+    /// Explicit opt-in allowing plaintext `http://localhost:*`, `http://127.0.0.1:*`,
+    /// and `http://[::1]:*` origins in release builds (SEC-006; defaults to `false`).
+    #[serde(default)]
+    pub allow_localhost_dev_origins: bool,
 }
 
 pub fn default_enclave_lock_mode() -> String {
@@ -237,6 +241,7 @@ impl Default for UserPreferences {
             simple_mode: false,
             appearance: default_appearance(),
             custom_origin: None,
+            allow_localhost_dev_origins: false,
         }
     }
 }
@@ -919,6 +924,10 @@ async fn start_service_internal(
         }
     }
 
+    let prefs = load_preferences(app);
+    let custom_origin = prefs.custom_origin.clone();
+    let allow_localhost_dev = cfg!(debug_assertions) || prefs.allow_localhost_dev_origins;
+
     let tx = match name {
         "Nostr" => {
             let app_data = app
@@ -951,6 +960,8 @@ async fn start_service_internal(
                     rx,
                     pubkey,
                     Some(moderation_path),
+                    custom_origin,
+                    allow_localhost_dev,
                 )
                 .await;
             });
@@ -965,8 +976,28 @@ async fn start_service_internal(
             std::fs::create_dir_all(&blobs_dir)
                 .map_err(|e| format!("Failed to create blobs directory: {}", e))?;
             let (tx, rx) = watch::channel(false);
+            let blossom_app = app.clone();
+            let pubkey_loader: Arc<dyn Fn() -> Vec<String> + Send + Sync> = Arc::new(move || {
+                vault::load_vault(&blossom_app)
+                    .map(|v| {
+                        v.profiles
+                            .iter()
+                            .filter(|p| !grace::is_persona_bridge_prohibited(p))
+                            .map(|p| p.nostr_pubkey_hex.clone())
+                            .filter(|pk| !pk.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            });
             tauri::async_runtime::spawn(async move {
-                blossom::start_blossom_server(blobs_dir, rx).await;
+                blossom::start_blossom_server(
+                    blobs_dir,
+                    rx,
+                    custom_origin,
+                    allow_localhost_dev,
+                    pubkey_loader,
+                )
+                .await;
             });
             tx
         }
@@ -995,6 +1026,8 @@ async fn start_service_internal(
                     rx,
                     password,
                     app_data.join("certs"),
+                    custom_origin,
+                    allow_localhost_dev,
                 )
                 .await;
             });
@@ -1002,12 +1035,9 @@ async fn start_service_internal(
         }
         "SigBridge" => {
             let bridge_app = app.clone();
-            let (tx, _rx) = watch::channel(false);
+            let (tx, rx) = watch::channel(false);
             tauri::async_runtime::spawn(async move {
-                // The bridge binds 127.0.0.1:9001 and serves forever. The
-                // shutdown_signals guard above prevents a double-bind; the
-                // receiver is intentionally dropped (SigBridge is alwaysOn).
-                bridge::start_ws_server(bridge_app).await;
+                bridge::start_ws_server(bridge_app, rx).await;
             });
             tx
         }
@@ -3254,6 +3284,7 @@ pub(crate) fn security_preferences_changed(
         || grace::clamp_grace_minutes(current.signing_grace_period_minutes)
             != grace::clamp_grace_minutes(next.signing_grace_period_minutes)
         || current.custom_origin != next.custom_origin
+        || current.allow_localhost_dev_origins != next.allow_localhost_dev_origins
 }
 
 #[tauri::command]
@@ -5855,13 +5886,21 @@ pub fn run() {
             // before a Ready vault exists (no identity to sign for). The
             // FirstRunGateway triggers it via `start_ready_services`.
             if vault::vault_status(&app_handle) == vault::VaultStatus::Ready {
-                let ws_handle = app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    bridge::start_ws_server(ws_handle).await;
-                });
+                let state = app_handle.state::<ServiceState>();
+                if !state.shutdown_signals.lock().unwrap().contains_key("SigBridge") {
+                    let (ws_tx, ws_rx) = tokio::sync::watch::channel(false);
+                    state
+                        .shutdown_signals
+                        .lock()
+                        .unwrap()
+                        .insert("SigBridge".to_string(), ws_tx);
+                    let ws_handle = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        bridge::start_ws_server(ws_handle, ws_rx).await;
+                    });
+                }
 
                 // Spawn persistent pairing mesh listener on relay.iyou.me
-                let state = app_handle.state::<ServiceState>();
                 if !state.shutdown_signals.lock().unwrap().contains_key("PairingMesh") {
                     let (tx, rx) = tokio::sync::watch::channel(false);
                     state.shutdown_signals.lock().unwrap().insert("PairingMesh".to_string(), tx);
@@ -6186,6 +6225,7 @@ mod tests {
             simple_mode: false,
             appearance: "obsidian".to_string(),
             custom_origin: Some("https://satellite.example.org".to_string()),
+            allow_localhost_dev_origins: false,
         };
 
         let json = serde_json::to_string(&prefs).expect("Should serialize");

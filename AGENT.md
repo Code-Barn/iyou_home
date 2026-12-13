@@ -146,8 +146,7 @@ Identity keys are derived deterministically from a single 32-byte cryptographic 
 
 ## 5. WebSocket Bridge Protocol (`wss://home.iyou.me:9001`)
 
-The Signature Bridge terminates TLS natively with runtime certificate loading from `{app_data}/certs/` **only when an operator has manually provisioned both `production.crt` and `production.key`**; otherwise it falls back to an ephemeral in-memory self-signed authority. **Zero private key material is compiled into the binary (SEC-002).** It provides PNA pre-flights:
-`Access-Control-Allow-Origin: *` and `Access-Control-Allow-Private-Network: true`.
+The Signature Bridge terminates TLS natively with runtime certificate loading from `{app_data}/certs/` **only when an operator has manually provisioned valid, unexpired `production.crt` and `production.key`**; otherwise it uses the opt-in per-device Local Enclave CA (`local_ca.{crt,key}`) to mint in-memory 24-hour ephemeral leaves or falls back to an ephemeral in-memory self-signed authority. **Zero private key material is compiled into the binary (SEC-002).** All PNA pre-flights, HTTP probes, and WebSocket upgrades strictly validate both the `Host` header (`home.iyou.me:9001`, `127.0.0.1:9001`, `localhost:9001`, `[::1]:9001` — DNS rebinding defense) and the `Origin` allowlist (`https://iyou.me`, `https://*.iyou.me`, `tauri://localhost`, `https://tauri.localhost`, plus optional `custom_origin`; plaintext `http://localhost:*` / `127.0.0.1:*` / `[::1]:*` are gated to debug builds or explicit `allow_localhost_dev_origins` opt-in), reflecting only the validated `Origin` with `Vary: Origin`, narrowed `Access-Control-Allow-Headers`, and `Access-Control-Allow-Private-Network: true` (SEC-006). Sibling loopback daemons (`:5222`, `:9002`, `:9003`) enforce matching `Host` and `Origin` checks, and Blossom `PUT`/`DELETE` require signed NIP-98 / BUD-01 Nostr authorization.
 
 ### 5.1 Inbound Frame Dispatch Matrix
 
@@ -165,6 +164,7 @@ The Signature Bridge terminates TLS natively with runtime certificate loading fr
 | `POLY_CREDENTIAL_REQUEST` | iyou_poly | Selects matching credential, orders by fidelity/expiration, acquires `PopupGuard`, prompts user, returns VP. |
 | `OMNI_SIGN_REQUEST` (`POLY_V2`) | iyou_poly Headless | Validates schema, signs ballot with Ed25519 without popup, returns Kind 1112 envelope. |
 | `SYNC_TO_HOME_REQUEST` | Satellite Mirroring | Ingests batch Nostr events into local SQLite (`:9003`), mirrors Blossom media blobs into local storage (`:9002`), updates sync high-water mark. |
+| `ENCLAVE_ATTESTATION_REQUEST` | SEC-006 Enclave Identity Pinning | Returns `BRIDGE_HELLO` (`nonce`, `enclave_did`, `cert_spki_sha256`, `issued_at`, Ed25519 `sig` when unlocked; unsigned status metadata when locked) to defeat local port-squatting. |
 | `ENCLAVE_DIAGNOSTIC_QUERY` | Enclave Diagnostic Probes | Evaluates local daemon statuses, key custody readiness, gossip mesh count, and backup freshness without leaking private keys. |
 
 ### 5.2 Outbound Multi-Client Fan-Out (`profile_sync`)

@@ -24,8 +24,29 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio_tungstenite::accept_async;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    ErrorResponse as WsErrorResponse, Request as WsRequest, Response as WsResponse,
+};
 use tokio_tungstenite::tungstenite::Message;
+
+/// Validate a Nostr Relay (`:9003`) WebSocket upgrade handshake against the
+/// SEC-006 `Host` (`:9003`) and `Origin` allowlists.
+pub fn validate_nostr_ws_upgrade(
+    request: &WsRequest,
+    response: WsResponse,
+    custom_origin: Option<&str>,
+    allow_localhost_dev: bool,
+) -> Result<WsResponse, WsErrorResponse> {
+    crate::bridge::validate_ws_upgrade_origin_for_port(
+        request,
+        response,
+        9003,
+        custom_origin,
+        allow_localhost_dev,
+    )
+    .map(|(res, _origin)| res)
+}
 
 pub async fn start_relay(
     db_path: PathBuf,
@@ -34,6 +55,8 @@ pub async fn start_relay(
     mut shutdown_rx: watch::Receiver<bool>,
     vault_pubkey_b64: String,
     moderation_db_path: Option<PathBuf>,
+    custom_origin: Option<String>,
+    allow_localhost_dev: bool,
 ) {
     let db = match init_db(&db_path) {
         Ok(db) => Arc::new(Mutex::new(db)),
@@ -58,8 +81,17 @@ pub async fn start_relay(
                         let db = db.clone();
                         let pubkey = vault_pubkey_b64.clone();
                         let moderation = moderation_db_path.clone();
+                        let custom_origin = custom_origin.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, db, pubkey, moderation).await;
+                            handle_connection(
+                                stream,
+                                db,
+                                pubkey,
+                                moderation,
+                                custom_origin,
+                                allow_localhost_dev,
+                            )
+                            .await;
                         });
                     }
                     Err(e) => {
@@ -130,11 +162,17 @@ async fn handle_connection(
     db: Arc<Mutex<rusqlite::Connection>>,
     vault_pubkey_b64: String,
     moderation_db_path: Option<PathBuf>,
+    custom_origin: Option<String>,
+    allow_localhost_dev: bool,
 ) {
-    let ws_stream = match accept_async(stream).await {
+    let ws_stream = match accept_hdr_async(stream, move |req: &WsRequest, res: WsResponse| {
+        validate_nostr_ws_upgrade(req, res, custom_origin.as_deref(), allow_localhost_dev)
+    })
+    .await
+    {
         Ok(ws) => ws,
         Err(e) => {
-            eprintln!("Nostr WS handshake failed: {}", e);
+            eprintln!("Nostr WS handshake rejected/failed: {}", e);
             return;
         }
     };
@@ -576,5 +614,53 @@ mod tests {
         let reingested = ingest_batch_events(&events, &db).unwrap();
         assert_eq!(reingested, 0);
         assert_eq!(count_events(&db).unwrap(), 2);
+    }
+
+    #[test]
+    fn test_sec006_nostr_relay_ws_origin_and_host_enforcement() {
+        // 1. Valid Host (:9003) + trusted Origin passes
+        let req_ok = WsRequest::builder()
+            .uri("/")
+            .header("Host", "127.0.0.1:9003")
+            .header("Origin", "https://wun.iyou.me")
+            .body(())
+            .unwrap();
+        let res_ok = validate_nostr_ws_upgrade(&req_ok, WsResponse::new(()), None, false)
+            .expect("Trusted origin on :9003 must pass");
+        assert_eq!(
+            res_ok
+                .headers()
+                .get("Access-Control-Allow-Origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://wun.iyou.me")
+        );
+
+        // 2. Disallowed Origin rejected
+        let req_evil = WsRequest::builder()
+            .uri("/")
+            .header("Host", "127.0.0.1:9003")
+            .header("Origin", "https://evil.example.com")
+            .body(())
+            .unwrap();
+        assert!(validate_nostr_ws_upgrade(&req_evil, WsResponse::new(()), None, false).is_err());
+
+        // 3. Spoofed Host rejected
+        let req_bad_host = WsRequest::builder()
+            .uri("/")
+            .header("Host", "attacker.example:9003")
+            .header("Origin", "https://wun.iyou.me")
+            .body(())
+            .unwrap();
+        assert!(validate_nostr_ws_upgrade(&req_bad_host, WsResponse::new(()), None, false).is_err());
+
+        // 4. Plaintext http://localhost rejected when allow_localhost_dev = false
+        let req_http = WsRequest::builder()
+            .uri("/")
+            .header("Host", "localhost:9003")
+            .header("Origin", "http://localhost:5173")
+            .body(())
+            .unwrap();
+        assert!(validate_nostr_ws_upgrade(&req_http, WsResponse::new(()), None, false).is_err());
+        assert!(validate_nostr_ws_upgrade(&req_http, WsResponse::new(()), None, true).is_ok());
     }
 }

@@ -24,9 +24,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
-use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, SEC_WEBSOCKET_PROTOCOL, HeaderName, HeaderValue};
+use http::header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use tokio_tungstenite::accept_hdr_async;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::handshake::server::{
+    ErrorResponse as WsErrorResponse, Request, Response,
+};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::certs::{resolve_tls_assets, ReadBuffered};
@@ -311,8 +313,60 @@ pub async fn start_prosody_daemon(
     shutdown_rx: watch::Receiver<bool>,
     xmpp_pass: String,
     cert_dir: std::path::PathBuf,
+    custom_origin: Option<String>,
+    allow_localhost_dev: bool,
 ) {
-    start_xmpp_server(listener, listener_v6, shutdown_rx, xmpp_pass, cert_dir).await;
+    start_xmpp_server(
+        listener,
+        listener_v6,
+        shutdown_rx,
+        xmpp_pass,
+        cert_dir,
+        custom_origin,
+        allow_localhost_dev,
+    )
+    .await;
+}
+
+/// Build an XMPP `:5222` HTTP `OPTIONS` preflight response enforcing both
+/// `Host` validation (`:5222`) and the strict `Origin` allowlist (SEC-006).
+pub fn build_xmpp_preflight_response(
+    http_request: &str,
+    custom_origin: Option<&str>,
+    allow_localhost_dev: bool,
+) -> (u16, String) {
+    crate::bridge::build_http_preflight_response_for_port(
+        http_request,
+        5222,
+        custom_origin,
+        allow_localhost_dev,
+    )
+}
+
+/// Validate an XMPP `:5222` WebSocket upgrade handshake (`Host` + `Origin`),
+/// echoing `Sec-WebSocket-Protocol: xmpp` when requested (SEC-006).
+pub fn validate_xmpp_ws_upgrade(
+    request: &Request,
+    response: Response,
+    custom_origin: Option<&str>,
+    allow_localhost_dev: bool,
+) -> Result<Response, WsErrorResponse> {
+    let (mut res, _origin) = crate::bridge::validate_ws_upgrade_origin_for_port(
+        request,
+        response,
+        5222,
+        custom_origin,
+        allow_localhost_dev,
+    )?;
+    if let Some(protocol) = request.headers().get(SEC_WEBSOCKET_PROTOCOL) {
+        if protocol.to_str().unwrap_or("").contains("xmpp") {
+            res.headers_mut().insert(
+                SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("xmpp"),
+            );
+        }
+    }
+    Ok(res)
 }
 
 pub async fn start_xmpp_server(
@@ -321,6 +375,8 @@ pub async fn start_xmpp_server(
     mut shutdown_rx: watch::Receiver<bool>,
     xmpp_pass: String,
     cert_dir: std::path::PathBuf,
+    custom_origin: Option<String>,
+    allow_localhost_dev: bool,
 ) {
     let clients: ClientRoutes = Arc::new(Mutex::new(HashMap::new()));
     let rooms: RoomRegistry = Arc::new(Mutex::new(HashMap::new()));
@@ -362,13 +418,35 @@ pub async fn start_xmpp_server(
                         let pass = xmpp_pass.clone();
                         let clients = clients.clone();
                         let rooms = rooms.clone();
+                        let custom_origin = custom_origin.clone();
                         tokio::spawn(async move {
-                            match acceptor.accept(stream).await {
-                                Ok(tls_stream) => {
-                                    handle_connection(tls_stream, pass, clients, rooms).await;
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(
+                                    crate::bridge::TLS_HANDSHAKE_TIMEOUT_SECS,
+                                ),
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    handle_connection(
+                                        tls_stream,
+                                        pass,
+                                        clients,
+                                        rooms,
+                                        custom_origin,
+                                        allow_localhost_dev,
+                                    )
+                                    .await;
                                 }
-                                Err(e) => {
+                                Ok(Err(e)) => {
                                     eprintln!("XMPP TLS handshake failed from {:?}: {}", peer, e);
+                                }
+                                Err(_) => {
+                                    eprintln!(
+                                        "XMPP TLS handshake timed out after {}s from {:?}",
+                                        crate::bridge::TLS_HANDSHAKE_TIMEOUT_SECS, peer
+                                    );
                                 }
                             }
                         });
@@ -391,6 +469,8 @@ async fn handle_connection<S>(
     password: String,
     clients: ClientRoutes,
     rooms: RoomRegistry,
+    custom_origin: Option<String>,
+    allow_localhost_dev: bool,
 )
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -402,29 +482,34 @@ where
     };
 
     let data = &head[..n];
-    let first_line_lines: Vec<String> = String::from_utf8_lossy(data)
+    let text = String::from_utf8_lossy(data);
+    let first_line_lines: Vec<String> = text
         .lines()
         .take(1)
         .map(|l| l.trim().to_string())
         .collect();
     let first_line = first_line_lines.first().map(String::as_str).unwrap_or("");
 
-    // CORS / PNA preflight for browsers on the private network.
+    // SEC-006: Strict Host (:5222) + Origin PNA preflight validation (never `*`).
     if first_line.starts_with("OPTIONS") {
-        let resp = "HTTP/1.1 204 No Content\r\n\
-            Access-Control-Allow-Origin: *\r\n\
-            Access-Control-Allow-Private-Network: true\r\n\
-            Access-Control-Allow-Methods: GET, OPTIONS\r\n\
-            Access-Control-Allow-Headers: sec-websocket-protocol, sec-websocket-version, sec-websocket-key, content-type\r\n\
-            Access-Control-Max-Age: 86400\r\n\
-            Connection: close\r\n\r\n";
+        let (_status, resp) =
+            build_xmpp_preflight_response(&text, custom_origin.as_deref(), allow_localhost_dev);
         let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.flush().await;
         return;
     }
 
     if is_websocket_upgrade(data) {
         let buffered = ReadBuffered::new(stream, head[..n].to_vec());
-        handle_xmpp_ws_connection(buffered, password, clients, rooms).await;
+        handle_xmpp_ws_connection(
+            buffered,
+            password,
+            clients,
+            rooms,
+            custom_origin,
+            allow_localhost_dev,
+        )
+        .await;
     } else {
         let buffered = ReadBuffered::new(stream, head[..n].to_vec());
         handle_xmpp_connection(buffered, password, clients, rooms).await;
@@ -457,30 +542,22 @@ async fn handle_xmpp_ws_connection<S>(
     password: String,
     clients: ClientRoutes,
     rooms: RoomRegistry,
+    custom_origin: Option<String>,
+    allow_localhost_dev: bool,
 )
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let ws_stream = match accept_hdr_async(stream, |request: &Request, mut response: Response| {
-        // PNA safety-allow access for browser clients on the private network.
-        response.headers_mut().insert(
-            ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static("*"),
-        );
-        response.headers_mut().insert(
-            HeaderName::from_static("access-control-allow-private-network"),
-            HeaderValue::from_static("true"),
-        );
-        if let Some(protocol) = request.headers().get(SEC_WEBSOCKET_PROTOCOL) {
-            if protocol.to_str().unwrap_or("").contains("xmpp") {
-                response.headers_mut().insert(
-                    SEC_WEBSOCKET_PROTOCOL,
-                    HeaderValue::from_static("xmpp"),
-                );
-            }
-        }
-        Ok(response)
-    }).await {
+    let ws_stream = match accept_hdr_async(stream, move |request: &Request, response: Response| {
+        validate_xmpp_ws_upgrade(
+            request,
+            response,
+            custom_origin.as_deref(),
+            allow_localhost_dev,
+        )
+    })
+    .await
+    {
         Ok(ws) => ws,
         Err(e) => {
             eprintln!("XMPP WS handshake failed: {}", e);
@@ -1514,5 +1591,59 @@ mod tests {
 
         // Room is deleted
         assert!(rooms.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_sec006_prosody_strict_origin_and_host_checks() {
+        // 1. OPTIONS with valid Host (:5222) and trusted Origin -> 200, reflects exact Origin (no `*`)
+        let ok_opts = "OPTIONS /xmpp-websocket HTTP/1.1\r\nHost: home.iyou.me:5222\r\nOrigin: https://chat.iyou.me\r\n\r\n";
+        let (status, resp) = build_xmpp_preflight_response(ok_opts, None, false);
+        assert_eq!(status, 200);
+        assert!(resp.contains("Access-Control-Allow-Origin: https://chat.iyou.me\r\n"));
+        assert!(!resp.contains("Access-Control-Allow-Origin: *"));
+
+        // 2. OPTIONS with wrong port or spoofed Host -> 403
+        let bad_host = "OPTIONS /xmpp-websocket HTTP/1.1\r\nHost: evil.example:5222\r\nOrigin: https://chat.iyou.me\r\n\r\n";
+        let (status, _) = build_xmpp_preflight_response(bad_host, None, false);
+        assert_eq!(status, 403);
+
+        // 3. OPTIONS with disallowed Origin -> 403
+        let bad_origin = "OPTIONS /xmpp-websocket HTTP/1.1\r\nHost: home.iyou.me:5222\r\nOrigin: https://evil.example.com\r\n\r\n";
+        let (status, _) = build_xmpp_preflight_response(bad_origin, None, false);
+        assert_eq!(status, 403);
+
+        // 4. WS upgrade accepts https://chat.iyou.me on :5222 and echoes xmpp subprotocol
+        let req_ok = Request::builder()
+            .uri("/xmpp-websocket")
+            .header("Host", "home.iyou.me:5222")
+            .header("Origin", "https://chat.iyou.me")
+            .header(SEC_WEBSOCKET_PROTOCOL, "xmpp")
+            .body(())
+            .unwrap();
+        let res_ok = validate_xmpp_ws_upgrade(&req_ok, Response::new(()), None, false)
+            .expect("Valid XMPP upgrade must succeed");
+        assert_eq!(
+            res_ok
+                .headers()
+                .get("Access-Control-Allow-Origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://chat.iyou.me")
+        );
+        assert_eq!(
+            res_ok
+                .headers()
+                .get(SEC_WEBSOCKET_PROTOCOL)
+                .and_then(|v| v.to_str().ok()),
+            Some("xmpp")
+        );
+
+        // 5. WS upgrade rejects untrusted origin or wrong Host port
+        let req_bad = Request::builder()
+            .uri("/xmpp-websocket")
+            .header("Host", "home.iyou.me:9001")
+            .header("Origin", "https://chat.iyou.me")
+            .body(())
+            .unwrap();
+        assert!(validate_xmpp_ws_upgrade(&req_bad, Response::new(()), None, false).is_err());
     }
 }

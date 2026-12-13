@@ -355,7 +355,37 @@ fn normalize_origin(raw: &str, strip_trailing_slash: bool) -> Option<String> {
     }
 }
 
-pub fn is_allowed_origin(origin: &str) -> bool {
+/// Explicit CORS allowlist headers for loopback PNA/WebSocket handshakes (SEC-006).
+pub const ALLOWED_CORS_HEADERS: &str =
+    "content-type, sec-websocket-protocol, sec-websocket-version, sec-websocket-key, x-iyou-bridge-token";
+
+/// TLS handshake timeout protecting loopback listeners from stalled-socket FD exhaustion.
+pub const TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 5;
+
+/// Validate HTTP `Host` header against explicit loopback + `home.iyou.me` authorities
+/// for the given daemon `port` (DNS rebinding defense, SEC-006).
+pub fn is_allowed_host_for_port(host: &str, port: u16) -> bool {
+    let normalized = host.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    normalized == format!("home.iyou.me:{}", port)
+        || normalized == format!("127.0.0.1:{}", port)
+        || normalized == format!("localhost:{}", port)
+        || normalized == format!("[::1]:{}", port)
+}
+
+/// Evaluate whether `origin` is permitted under the SEC-006 allowlist policy.
+///
+/// Plaintext `http://localhost:*`, `http://127.0.0.1:*`, and `http://[::1]:*`
+/// are strictly gated on `allow_localhost_dev` (which defaults to `true` only
+/// in debug builds, and `false` in release builds unless the operator explicitly
+/// enables `allow_localhost_dev_origins`).
+pub fn is_allowed_origin_with_policy(
+    origin: &str,
+    custom_origin: Option<&str>,
+    allow_localhost_dev: bool,
+) -> bool {
     let origin_clean = origin.trim();
     if origin_clean.is_empty() {
         return false;
@@ -370,31 +400,29 @@ pub fn is_allowed_origin(origin: &str) -> bool {
         None => return false,
     };
 
-    match scheme {
+    let builtin_allowed = match scheme {
         "tauri" => host == "localhost" && port.is_none(),
         "https" => {
             if host == "tauri.localhost" && port.is_none() {
-                return true;
+                true
+            } else if host == "iyou.me" {
+                true
+            } else if let Some(prefix) = host.strip_suffix(".iyou.me") {
+                is_valid_subdomain_prefix(prefix)
+            } else {
+                host == "localhost" || host == "127.0.0.1" || host == "[::1]"
             }
-            if host == "iyou.me" {
-                return true;
-            }
-            if let Some(prefix) = host.strip_suffix(".iyou.me") {
-                if is_valid_subdomain_prefix(prefix) {
-                    return true;
-                }
-            }
-            host == "localhost" || host == "127.0.0.1" || host == "[::1]"
         }
-        "http" => host == "localhost" || host == "127.0.0.1" || host == "[::1]",
+        "http" => {
+            allow_localhost_dev && (host == "localhost" || host == "127.0.0.1" || host == "[::1]")
+        }
         _ => false,
-    }
-}
+    };
 
-pub fn is_allowed_origin_with_custom(origin: &str, custom_origin: Option<&str>) -> bool {
-    if is_allowed_origin(origin) {
+    if builtin_allowed {
         return true;
     }
+
     let Some(custom_raw) = custom_origin else {
         return false;
     };
@@ -407,61 +435,116 @@ pub fn is_allowed_origin_with_custom(origin: &str, custom_origin: Option<&str>) 
     normalized_origin == normalized_custom
 }
 
-/// Build an HTTP `OPTIONS` (PNA preflight) response strictly enforcing the origin allowlist.
-/// Returns `(status_code, raw_http_response)`. Disallowed or missing origins receive `403 Forbidden`
-/// with zero `Access-Control-Allow-Origin` or `Access-Control-Allow-Private-Network` headers.
+pub fn is_allowed_origin(origin: &str) -> bool {
+    is_allowed_origin_with_policy(origin, None, cfg!(debug_assertions))
+}
+
+pub fn is_allowed_origin_with_custom(origin: &str, custom_origin: Option<&str>) -> bool {
+    is_allowed_origin_with_policy(origin, custom_origin, cfg!(debug_assertions))
+}
+
+/// Build an HTTP `OPTIONS` (PNA preflight) response strictly enforcing both
+/// `Host` validation (DNS rebinding defense) and the `Origin` allowlist for
+/// `port`. Disallowed or missing headers receive `403 Forbidden` with zero
+/// CORS/PNA headers.
+pub fn build_http_preflight_response_for_port(
+    http_request: &str,
+    port: u16,
+    custom_origin: Option<&str>,
+    allow_localhost_dev: bool,
+) -> (u16, String) {
+    let host = extract_header(http_request, "host");
+    match host {
+        Some(ref h) if is_allowed_host_for_port(h, port) => {}
+        _ => {
+            return (
+                403,
+                "HTTP/1.1 403 Forbidden\r\n\
+Content-Type: text/plain\r\n\
+Content-Length: 14\r\n\
+Connection: close\r\n\r\n\
+Host forbidden"
+                    .to_string(),
+            );
+        }
+    }
+
+    let origin = extract_header(http_request, "origin");
+    match origin {
+        Some(ref o) if is_allowed_origin_with_policy(o, custom_origin, allow_localhost_dev) => {
+            let response = format!(
+                "HTTP/1.1 200 OK\r\n\
+Access-Control-Allow-Origin: {}\r\n\
+Vary: Origin\r\n\
+Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+Access-Control-Allow-Headers: {}\r\n\
+Access-Control-Allow-Private-Network: true\r\n\
+Content-Length: 0\r\n\
+Connection: keep-alive\r\n\r\n",
+                o.trim(),
+                ALLOWED_CORS_HEADERS
+            );
+            (200, response)
+        }
+        _ => (
+            403,
+            "HTTP/1.1 403 Forbidden\r\n\
+Content-Type: text/plain\r\n\
+Content-Length: 16\r\n\
+Connection: close\r\n\r\n\
+Origin forbidden"
+                .to_string(),
+        ),
+    }
+}
+
+/// Build an HTTP `OPTIONS` (PNA preflight) response for Port 9001.
 pub fn build_http_preflight_response(
     http_request: &str,
     custom_origin: Option<&str>,
 ) -> (u16, String) {
-    let origin = extract_header(http_request, "origin");
-    match origin {
-        Some(ref o) if is_allowed_origin_with_custom(o, custom_origin) => {
-            let response = format!(
-                "HTTP/1.1 200 OK\r\n\
-Access-Control-Allow-Origin: {}\r\n\
-Vary: Origin\r\n\
-Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-Access-Control-Allow-Headers: *\r\n\
-Access-Control-Allow-Private-Network: true\r\n\
-Content-Length: 0\r\n\
-Connection: keep-alive\r\n\r\n",
-                o.trim()
-            );
-            (200, response)
-        }
-        _ => (
-            403,
-            "HTTP/1.1 403 Forbidden\r\n\
-Content-Type: text/plain\r\n\
-Content-Length: 16\r\n\
-Connection: close\r\n\r\n\
-Origin forbidden"
-                .to_string(),
-        ),
-    }
+    build_http_preflight_response_for_port(http_request, 9001, custom_origin, cfg!(debug_assertions))
 }
 
-/// Build an HTTP fallback probe response strictly enforcing the origin allowlist.
-/// Disallowed or missing origins receive `403 Forbidden` with zero CORS/PNA headers.
-pub fn build_http_probe_response(
+/// Build an HTTP fallback probe response strictly enforcing `Host` and `Origin`
+/// allowlists for `port`.
+pub fn build_http_probe_response_for_port(
     http_request: &str,
+    port: u16,
     custom_origin: Option<&str>,
+    allow_localhost_dev: bool,
 ) -> (u16, String) {
+    let host = extract_header(http_request, "host");
+    match host {
+        Some(ref h) if is_allowed_host_for_port(h, port) => {}
+        _ => {
+            return (
+                403,
+                "HTTP/1.1 403 Forbidden\r\n\
+Content-Type: text/plain\r\n\
+Content-Length: 14\r\n\
+Connection: close\r\n\r\n\
+Host forbidden"
+                    .to_string(),
+            );
+        }
+    }
+
     let origin = extract_header(http_request, "origin");
     match origin {
-        Some(ref o) if is_allowed_origin_with_custom(o, custom_origin) => {
+        Some(ref o) if is_allowed_origin_with_policy(o, custom_origin, allow_localhost_dev) => {
             let response = format!(
                 "HTTP/1.1 200 OK\r\n\
 Access-Control-Allow-Origin: {}\r\n\
 Vary: Origin\r\n\
 Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-Access-Control-Allow-Headers: *\r\n\
+Access-Control-Allow-Headers: {}\r\n\
 Access-Control-Allow-Private-Network: true\r\n\
 Content-Type: text/plain\r\n\
 Content-Length: 2\r\n\
 Connection: close\r\n\r\nOK",
-                o.trim()
+                o.trim(),
+                ALLOWED_CORS_HEADERS
             );
             (200, response)
         }
@@ -477,14 +560,40 @@ Origin forbidden"
     }
 }
 
-/// Validate the WebSocket upgrade `Origin` header before completing the 101 handshake,
-/// returning both the upgraded `WsResponse` and the verified `Origin` string.
-/// Rejects missing or non-allowlisted origins with HTTP `403 Forbidden`.
-pub fn validate_ws_upgrade_origin_capturing(
+/// Build an HTTP fallback probe response for Port 9001.
+pub fn build_http_probe_response(
+    http_request: &str,
+    custom_origin: Option<&str>,
+) -> (u16, String) {
+    build_http_probe_response_for_port(http_request, 9001, custom_origin, cfg!(debug_assertions))
+}
+
+/// Validate both the WebSocket upgrade `Host` and `Origin` headers for `port`
+/// before completing the 101 handshake, returning `(WsResponse, verified_origin)`.
+/// Rejects missing/disallowed `Host` or `Origin` with HTTP `403 Forbidden`.
+pub fn validate_ws_upgrade_origin_for_port(
     req: &WsRequest,
     mut res: WsResponse,
+    port: u16,
     custom_origin: Option<&str>,
+    allow_localhost_dev: bool,
 ) -> Result<(WsResponse, String), WsErrorResponse> {
+    let host_header = req
+        .headers()
+        .get("Host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+
+    match host_header {
+        Some(h) if is_allowed_host_for_port(h, port) => {}
+        _ => {
+            let mut err_res = WsErrorResponse::new(Some("Host forbidden".to_string()));
+            *err_res.status_mut() = WsStatusCode::FORBIDDEN;
+            return Err(err_res);
+        }
+    }
+
     let origin_header = req
         .headers()
         .get("Origin")
@@ -492,7 +601,9 @@ pub fn validate_ws_upgrade_origin_capturing(
         .map(str::trim);
 
     let allowed_origin = match origin_header {
-        Some(o) if is_allowed_origin_with_custom(o, custom_origin) => o.to_string(),
+        Some(o) if is_allowed_origin_with_policy(o, custom_origin, allow_localhost_dev) => {
+            o.to_string()
+        }
         _ => {
             let mut err_res = WsErrorResponse::new(Some("Origin forbidden".to_string()));
             *err_res.status_mut() = WsStatusCode::FORBIDDEN;
@@ -511,7 +622,7 @@ pub fn validate_ws_upgrade_origin_capturing(
     );
     res.headers_mut().insert(
         "Access-Control-Allow-Headers",
-        WsHeaderValue::from_static("*"),
+        WsHeaderValue::from_static(ALLOWED_CORS_HEADERS),
     );
     res.headers_mut().insert(
         "Access-Control-Allow-Private-Network",
@@ -520,8 +631,17 @@ pub fn validate_ws_upgrade_origin_capturing(
     Ok((res, allowed_origin))
 }
 
-/// Validate the WebSocket upgrade `Origin` header before completing the 101 handshake.
-/// Rejects missing or non-allowlisted origins with HTTP `403 Forbidden`.
+/// Validate the WebSocket upgrade `Host` + `Origin` headers for Port 9001,
+/// returning both the upgraded `WsResponse` and the verified `Origin` string.
+pub fn validate_ws_upgrade_origin_capturing(
+    req: &WsRequest,
+    res: WsResponse,
+    custom_origin: Option<&str>,
+) -> Result<(WsResponse, String), WsErrorResponse> {
+    validate_ws_upgrade_origin_for_port(req, res, 9001, custom_origin, cfg!(debug_assertions))
+}
+
+/// Validate the WebSocket upgrade `Host` + `Origin` headers for Port 9001.
 pub fn validate_ws_upgrade_origin(
     req: &WsRequest,
     res: WsResponse,
@@ -637,14 +757,21 @@ async fn handle_ws_connection<S>(stream: S, app_handle: AppHandle)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let custom_origin = crate::load_preferences(&app_handle).custom_origin;
+    let prefs = crate::load_preferences(&app_handle);
+    let custom_origin = prefs.custom_origin;
+    let allow_localhost_dev = cfg!(debug_assertions) || prefs.allow_localhost_dev_origins;
     let captured_origin: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let captured_origin_cb = captured_origin.clone();
     let cors_callback = move |req: &WsRequest, res: WsResponse| {
         println!("DEBUG: Handshake callback triggered");
         println!("DEBUG: Request method: {:?}", req.method());
-        let (ws_res, verified_origin) =
-            validate_ws_upgrade_origin_capturing(req, res, custom_origin.as_deref())?;
+        let (ws_res, verified_origin) = validate_ws_upgrade_origin_for_port(
+            req,
+            res,
+            9001,
+            custom_origin.as_deref(),
+            allow_localhost_dev,
+        )?;
         if let Ok(mut slot) = captured_origin_cb.lock() {
             *slot = Some(verified_origin);
         }
@@ -723,6 +850,7 @@ where
                                 || t.contains("\"profile_sync\"")
                                 || t.contains("\"signature\"")
                                 || t.contains("\"OMNI_SIGN_RESPONSE\"")
+                                || t.contains("\"BRIDGE_HELLO\"")
                                 || t.contains("\"OFFLINE_CHALLENGE_RESPONSE\"")
                                 || t.contains("\"OFFLINE_ASSERTION\"")
                         }
@@ -781,6 +909,42 @@ where
                 if json["type"] == "ping" {
                     println!("DEBUG: Ping received, sending pong via response_tx");
                     let _ = response_tx.send(Message::Text("{\"type\":\"pong\"}".into()));
+                    continue;
+                } else if json["type"] == "ENCLAVE_ATTESTATION_REQUEST"
+                    || json["action"] == "ENCLAVE_ATTESTATION_REQUEST"
+                {
+                    let nonce = json
+                        .get("nonce")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let req_id = extract_req_id(&json);
+                    let cert_spki_sha256 = app_handle
+                        .path()
+                        .app_local_data_dir()
+                        .ok()
+                        .map(|d| crate::certs::check_tls_status_in_dir(&d.join("certs")).spki_sha256)
+                        .unwrap_or_default();
+                    let locked = crate::enclave_is_locked(&app_handle);
+                    let vault_opt = if locked {
+                        None
+                    } else {
+                        crate::vault::load_vault(&app_handle).ok()
+                    };
+                    let now_unix = crate::grace::current_unix_secs();
+                    let mut resp = match build_bridge_hello_attestation(
+                        nonce,
+                        &cert_spki_sha256,
+                        locked,
+                        vault_opt.as_ref(),
+                        now_unix,
+                    ) {
+                        Ok(hello) => hello,
+                        Err(err) => err,
+                    };
+                    if let Some(ref rid) = req_id {
+                        resp["req_id"] = serde_json::Value::String(rid.clone());
+                    }
+                    let _ = response_tx.send(Message::Text(resp.to_string().into()));
                     continue;
                 } else if json["type"] == "ENCLAVE_DIAGNOSTIC_QUERY"
                     || json["type"] == "DIAGNOSTIC_PROBE"
@@ -2002,9 +2166,14 @@ where
         if data.starts_with(b"OPTIONS") {
             println!("OPTIONS pre-flight received (TLS)");
             let text = String::from_utf8_lossy(data);
-            let custom_origin = crate::load_preferences(&app_handle).custom_origin;
-            let (status, response) =
-                build_http_preflight_response(&text, custom_origin.as_deref());
+            let prefs = crate::load_preferences(&app_handle);
+            let allow_localhost_dev = cfg!(debug_assertions) || prefs.allow_localhost_dev_origins;
+            let (status, response) = build_http_preflight_response_for_port(
+                &text,
+                9001,
+                prefs.custom_origin.as_deref(),
+                allow_localhost_dev,
+            );
 
             if let Err(e) = stream.write_all(response.as_bytes()).await {
                 eprintln!("Failed to write OPTIONS response: {}", e);
@@ -2035,8 +2204,14 @@ where
         } else {
             // General HTTP fallback (probe / diagnostics)
             let text = String::from_utf8_lossy(data);
-            let custom_origin = crate::load_preferences(&app_handle).custom_origin;
-            let (_status, response) = build_http_probe_response(&text, custom_origin.as_deref());
+            let prefs = crate::load_preferences(&app_handle);
+            let allow_localhost_dev = cfg!(debug_assertions) || prefs.allow_localhost_dev_origins;
+            let (_status, response) = build_http_probe_response_for_port(
+                &text,
+                9001,
+                prefs.custom_origin.as_deref(),
+                allow_localhost_dev,
+            );
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.flush().await;
             return;
@@ -2044,7 +2219,11 @@ where
     }
 }
 
-async fn listen_on_port(port: u16, app: AppHandle) {
+async fn listen_on_port(
+    port: u16,
+    app: AppHandle,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
     // SEC-002: TLS assets resolve strictly at runtime from the app data dir
     // (or fall back to an ephemeral local authority). No compile-time keys.
     let cert_dir = match app.path().app_local_data_dir() {
@@ -2104,25 +2283,46 @@ async fn listen_on_port(port: u16, app: AppHandle) {
     };
 
     loop {
-        match accept_dual_loopback(&listener_v4, listener_v6.as_ref()).await {
-            Ok((stream, peer)) => {
-                println!("TCP Connection received from: {:?}", peer);
-                let acceptor = acceptor.clone();
-                let app_handle = app.clone();
-                tokio::spawn(async move {
-                    match acceptor.accept(stream).await {
-                        Ok(tls_stream) => {
-                            handle_connection(tls_stream, app_handle).await;
-                        }
-                        Err(e) => {
-                            eprintln!("TLS handshake failed from {:?}: {}", peer, e);
-                        }
+        tokio::select! {
+            result = accept_dual_loopback(&listener_v4, listener_v6.as_ref()) => {
+                match result {
+                    Ok((stream, peer)) => {
+                        println!("TCP Connection received from: {:?}", peer);
+                        let acceptor = acceptor.clone();
+                        let app_handle = app.clone();
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    handle_connection(tls_stream, app_handle).await;
+                                }
+                                Ok(Err(e)) => {
+                                    eprintln!("TLS handshake failed from {:?}: {}", peer, e);
+                                }
+                                Err(_) => {
+                                    eprintln!(
+                                        "TLS handshake timed out after {}s from {:?}",
+                                        TLS_HANDSHAKE_TIMEOUT_SECS, peer
+                                    );
+                                }
+                            }
+                        });
                     }
-                });
+                    Err(e) => {
+                        eprintln!("Signature Bridge accept error: {}", e);
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
             }
-            Err(e) => {
-                eprintln!("Signature Bridge accept error: {}", e);
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    println!("Signature Bridge shutting down gracefully");
+                    break;
+                }
             }
         }
     }
@@ -2555,8 +2755,157 @@ pub(crate) fn handle_sign_handle_claim(
     }
 }
 
-pub async fn start_ws_server(app: AppHandle) {
-    listen_on_port(9001, app).await;
+/// Build a `BRIDGE_HELLO` enclave attestation response for `ENCLAVE_ATTESTATION_REQUEST` (SEC-006).
+///
+/// When unlocked, signs `iyou-bridge-hello/v1:<enclave_did>:<nonce>:<cert_spki_sha256>:<issued_at>`
+/// with the active eligible (non-L0) persona's Ed25519 key so satellite clients
+/// can verify they are speaking to the authentic local enclave rather than a
+/// rogue local process squatting on Port 9001.
+/// When locked, returns unsigned status metadata (`sig: null`, `locked: true`)
+/// without touching any private key material.
+pub fn build_bridge_hello_attestation(
+    nonce: &str,
+    cert_spki_sha256: &str,
+    enclave_locked: bool,
+    vault: Option<&crate::vault::VaultStore>,
+    issued_at: u64,
+) -> Result<serde_json::Value, serde_json::Value> {
+    use ed25519_dalek::Signer;
+
+    let clean_nonce = nonce.trim();
+    if clean_nonce.is_empty() || clean_nonce.len() > 256 {
+        return Err(serde_json::json!({
+            "type": "error",
+            "code": "ERR_INVALID_NONCE",
+            "message": "ENCLAVE_ATTESTATION_REQUEST requires a non-empty nonce (<= 256 chars)"
+        }));
+    }
+
+    if enclave_locked {
+        return Ok(serde_json::json!({
+            "type": "BRIDGE_HELLO",
+            "nonce": clean_nonce,
+            "enclave_did": serde_json::Value::Null,
+            "cert_spki_sha256": cert_spki_sha256,
+            "issued_at": issued_at,
+            "locked": true,
+            "sig": serde_json::Value::Null
+        }));
+    }
+
+    let Some(v) = vault else {
+        return Err(serde_json::json!({
+            "type": "error",
+            "code": "ERR_VAULT_UNAVAILABLE",
+            "message": "Vault unavailable for enclave attestation"
+        }));
+    };
+
+    let target = crate::vault::get_active_profile(v)
+        .ok()
+        .filter(|p| !crate::grace::is_persona_bridge_prohibited(p))
+        .or_else(|| v.public_persona().cloned())
+        .filter(|p| !crate::grace::is_persona_bridge_prohibited(p))
+        .ok_or_else(|| {
+            serde_json::json!({
+                "type": "error",
+                "code": "ERR_NO_PRIMARY_PERSONA",
+                "message": "No eligible non-anchor persona available for attestation"
+            })
+        })?;
+
+    let kp = crate::vault::get_profile_keypair(v, &target.profile_id).map_err(|e| {
+        serde_json::json!({
+            "type": "error",
+            "code": "ERR_KEY_DERIVATION_FAILED",
+            "message": format!("Failed to derive attestation keypair: {}", e)
+        })
+    })?;
+
+    let canonical = format!(
+        "iyou-bridge-hello/v1:{}:{}:{}:{}",
+        kp.did, clean_nonce, cert_spki_sha256, issued_at
+    );
+    let signature = kp.signing_key.sign(canonical.as_bytes());
+    let sig_hex = hex::encode(signature.to_bytes());
+
+    Ok(serde_json::json!({
+        "type": "BRIDGE_HELLO",
+        "nonce": clean_nonce,
+        "enclave_did": kp.did,
+        "cert_spki_sha256": cert_spki_sha256,
+        "issued_at": issued_at,
+        "locked": false,
+        "sig": sig_hex
+    }))
+}
+
+/// Cryptographically verify a signed `BRIDGE_HELLO` attestation frame against
+/// `expected_nonce` and `expected_spki_sha256` by decoding the `did:key:z...`
+/// (`0xed01` Ed25519 multicodec) public key and checking the Ed25519 signature.
+pub fn verify_bridge_hello_attestation(
+    hello: &serde_json::Value,
+    expected_nonce: &str,
+    expected_spki_sha256: &str,
+) -> bool {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    if hello.get("type").and_then(|v| v.as_str()) != Some("BRIDGE_HELLO") {
+        return false;
+    }
+    let Some(nonce) = hello.get("nonce").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Some(did) = hello.get("enclave_did").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Some(spki) = hello.get("cert_spki_sha256").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Some(issued_at) = hello.get("issued_at").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    let Some(sig_hex) = hello.get("sig").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if nonce != expected_nonce || spki != expected_spki_sha256 {
+        return false;
+    }
+    let Some(mb) = did.strip_prefix("did:key:z") else {
+        return false;
+    };
+    let Ok(decoded) = bs58::decode(mb).into_vec() else {
+        return false;
+    };
+    if decoded.len() != 34 || decoded[0] != 0xed || decoded[1] != 0x01 {
+        return false;
+    }
+    let mut pk_bytes = [0u8; 32];
+    pk_bytes.copy_from_slice(&decoded[2..34]);
+    let Ok(vk) = VerifyingKey::from_bytes(&pk_bytes) else {
+        return false;
+    };
+    let Ok(sig_bytes) = hex::decode(sig_hex) else {
+        return false;
+    };
+    if sig_bytes.len() != 64 {
+        return false;
+    }
+    let mut sig_arr = [0u8; 64];
+    sig_arr.copy_from_slice(&sig_bytes);
+    let sig = Signature::from_bytes(&sig_arr);
+    let canonical = format!(
+        "iyou-bridge-hello/v1:{}:{}:{}:{}",
+        did, nonce, spki, issued_at
+    );
+    vk.verify(canonical.as_bytes(), &sig).is_ok()
+}
+
+pub async fn start_ws_server(
+    app: AppHandle,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    listen_on_port(9001, app, shutdown_rx).await;
 }
 
 /// Build enclave diagnostics for loopback diagnostic probing without exposing private keys.
@@ -3473,6 +3822,106 @@ mod tests {
             .expect_err("missing Origin must be rejected");
         assert_eq!(err_missing.status(), WsStatusCode::FORBIDDEN);
         assert!(err_missing.headers().get("Access-Control-Allow-Origin").is_none());
+    }
+
+    #[test]
+    fn test_sec006_host_header_rebinding_defense_and_narrowed_cors() {
+        // Valid hosts for Port 9001
+        assert!(is_allowed_host_for_port("home.iyou.me:9001", 9001));
+        assert!(is_allowed_host_for_port("HOME.IYOU.ME:9001", 9001));
+        assert!(is_allowed_host_for_port("127.0.0.1:9001", 9001));
+        assert!(is_allowed_host_for_port("localhost:9001", 9001));
+        assert!(is_allowed_host_for_port("[::1]:9001", 9001));
+
+        // Spoofed / wrong-port / missing hosts must fail closed
+        assert!(!is_allowed_host_for_port("evil.rebind.example:9001", 9001));
+        assert!(!is_allowed_host_for_port("home.iyou.me.evil.com:9001", 9001));
+        assert!(!is_allowed_host_for_port("home.iyou.me:8080", 9001));
+        assert!(!is_allowed_host_for_port("home.iyou.me", 9001));
+        assert!(!is_allowed_host_for_port("", 9001));
+
+        // OPTIONS with disallowed Host -> 403 even when Origin is valid
+        let bad_host_opts = "OPTIONS / HTTP/1.1\r\nHost: attacker.rebind.test:9001\r\nOrigin: https://wun.iyou.me\r\n\r\n";
+        let (status, resp) = build_http_preflight_response(bad_host_opts, None);
+        assert_eq!(status, 403);
+        assert!(!resp.contains("Access-Control-Allow-Origin"));
+
+        // OPTIONS with valid Host + Origin uses explicit narrowed Access-Control-Allow-Headers (no `*`)
+        let ok_opts = "OPTIONS / HTTP/1.1\r\nHost: home.iyou.me:9001\r\nOrigin: https://wun.iyou.me\r\n\r\n";
+        let (status, resp) = build_http_preflight_response(ok_opts, None);
+        assert_eq!(status, 200);
+        assert!(!resp.contains("Access-Control-Allow-Headers: *"));
+        assert!(resp.contains(ALLOWED_CORS_HEADERS));
+
+        // WS upgrade with spoofed Host header -> 403 Forbidden
+        let req_bad_host = WsRequest::builder()
+            .uri("/")
+            .header("Host", "rebind.attacker.example:9001")
+            .header("Origin", "https://wun.iyou.me")
+            .body(())
+            .unwrap();
+        let err = validate_ws_upgrade_origin_for_port(
+            &req_bad_host,
+            WsResponse::new(()),
+            9001,
+            None,
+            false,
+        )
+        .expect_err("Spoofed Host header must be rejected");
+        assert_eq!(err.status(), WsStatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn test_sec006_release_policy_blocks_plaintext_localhost_unless_opted_in() {
+        // With allow_localhost_dev = false (release default): plaintext HTTP loopback is rejected
+        assert!(!is_allowed_origin_with_policy("http://localhost:5173", None, false));
+        assert!(!is_allowed_origin_with_policy("http://127.0.0.1:8000", None, false));
+        assert!(!is_allowed_origin_with_policy("http://[::1]:5173", None, false));
+
+        // First-party HTTPS and Tauri remain allowed
+        assert!(is_allowed_origin_with_policy("https://iyou.me", None, false));
+        assert!(is_allowed_origin_with_policy("https://wun.iyou.me", None, false));
+        assert!(is_allowed_origin_with_policy("tauri://localhost", None, false));
+
+        // Explicit opt-in enables plaintext HTTP loopback for local dev
+        assert!(is_allowed_origin_with_policy("http://localhost:5173", None, true));
+        assert!(is_allowed_origin_with_policy("http://127.0.0.1:8000", None, true));
+        assert!(is_allowed_origin_with_policy("http://[::1]:5173", None, true));
+    }
+
+    #[test]
+    fn test_sec006_bridge_hello_attestation_sign_verify_and_locked_mode() {
+        let vault = crypto_test_vault();
+        let nonce = "client-challenge-nonce-9876543210";
+        let spki = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+        // 1. Unlocked enclave returns signed BRIDGE_HELLO that verifies cryptographically
+        let hello = build_bridge_hello_attestation(nonce, spki, false, Some(&vault), 1_760_000_000)
+            .expect("Unlocked attestation must succeed");
+        assert_eq!(hello["type"], "BRIDGE_HELLO");
+        assert_eq!(hello["locked"], false);
+        assert_eq!(hello["nonce"], nonce);
+        assert_eq!(hello["cert_spki_sha256"], spki);
+        assert!(hello["enclave_did"].as_str().unwrap().starts_with("did:key:z"));
+        assert!(verify_bridge_hello_attestation(&hello, nonce, spki));
+
+        // Tampered nonce or SPKI fails verification
+        assert!(!verify_bridge_hello_attestation(&hello, "wrong-nonce", spki));
+        assert!(!verify_bridge_hello_attestation(&hello, nonce, "wrong-spki"));
+
+        // 2. Locked enclave returns unsigned status metadata without touching keys
+        let locked_hello = build_bridge_hello_attestation(nonce, spki, true, None, 1_760_000_000)
+            .expect("Locked attestation status must succeed");
+        assert_eq!(locked_hello["type"], "BRIDGE_HELLO");
+        assert_eq!(locked_hello["locked"], true);
+        assert!(locked_hello["sig"].is_null());
+        assert!(locked_hello["enclave_did"].is_null());
+        assert!(!verify_bridge_hello_attestation(&locked_hello, nonce, spki));
+
+        // 3. Empty nonce fails closed with ERR_INVALID_NONCE
+        let err = build_bridge_hello_attestation("   ", spki, false, Some(&vault), 1_760_000_000)
+            .unwrap_err();
+        assert_eq!(err["code"], "ERR_INVALID_NONCE");
     }
 }
 

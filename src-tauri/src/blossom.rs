@@ -42,48 +42,361 @@
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Path, State},
-    http::{header, Method, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
     Router,
 };
+use base64::Engine as _;
+use k256::schnorr::{Signature as SchnorrSignature, VerifyingKey as SecpVerifyingKey};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::fs;
 use tokio::sync::watch;
-use tower_http::cors::{Any, CorsLayer};
-use tower_http::set_header::SetResponseHeaderLayer;
+
+/// Maximum permitted clock skew (seconds) on NIP-98 / BUD-01 auth events.
+pub const BLOSSOM_AUTH_MAX_SKEW_SECS: i64 = 120;
 
 #[derive(Clone)]
-struct BlossomState {
+pub struct BlossomState {
     blobs_dir: PathBuf,
+    custom_origin: Option<String>,
+    allow_localhost_dev: bool,
+    /// Dynamic resolver returning eligible (non-L0) enclave secp256k1 pubkeys
+    /// authorized to `PUT` / `DELETE` media blobs.
+    allowed_pubkeys_loader: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
 }
 
-pub async fn start_blossom_server(blobs_dir: PathBuf, shutdown_rx: watch::Receiver<bool>) {
-    if let Err(e) = fs::create_dir_all(&blobs_dir).await {
-        eprintln!("[WARN] Failed to create blobs directory {:?}: {}", blobs_dir, e);
-        return;
+/// Verify a BUD-01 (`kind: 24242`) or NIP-98 (`kind: 27235`) signed
+/// `Authorization: Nostr <base64>` header on mutating Blossom endpoints
+/// (`PUT` / `DELETE`).
+pub fn verify_blossom_nip98_auth(
+    auth_header: Option<&str>,
+    expected_method: &str,
+    expected_hash: &str,
+    expected_host: &str,
+    allowed_pubkeys_hex: &[String],
+    now_unix: i64,
+) -> Result<(), (StatusCode, String)> {
+    let raw = auth_header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Missing Authorization: Nostr <base64> header".to_string(),
+            )
+        })?;
+
+    let b64_payload = raw
+        .strip_prefix("Nostr ")
+        .or_else(|| raw.strip_prefix("nostr "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Authorization header must use 'Nostr <base64>' scheme".to_string(),
+            )
+        })?;
+
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(b64_payload)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64_payload))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(b64_payload))
+        .map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "Invalid base64 payload in Authorization header".to_string(),
+            )
+        })?;
+
+    let event: serde_json::Value = serde_json::from_slice(&decoded).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Invalid JSON event in Authorization header".to_string(),
+        )
+    })?;
+
+    let kind = event.get("kind").and_then(|v| v.as_i64()).unwrap_or(-1);
+    if kind != 27235 && kind != 24242 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            format!(
+                "Unsupported auth event kind {} (expected NIP-98 kind 27235 or BUD-01 kind 24242)",
+                kind
+            ),
+        ));
     }
 
-    let state = BlossomState { blobs_dir };
+    let pubkey = event
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Auth event missing pubkey".to_string()))?;
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods([
-            Method::GET,
-            Method::PUT,
-            Method::HEAD,
-            Method::DELETE,
-            Method::OPTIONS,
-        ])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+    if !allowed_pubkeys_hex
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(&pubkey))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Auth event pubkey is not an authorized enclave persona".to_string(),
+        ));
+    }
 
-    let pna_layer = SetResponseHeaderLayer::appending(
-        axum::http::header::HeaderName::from_static("access-control-allow-private-network"),
-        axum::http::HeaderValue::from_static("true"),
-    );
+    let created_at = event
+        .get("created_at")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Auth event missing created_at".to_string()))?;
 
-    let app = Router::new()
+    if (now_unix - created_at).abs() > BLOSSOM_AUTH_MAX_SKEW_SECS {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Auth event timestamp expired or outside allowed clock skew".to_string(),
+        ));
+    }
+
+    let tags_val = event
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Auth event missing tags array".to_string()))?;
+
+    let find_tag = |name: &str| -> Option<String> {
+        tags_val.iter().find_map(|tag| {
+            let arr = tag.as_array()?;
+            if arr.first()?.as_str()? == name {
+                arr.get(1)?.as_str().map(String::from)
+            } else {
+                None
+            }
+        })
+    };
+
+    if kind == 27235 {
+        // NIP-98 HTTP Auth: require matching `method` and `u` tags (and optional `x` hash tag).
+        let tag_method = find_tag("method").ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "NIP-98 auth event missing 'method' tag".to_string(),
+            )
+        })?;
+        if !tag_method.eq_ignore_ascii_case(expected_method) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "NIP-98 method mismatch: expected {}, got {}",
+                    expected_method, tag_method
+                ),
+            ));
+        }
+
+        let tag_u = find_tag("u").ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "NIP-98 auth event missing 'u' URL tag".to_string(),
+            )
+        })?;
+        let u_lower = tag_u.trim().to_ascii_lowercase();
+        let expected_path = format!("/{}", expected_hash.to_ascii_lowercase());
+        let expected_host_lower = expected_host.trim().to_ascii_lowercase();
+        if !u_lower.contains(&expected_host_lower) || !u_lower.ends_with(&expected_path) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "NIP-98 'u' tag does not match target host and blob hash".to_string(),
+            ));
+        }
+        if let Some(tag_x) = find_tag("x") {
+            if !tag_x.eq_ignore_ascii_case(expected_hash) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "NIP-98 'x' hash tag does not match target blob hash".to_string(),
+                ));
+            }
+        }
+    } else {
+        // BUD-01 Blossom Auth (kind 24242): require matching `t` action (`upload`/`delete`),
+        // `x` SHA-256 hash tag, and optional `expiration` check.
+        let expected_t = if expected_method.eq_ignore_ascii_case("PUT") {
+            "upload"
+        } else {
+            "delete"
+        };
+        let tag_t = find_tag("t").ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "BUD-01 auth event missing 't' action tag".to_string(),
+            )
+        })?;
+        if !tag_t.eq_ignore_ascii_case(expected_t) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "BUD-01 action mismatch: expected '{}', got '{}'",
+                    expected_t, tag_t
+                ),
+            ));
+        }
+        let tag_x = find_tag("x").ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                "BUD-01 auth event missing 'x' hash tag".to_string(),
+            )
+        })?;
+        if !tag_x.eq_ignore_ascii_case(expected_hash) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "BUD-01 'x' hash tag does not match target blob hash".to_string(),
+            ));
+        }
+        if let Some(exp_str) = find_tag("expiration") {
+            if let Ok(exp_ts) = exp_str.parse::<i64>() {
+                if now_unix >= exp_ts {
+                    return Err((
+                        StatusCode::UNAUTHORIZED,
+                        "BUD-01 auth event has expired".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let content = event.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let canonical = serde_json::json!([0, pubkey, created_at, kind, tags_val, content]);
+    let canonical_json = serde_json::to_string(&canonical).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Failed to serialize canonical auth event".to_string(),
+        )
+    })?;
+    let event_hash = Sha256::digest(canonical_json.as_bytes());
+    let computed_id = hex::encode(event_hash);
+
+    let claimed_id = event
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !claimed_id.eq_ignore_ascii_case(&computed_id) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Auth event id does not match canonical SHA-256 hash".to_string(),
+        ));
+    }
+
+    let sig_hex = event
+        .get("sig")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Auth event missing sig".to_string()))?;
+    let sig_bytes = hex::decode(sig_hex).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Auth event signature is not valid hex".to_string(),
+        )
+    })?;
+    let sig = SchnorrSignature::try_from(sig_bytes.as_slice()).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Auth event signature has invalid length".to_string(),
+        )
+    })?;
+
+    let pk_bytes = hex::decode(&pubkey).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Auth event pubkey is not valid hex".to_string(),
+        )
+    })?;
+    let vk = SecpVerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Auth event pubkey is not a valid secp256k1 x-only key".to_string(),
+        )
+    })?;
+
+    vk.verify_raw(&event_hash, &sig).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            "Auth event BIP-340 Schnorr signature verification failed".to_string(),
+        )
+    })?;
+
+    Ok(())
+}
+
+/// Axum middleware enforcing SEC-006 `Host` (`:9002`) validation and strict
+/// `Origin` allowlisting (never reflecting `*` or granting PNA to untrusted origins).
+async fn blossom_security_middleware(
+    State(state): State<BlossomState>,
+    req: axum::extract::Request<Body>,
+    next: Next,
+) -> Response {
+    let host_hdr = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    match host_hdr {
+        Some(h) if crate::bridge::is_allowed_host_for_port(h, 9002) => {}
+        _ => {
+            return (StatusCode::FORBIDDEN, "Host forbidden").into_response();
+        }
+    }
+
+    let origin_hdr = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string());
+
+    let validated_origin = match origin_hdr {
+        Some(ref o) => {
+            if crate::bridge::is_allowed_origin_with_policy(
+                o,
+                state.custom_origin.as_deref(),
+                state.allow_localhost_dev,
+            ) {
+                Some(o.clone())
+            } else {
+                return (StatusCode::FORBIDDEN, "Origin forbidden").into_response();
+            }
+        }
+        None => {
+            // Browser OPTIONS preflights always carry Origin; reject Origin-less OPTIONS.
+            if req.method() == Method::OPTIONS {
+                return (StatusCode::FORBIDDEN, "Origin forbidden").into_response();
+            }
+            None
+        }
+    };
+
+    let mut res = next.run(req).await;
+    if let Some(ref origin) = validated_origin {
+        if let Ok(val) = HeaderValue::from_str(origin) {
+            res.headers_mut()
+                .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        }
+        res.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Origin"));
+        res.headers_mut().insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, PUT, HEAD, DELETE, OPTIONS"),
+        );
+        res.headers_mut().insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("content-type, authorization"),
+        );
+        res.headers_mut().insert(
+            HeaderName::from_static("access-control-allow-private-network"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    res
+}
+
+pub fn build_blossom_router(state: BlossomState) -> Router {
+    Router::new()
         .route(
             "/:hash",
             get(handle_get)
@@ -103,9 +416,33 @@ pub async fn start_blossom_server(blobs_dir: PathBuf, shutdown_rx: watch::Receiv
         .route("/", get(handle_health).options(handle_options))
         .route("/health", get(handle_health).options(handle_options))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
-        .layer(cors)
-        .layer(pna_layer)
-        .with_state(state);
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            blossom_security_middleware,
+        ))
+        .with_state(state)
+}
+
+pub async fn start_blossom_server(
+    blobs_dir: PathBuf,
+    shutdown_rx: watch::Receiver<bool>,
+    custom_origin: Option<String>,
+    allow_localhost_dev: bool,
+    allowed_pubkeys_loader: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+) {
+    if let Err(e) = fs::create_dir_all(&blobs_dir).await {
+        eprintln!("[WARN] Failed to create blobs directory {:?}: {}", blobs_dir, e);
+        return;
+    }
+
+    let state = BlossomState {
+        blobs_dir,
+        custom_origin,
+        allow_localhost_dev,
+        allowed_pubkeys_loader,
+    };
+
+    let app = build_blossom_router(state);
 
     let (listener_v4, listener_v6) = match crate::bridge::bind_dual_loopback(9002) {
         Ok(pair) => pair,
@@ -158,8 +495,6 @@ async fn handle_health(State(state): State<BlossomState>) -> impl IntoResponse {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header("Access-Control-Allow-Private-Network", "true")
         .body(Body::from(diag.to_string()))
         .unwrap()
         .into_response()
@@ -168,16 +503,6 @@ async fn handle_health(State(state): State<BlossomState>) -> impl IntoResponse {
 async fn handle_options() -> Response {
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(
-            header::ACCESS_CONTROL_ALLOW_METHODS,
-            "GET, PUT, HEAD, DELETE, OPTIONS",
-        )
-        .header(
-            header::ACCESS_CONTROL_ALLOW_HEADERS,
-            "Content-Type, Authorization",
-        )
-        .header("Access-Control-Allow-Private-Network", "true")
         .body(Body::default())
         .unwrap()
 }
@@ -230,10 +555,26 @@ async fn handle_head(
 async fn handle_put(
     Path(hash): Path<String>,
     State(state): State<BlossomState>,
+    headers: HeaderMap,
     req: axum::extract::Request<Body>,
 ) -> impl IntoResponse {
     if !is_valid_hash(&hash) {
         return (StatusCode::BAD_REQUEST, "Invalid hash format").into_response();
+    }
+
+    let auth_hdr = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let host_hdr = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1:9002");
+    let allowed_pubkeys = (state.allowed_pubkeys_loader)();
+    let now_unix = chrono::Utc::now().timestamp();
+    if let Err((status, msg)) =
+        verify_blossom_nip98_auth(auth_hdr, "PUT", &hash, host_hdr, &allowed_pubkeys, now_unix)
+    {
+        return (status, msg).into_response();
     }
 
     let max_size: usize = 100 * 1024 * 1024;
@@ -272,9 +613,25 @@ async fn handle_put(
 async fn handle_delete(
     Path(hash): Path<String>,
     State(state): State<BlossomState>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     if !is_valid_hash(&hash) || hash != hash.to_ascii_lowercase() {
         return (StatusCode::BAD_REQUEST, "Invalid hash format").into_response();
+    }
+
+    let auth_hdr = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let host_hdr = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("127.0.0.1:9002");
+    let allowed_pubkeys = (state.allowed_pubkeys_loader)();
+    let now_unix = chrono::Utc::now().timestamp();
+    if let Err((status, msg)) =
+        verify_blossom_nip98_auth(auth_hdr, "DELETE", &hash, host_hdr, &allowed_pubkeys, now_unix)
+    {
+        return (status, msg).into_response();
     }
 
     let file_path = state.blobs_dir.join(&hash);
@@ -462,5 +819,277 @@ mod tests {
         assert_eq!(detect_mime_type(b"%PDF-1.4"), "application/pdf");
         assert_eq!(detect_mime_type(b"{\"key\":\"value\"}"), "application/json");
         assert_eq!(detect_mime_type(b"Hello world text"), "text/plain; charset=utf-8");
+    }
+
+    fn sign_test_nostr_auth(
+        sk: &k256::schnorr::SigningKey,
+        kind: i64,
+        created_at: i64,
+        tags: serde_json::Value,
+    ) -> String {
+        let pubkey = hex::encode(sk.verifying_key().to_bytes());
+        let canonical = serde_json::json!([0, pubkey, created_at, kind, tags, ""]);
+        let hash = Sha256::digest(canonical.to_string().as_bytes());
+        let id = hex::encode(hash);
+        let sig = sk.sign_raw(&hash, &Default::default()).expect("schnorr sign");
+        let ev = serde_json::json!({
+            "id": id,
+            "pubkey": pubkey,
+            "created_at": created_at,
+            "kind": kind,
+            "tags": tags,
+            "content": "",
+            "sig": hex::encode(sig.to_bytes()),
+        });
+        format!(
+            "Nostr {}",
+            base64::engine::general_purpose::STANDARD.encode(ev.to_string().as_bytes())
+        )
+    }
+
+    #[test]
+    fn test_sec006_blossom_nip98_and_bud01_auth_enforcement() {
+        let sk = k256::schnorr::SigningKey::from_bytes(&[0x11u8; 32]).unwrap();
+        let other_sk = k256::schnorr::SigningKey::from_bytes(&[0x22u8; 32]).unwrap();
+        let pubkey_hex = hex::encode(sk.verifying_key().to_bytes());
+        let allowed = vec![pubkey_hex];
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let now = 1_760_000_000i64;
+
+        // 1. Missing Authorization header -> 401 Unauthorized
+        let err = verify_blossom_nip98_auth(None, "PUT", hash, "127.0.0.1:9002", &allowed, now)
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        // 2. Valid NIP-98 (kind 27235) PUT auth passes
+        let nip98_put = sign_test_nostr_auth(
+            &sk,
+            27235,
+            now,
+            serde_json::json!([
+                ["u", format!("http://127.0.0.1:9002/{}", hash)],
+                ["method", "PUT"],
+                ["x", hash]
+            ]),
+        );
+        assert!(verify_blossom_nip98_auth(
+            Some(&nip98_put),
+            "PUT",
+            hash,
+            "127.0.0.1:9002",
+            &allowed,
+            now
+        )
+        .is_ok());
+
+        // 3. Replaying PUT token against DELETE fails with 403 Forbidden
+        let err_method = verify_blossom_nip98_auth(
+            Some(&nip98_put),
+            "DELETE",
+            hash,
+            "127.0.0.1:9002",
+            &allowed,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(err_method.0, StatusCode::FORBIDDEN);
+
+        // 4. Unauthorized signer pubkey fails with 403 Forbidden
+        let rogue_put = sign_test_nostr_auth(
+            &other_sk,
+            27235,
+            now,
+            serde_json::json!([
+                ["u", format!("http://127.0.0.1:9002/{}", hash)],
+                ["method", "PUT"]
+            ]),
+        );
+        let err_rogue = verify_blossom_nip98_auth(
+            Some(&rogue_put),
+            "PUT",
+            hash,
+            "127.0.0.1:9002",
+            &allowed,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(err_rogue.0, StatusCode::FORBIDDEN);
+
+        // 5. Expired timestamp (> 120s skew) fails with 401 Unauthorized
+        let stale_put = sign_test_nostr_auth(
+            &sk,
+            27235,
+            now - 300,
+            serde_json::json!([
+                ["u", format!("http://127.0.0.1:9002/{}", hash)],
+                ["method", "PUT"]
+            ]),
+        );
+        let err_stale = verify_blossom_nip98_auth(
+            Some(&stale_put),
+            "PUT",
+            hash,
+            "127.0.0.1:9002",
+            &allowed,
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(err_stale.0, StatusCode::UNAUTHORIZED);
+
+        // 6. Valid BUD-01 (kind 24242) DELETE auth passes
+        let bud01_del = sign_test_nostr_auth(
+            &sk,
+            24242,
+            now,
+            serde_json::json!([
+                ["t", "delete"],
+                ["x", hash],
+                ["expiration", (now + 60).to_string()]
+            ]),
+        );
+        assert!(verify_blossom_nip98_auth(
+            Some(&bud01_del),
+            "DELETE",
+            hash,
+            "127.0.0.1:9002",
+            &allowed,
+            now
+        )
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_sec006_blossom_router_enforces_host_origin_and_put_auth_while_get_stays_open() {
+        let dir = std::env::temp_dir().join(format!("iyou_blossom_sec006_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let body = b"abc";
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        std::fs::write(dir.join(hash), body).unwrap();
+
+        let sk = k256::schnorr::SigningKey::from_bytes(&[0x33u8; 32]).unwrap();
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let state = BlossomState {
+            blobs_dir: dir.clone(),
+            custom_origin: None,
+            allow_localhost_dev: false,
+            allowed_pubkeys_loader: Arc::new(move || vec![pk_hex.clone()]),
+        };
+        let app = build_blossom_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let base_url = format!("http://127.0.0.1:{}/{}", addr.port(), hash);
+
+        // 1. Disallowed Host -> 403 Forbidden
+        let res = client
+            .get(&base_url)
+            .header(header::HOST, "evil.rebind.test:9002")
+            .header(header::ORIGIN, "https://wun.iyou.me")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        // 2. Disallowed Origin -> 403 Forbidden
+        let res = client
+            .get(&base_url)
+            .header(header::HOST, "127.0.0.1:9002")
+            .header(header::ORIGIN, "https://evil.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // 3. GET with valid Host (:9002) + trusted Origin succeeds without auth & reflects exact Origin (never `*`)
+        let res = client
+            .get(&base_url)
+            .header(header::HOST, "127.0.0.1:9002")
+            .header(header::ORIGIN, "https://wun.iyou.me")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://wun.iyou.me")
+        );
+
+        // 4. Unauthenticated PUT -> 401 Unauthorized
+        let res = client
+            .put(&base_url)
+            .header(header::HOST, "127.0.0.1:9002")
+            .header(header::ORIGIN, "https://wun.iyou.me")
+            .body(body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Signed NIP-98 PUT -> 201 Created
+        let now = chrono::Utc::now().timestamp();
+        let auth = sign_test_nostr_auth(
+            &sk,
+            27235,
+            now,
+            serde_json::json!([
+                ["u", format!("http://127.0.0.1:9002/{}", hash)],
+                ["method", "PUT"],
+                ["x", hash]
+            ]),
+        );
+        let res = client
+            .put(&base_url)
+            .header(header::HOST, "127.0.0.1:9002")
+            .header(header::ORIGIN, "https://wun.iyou.me")
+            .header(header::AUTHORIZATION, auth)
+            .body(body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        // 6. Unauthenticated DELETE -> 401 Unauthorized
+        let res = client
+            .delete(&base_url)
+            .header(header::HOST, "127.0.0.1:9002")
+            .header(header::ORIGIN, "https://wun.iyou.me")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 7. Signed BUD-01 DELETE -> 200 OK
+        let del_auth = sign_test_nostr_auth(
+            &sk,
+            24242,
+            now,
+            serde_json::json!([
+                ["t", "delete"],
+                ["x", hash],
+                ["expiration", (now + 60).to_string()]
+            ]),
+        );
+        let res = client
+            .delete(&base_url)
+            .header(header::HOST, "127.0.0.1:9002")
+            .header(header::ORIGIN, "https://wun.iyou.me")
+            .header(header::AUTHORIZATION, del_auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
