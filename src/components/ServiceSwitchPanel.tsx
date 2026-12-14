@@ -17,6 +17,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { LocalCaActionResult, TlsStatus } from "../lib/types";
 import BlossomBrowser from "./BlossomBrowser";
 import SovereignFootprint from "./SovereignFootprint";
@@ -75,6 +76,8 @@ const AUTO_START_DEFAULTS: Record<string, boolean> = {
   Chat: true,
 };
 
+const OTA_CERT_RENEWAL_THRESHOLD_SECS = 20 * 24 * 3600;
+
 export default function ServiceSwitchPanel() {
   const { simpleMode } = useSimpleMode();
   const [subView, setSubView] = useState<SubView>("services");
@@ -97,6 +100,7 @@ export default function ServiceSwitchPanel() {
   const [syncing, setSyncing] = useState(false);
   const [tlsStatus, setTlsStatus] = useState<TlsStatus | null>(null);
   const [caBusy, setCaBusy] = useState(false);
+  const [tlsRefreshBusy, setTlsRefreshBusy] = useState(false);
   const [caFeedback, setCaFeedback] = useState<{
     kind: "success" | "warning" | "error";
     message: string;
@@ -131,6 +135,18 @@ export default function ServiceSwitchPanel() {
       }
     };
     loadSettings();
+
+    let disposed = false;
+    const unlistenTlsPromise = listen<TlsStatus>("tls://status-changed", (event) => {
+      if (!disposed && event.payload) {
+        setTlsStatus(event.payload);
+      }
+    });
+
+    return () => {
+      disposed = true;
+      unlistenTlsPromise.then((unlisten) => unlisten()).catch(() => {});
+    };
   }, []);
 
   useEffect(() => {
@@ -250,6 +266,31 @@ export default function ServiceSwitchPanel() {
     }
   };
 
+  const handleRefreshTlsBundle = async () => {
+    setTlsRefreshBusy(true);
+    setCaFeedback(null);
+    try {
+      const updated = await invoke<TlsStatus>("refresh_tls_cert_bundle", { force: true });
+      if (updated) {
+        setTlsStatus(updated);
+      }
+      setCaFeedback({
+        kind: "success",
+        message: "TLS certificate bundle verified and hot-reloaded live.",
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCaFeedback({
+        kind: "error",
+        message: msg.includes("ERR_ENCLAVE_LOCKED")
+          ? "Unlock your enclave before forcing a TLS bundle refresh."
+          : `TLS bundle refresh failed: ${msg}`,
+      });
+    } finally {
+      setTlsRefreshBusy(false);
+    }
+  };
+
   const formatTlsExpiry = (expiresAt?: string | null): string => {
     if (!expiresAt) return "";
     const parsed = Date.parse(expiresAt);
@@ -344,6 +385,19 @@ export default function ServiceSwitchPanel() {
                   ? (tlsStatus.cert_mode ??
                     (tlsStatus.is_production_cert ? "production" : "ephemeral_untrusted"))
                   : null;
+              const tlsNeedsRenewalSoon = Boolean(
+                svc.name === "SigBridge" &&
+                  tlsStatus &&
+                  (tlsStatus.is_expired ||
+                    (typeof tlsStatus.expires_at_unix === "number" &&
+                      tlsStatus.expires_at_unix - Math.floor(Date.now() / 1000) <
+                        OTA_CERT_RENEWAL_THRESHOLD_SECS)),
+              );
+              const showRefreshTlsBundleBtn = Boolean(
+                svc.name === "SigBridge" &&
+                  tlsStatus &&
+                  (effectiveCertMode === "production" || tlsNeedsRenewalSoon),
+              );
               return (
                 <div
                   key={svc.name}
@@ -541,49 +595,74 @@ export default function ServiceSwitchPanel() {
                           )}
                         </div>
 
-                        {effectiveCertMode === "ephemeral_untrusted" && (
-                          <button
-                            type="button"
-                            data-testid="trust-local-ca-btn"
-                            disabled={caBusy}
-                            onClick={handleProvisionLocalCa}
-                            style={{
-                              fontSize: "0.78rem",
-                              padding: "0.3rem 0.7rem",
-                              borderRadius: "6px",
-                              border: "1px solid rgba(99, 102, 241, 0.45)",
-                              background: "rgba(99, 102, 241, 0.16)",
-                              color: "var(--text-primary)",
-                              fontWeight: 600,
-                              cursor: caBusy ? "not-allowed" : "pointer",
-                              opacity: caBusy ? 0.65 : 1,
-                            }}
-                          >
-                            {caBusy ? "Provisioning CA…" : "🛡️ Trust Local Enclave CA"}
-                          </button>
-                        )}
+                        <div style={{ display: "flex", alignItems: "center", gap: "0.45rem", flexWrap: "wrap" }}>
+                          {showRefreshTlsBundleBtn && (
+                            <button
+                              type="button"
+                              data-testid="refresh-tls-bundle-btn"
+                              disabled={tlsRefreshBusy || caBusy}
+                              onClick={handleRefreshTlsBundle}
+                              style={{
+                                fontSize: "0.78rem",
+                                padding: "0.3rem 0.7rem",
+                                borderRadius: "6px",
+                                border: "1px solid var(--border-card)",
+                                background: "var(--surface-card)",
+                                color: "var(--text-primary)",
+                                fontWeight: 600,
+                                cursor: tlsRefreshBusy || caBusy ? "not-allowed" : "pointer",
+                                opacity: tlsRefreshBusy || caBusy ? 0.65 : 1,
+                              }}
+                              title="Fetch, verify, and hot-reload the latest home.iyou.me TLS certificate bundle"
+                            >
+                              {tlsRefreshBusy ? "Refreshing TLS…" : "↻ Refresh TLS Bundle"}
+                            </button>
+                          )}
 
-                        {effectiveCertMode === "local_ca_ephemeral" && (
-                          <button
-                            type="button"
-                            data-testid="revoke-local-ca-btn"
-                            disabled={caBusy}
-                            onClick={handleRevokeLocalCa}
-                            style={{
-                              fontSize: "0.78rem",
-                              padding: "0.3rem 0.7rem",
-                              borderRadius: "6px",
-                              border: "1px solid rgba(239, 68, 68, 0.35)",
-                              background: "rgba(239, 68, 68, 0.12)",
-                              color: "var(--status-danger)",
-                              fontWeight: 600,
-                              cursor: caBusy ? "not-allowed" : "pointer",
-                              opacity: caBusy ? 0.65 : 1,
-                            }}
-                          >
-                            {caBusy ? "Revoking…" : "Revoke Local CA"}
-                          </button>
-                        )}
+                          {effectiveCertMode === "ephemeral_untrusted" && (
+                            <button
+                              type="button"
+                              data-testid="trust-local-ca-btn"
+                              disabled={caBusy || tlsRefreshBusy}
+                              onClick={handleProvisionLocalCa}
+                              style={{
+                                fontSize: "0.78rem",
+                                padding: "0.3rem 0.7rem",
+                                borderRadius: "6px",
+                                border: "1px solid rgba(99, 102, 241, 0.45)",
+                                background: "rgba(99, 102, 241, 0.16)",
+                                color: "var(--text-primary)",
+                                fontWeight: 600,
+                                cursor: caBusy || tlsRefreshBusy ? "not-allowed" : "pointer",
+                                opacity: caBusy || tlsRefreshBusy ? 0.65 : 1,
+                              }}
+                            >
+                              {caBusy ? "Provisioning CA…" : "🛡️ Trust Local Enclave CA"}
+                            </button>
+                          )}
+
+                          {effectiveCertMode === "local_ca_ephemeral" && (
+                            <button
+                              type="button"
+                              data-testid="revoke-local-ca-btn"
+                              disabled={caBusy || tlsRefreshBusy}
+                              onClick={handleRevokeLocalCa}
+                              style={{
+                                fontSize: "0.78rem",
+                                padding: "0.3rem 0.7rem",
+                                borderRadius: "6px",
+                                border: "1px solid rgba(239, 68, 68, 0.35)",
+                                background: "rgba(239, 68, 68, 0.12)",
+                                color: "var(--status-danger)",
+                                fontWeight: 600,
+                                cursor: caBusy || tlsRefreshBusy ? "not-allowed" : "pointer",
+                                opacity: caBusy || tlsRefreshBusy ? 0.65 : 1,
+                              }}
+                            >
+                              {caBusy ? "Revoking…" : "Revoke Local CA"}
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       {effectiveCertMode === "ephemeral_untrusted" && (
