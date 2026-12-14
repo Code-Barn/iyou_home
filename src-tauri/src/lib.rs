@@ -728,7 +728,7 @@ fn enclave_unlock_with_seed(
 fn wipe_and_regenerate_vault_at_dir(
     data_dir: &std::path::Path,
     enclave_locked: bool,
-) -> Result<(vault::VaultStore, UserPreferences), String> {
+) -> Result<UserPreferences, String> {
     if enclave_locked {
         return Err("ERR_ENCLAVE_LOCKED: Enclave must be unlocked before wiping the vault".to_string());
     }
@@ -761,14 +761,16 @@ fn wipe_and_regenerate_vault_at_dir(
     prefs.app_lock_pin_hash = None;
     prefs.app_lock_prf_hash = None;
     prefs.seed_backup_confirmed = false;
+    prefs.active_sovereign_did = None;
     let prefs_json = serde_json::to_string(&prefs)
         .map_err(|e| format!("Failed to serialize reset preferences: {}", e))?;
     std::fs::write(&prefs_path, prefs_json)
         .map_err(|e| format!("Failed to write reset preferences: {}", e))?;
 
-    let new_vault = vault::load_or_bootstrap_vault_at_path(&data_dir.join("vault.json"))
-        .map_err(|e| e.to_string())?;
-    Ok((new_vault, prefs))
+    // Leave vault.json absent so VaultStatus resolves to Uninitialized and the
+    // frontend routes cleanly back to FirstRunGateway (create, restore backup,
+    // or adopt an existing iyou_mobile identity).
+    Ok(prefs)
 }
 
 #[tauri::command]
@@ -780,60 +782,35 @@ fn wipe_and_regenerate_vault(
         return Err("ERR_ENCLAVE_LOCKED: Enclave must be unlocked before wiping the vault".to_string());
     }
 
-    // Zeroize active in-memory root seed and clear active DID/grace before wiping disk state.
+    // Zeroize active in-memory root seed and clear active DID/grace/auth state before wiping disk.
     if let Ok(mut buf) = state.secure_seed_buffer.lock() {
         *buf = None;
     }
     if let Ok(mut active) = state.active_did.lock() {
         *active = None;
     }
+    if let Ok(mut ts) = state.last_unlocked_at.lock() {
+        *ts = None;
+    }
+    state.clear_biometric_proof();
     grace::clear_grace_session(&state.grace_session);
 
     let data_dir = app
         .path()
         .app_local_data_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
-    let (new_vault, reset_prefs) = wipe_and_regenerate_vault_at_dir(&data_dir, false)?;
+    let reset_prefs = wipe_and_regenerate_vault_at_dir(&data_dir, false)?;
 
-    // Refresh cold-boot persona cache for the freshly generated vault.
-    let _ = vault::refresh_persona_cache_from_vault(&app, &new_vault);
-
-    // Re-hydrate in-memory seed buffer and active Level 1 DID for the unlocked session.
-    if let Ok(seed) = vault::decode_root_seed(&new_vault) {
-        if seed.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&seed);
-            if let Ok(mut buf) = state.secure_seed_buffer.lock() {
-                *buf = Some(Zeroizing::new(arr));
-            }
-        }
-    }
-
-    let anchor_did = new_vault
-        .profiles
-        .iter()
-        .find(|p| p.is_anchor())
-        .map(|p| p.did.clone())
-        .unwrap_or_default();
-    let primary_profile = new_vault
-        .public_persona()
-        .cloned()
-        .ok_or_else(|| "Freshly regenerated vault missing Level 1 public persona".to_string())?;
-    let primary_did = primary_profile.did.clone();
-
-    if let Ok(mut active) = state.active_did.lock() {
-        *active = Some(primary_did.clone());
-    }
-
-    let _ = app.emit("profile://changed", &primary_profile);
+    let _ = app.emit(
+        "vault://wiped",
+        serde_json::json!({ "status": "Uninitialized" }),
+    );
+    let _ = app.emit("profile://changed", serde_json::Value::Null);
     emit_enclave_status_changed(&app);
     bridge::broadcast_enclave_lock_state(&app, false, 0);
 
     Ok(serde_json::json!({
-        "status": "wiped",
-        "anchor_did": anchor_did,
-        "primary_did": primary_did,
-        "active_profile": primary_profile,
+        "status": "Uninitialized",
         "preferences": reset_prefs,
     }))
 }
@@ -7015,7 +6992,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wipe_and_regenerate_vault_rejects_locked_and_rotates_dids_when_unlocked() {
+    fn test_wipe_and_regenerate_vault_rejects_locked_and_leaves_uninitialized_when_unlocked() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "iyou_wipe_test_{}",
             uuid::Uuid::new_v4()
@@ -7023,16 +7000,10 @@ mod tests {
         std::fs::create_dir_all(&tmp_dir).expect("create temp enclave dir");
 
         // Seed an existing vault, auxiliary enclave files, and preferences.
+        let vault_path = tmp_dir.join("vault.json");
         let initial_vault =
-            vault::load_or_bootstrap_vault_at_path(&tmp_dir.join("vault.json"))
+            vault::load_or_bootstrap_vault_at_path(&vault_path)
                 .expect("bootstrap initial vault");
-        let old_anchor_did = initial_vault
-            .profiles
-            .iter()
-            .find(|p| p.is_anchor())
-            .expect("initial anchor")
-            .did
-            .clone();
         let old_primary_did = initial_vault
             .public_persona()
             .expect("initial primary")
@@ -7064,32 +7035,25 @@ mod tests {
             "expected ERR_ENCLAVE_LOCKED, got: {}",
             locked_err
         );
+        assert!(vault_path.exists());
         assert!(tmp_dir.join("contacts.json").exists());
         let still_old =
-            vault::load_vault_from_path(&tmp_dir.join("vault.json")).expect("vault untouched");
+            vault::load_vault_from_path(&vault_path).expect("vault untouched");
         assert_eq!(
             still_old.public_persona().unwrap().did,
             old_primary_did
         );
 
-        // 2. Wipe & regenerate when unlocked.
-        let (fresh_vault, reset_prefs) =
+        // 2. Factory wipe when unlocked leaves vault Uninitialized (no auto-bootstrap).
+        let reset_prefs =
             wipe_and_regenerate_vault_at_dir(&tmp_dir, false).expect("wipe should succeed");
-        let new_anchor_did = fresh_vault
-            .profiles
-            .iter()
-            .find(|p| p.is_anchor())
-            .expect("fresh anchor")
-            .did
-            .clone();
-        let new_primary_did = fresh_vault
-            .public_persona()
-            .expect("fresh primary")
-            .did
-            .clone();
 
-        assert_ne!(new_anchor_did, old_anchor_did, "L0 Anchor DID must regenerate");
-        assert_ne!(new_primary_did, old_primary_did, "L1 Primary DID must regenerate");
+        assert!(!vault_path.exists(), "vault.json must remain absent after factory wipe");
+        assert_eq!(
+            vault::vault_status_at_path(&vault_path),
+            vault::VaultStatus::Uninitialized,
+            "vault_status must transition to Uninitialized after factory wipe"
+        );
         assert!(!tmp_dir.join("contacts.json").exists());
         assert!(!tmp_dir.join("paired_devices.json").exists());
         assert!(!tmp_dir.join("pairing.json").exists());

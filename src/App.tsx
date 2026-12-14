@@ -171,8 +171,32 @@ function App() {
     } catch {
       // Daemons are best-effort and must never block navigation.
     }
-    await checkVaultStatus();
+    const [status, loadedPrefs] = await Promise.all([
+      checkVaultStatus(),
+      loadUserPreferences().catch(() => null),
+    ]);
+    if (loadedPrefs) {
+      setPrefs(loadedPrefs);
+    }
+    if (status === "Ready") {
+      try {
+        const active = await invoke<PersonaProfile>("get_active_profile");
+        if (active) setActiveProfile(active);
+      } catch {
+        // best-effort
+      }
+    }
     void checkAndBootstrapSponsor();
+  }, [checkVaultStatus]);
+
+  /** Fired after a factory wipe leaves the vault Uninitialized: clear
+   *  in-memory persona/lock state and refresh vault status so App immediately
+   *  routes back to FirstRunGateway. */
+  const handleVaultWiped = useCallback(async () => {
+    setActiveProfile(null);
+    setIsAppLocked(false);
+    setActiveTab("enclave");
+    await checkVaultStatus();
   }, [checkVaultStatus]);
 
   const unlockApp = useCallback(() => {
@@ -234,18 +258,20 @@ function App() {
     };
   }, []);
 
-  // Listen for active profile changes emitted by the backend
+  // Listen for active profile changes and vault wipe events emitted by the backend
   useEffect(() => {
-    let unlistenPromise = listen<PersonaProfile>("profile://changed", (event) => {
-      if (event.payload) {
-        setActiveProfile(event.payload);
-      }
+    let unlistenProfilePromise = listen<PersonaProfile | null>("profile://changed", (event) => {
+      setActiveProfile(event.payload ?? null);
+    });
+    let unlistenWipedPromise = listen("vault://wiped", () => {
+      void handleVaultWiped();
     });
 
     return () => {
-      unlistenPromise.then((unlisten) => unlisten()).catch(() => {});
+      unlistenProfilePromise.then((unlisten) => unlisten()).catch(() => {});
+      unlistenWipedPromise.then((unlisten) => unlisten()).catch(() => {});
     };
-  }, []);
+  }, [handleVaultWiped]);
 
   // Load stored preferences + vault lifecycle once at boot. A greenfield
   // vault ("Uninitialized") never enables the app lock and routes straight to
@@ -657,6 +683,7 @@ function App() {
             <KeysManager
               prefs={prefs}
               onLockSettingsChange={handleLockPreferencesChange}
+              onVaultWiped={handleVaultWiped}
               activeProfile={activeProfile}
               setActiveProfile={setActiveProfile}
             />

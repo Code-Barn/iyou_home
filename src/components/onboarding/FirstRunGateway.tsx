@@ -349,9 +349,9 @@ export default function FirstRunGateway({ onInitialized }: FirstRunGatewayProps)
               onClick={() => goTo("restore-choice")}
               disabled={busy}
               data-testid="gateway-restore"
-              style={actionButtonStyle(false)}
+              style={{ ...actionButtonStyle(false), cursor: busy ? "not-allowed" : "pointer" }}
             >
-              ⟲ Sync / Restore Existing Device
+              ⟲ I Already Have an Identity
             </button>
             <p
               style={{
@@ -361,8 +361,8 @@ export default function FirstRunGateway({ onInitialized }: FirstRunGatewayProps)
                 textAlign: "center",
               }}
             >
-              Recover an existing identity from an encrypted{" "}
-              <code>.iyoubackup</code> archive or a master seed phrase.
+              Started on iyou_mobile, or restoring an encrypted{" "}
+              <code>.iyoubackup</code> or Master Seed.
             </p>
           </div>
         )}
@@ -693,15 +693,30 @@ export default function FirstRunGateway({ onInitialized }: FirstRunGatewayProps)
         {step === "restore-choice" && (
           <div
             data-testid="gateway-restore-choice"
-            style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}
+            style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}
           >
+            <h3 style={{ margin: "0 0 0.25rem 0", color: "#fff" }}>
+              ⟲ I Already Have an Identity
+            </h3>
+            <p
+              style={{
+                margin: "0 0 0.25rem 0",
+                fontSize: "0.88rem",
+                color: "#c7d2fe",
+                lineHeight: 1.5,
+              }}
+            >
+              Started on iyou_mobile, or restoring an encrypted{" "}
+              <code>.iyoubackup</code> or Master Seed. Choose how to bring your
+              identity onto iyou_home:
+            </p>
             <button
               onClick={handlePickBackup}
               disabled={busy}
               data-testid="gateway-restore-backup"
               style={actionButtonStyle(true)}
             >
-              📦 Restore from .iyoubackup Archive
+              📦 Restore .iyoubackup Archive (Recommended from Mobile)
             </button>
             <p
               style={{
@@ -709,17 +724,20 @@ export default function FirstRunGateway({ onInitialized }: FirstRunGatewayProps)
                 fontSize: "0.8rem",
                 color: "#a5b4fc",
                 textAlign: "center",
+                lineHeight: 1.5,
               }}
             >
-              Pick an encrypted snapshot and enter its password.
+              Export a <code>.iyoubackup</code> from iyou_mobile Settings (or
+              another computer) to bring over your identity, @handle, personas,
+              and contacts.
             </p>
             <button
               onClick={() => goTo("restore-seed")}
               disabled={busy}
               data-testid="gateway-restore-seed"
-              style={actionButtonStyle(true)}
+              style={{ ...actionButtonStyle(false), cursor: busy ? "not-allowed" : "pointer" }}
             >
-              🔑 Restore from Master Seed
+              🔑 Enter Master Seed (64-char Hex or Base58)
             </button>
             <p
               style={{
@@ -727,10 +745,11 @@ export default function FirstRunGateway({ onInitialized }: FirstRunGatewayProps)
                 fontSize: "0.8rem",
                 color: "#a5b4fc",
                 textAlign: "center",
+                lineHeight: 1.5,
               }}
             >
-              Paste your 64-char hex seed or base58 seed. Your Anchor and
-              Primary identities are derived deterministically on this device.
+              Restores your deterministic Level 0 Anchor and Level 1 Primary
+              Identity directly from your recovery seed.
             </p>
             <button
               onClick={() => goTo("landing")}

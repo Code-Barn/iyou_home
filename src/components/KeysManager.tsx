@@ -41,6 +41,7 @@ import { useSimpleMode } from "../context/SimpleModeContext";
 export interface KeysManagerProps {
   prefs?: UserPreferences | null;
   onLockSettingsChange?: (next: UserPreferences) => void;
+  onVaultWiped?: () => void | Promise<void>;
   activeProfile?: Profile | null;
   setActiveProfile?: (profile: Profile | null) => void;
   defaultExpandedPillars?: (1 | 2 | 3)[] | "all";
@@ -49,6 +50,7 @@ export interface KeysManagerProps {
 export default function KeysManager({
   prefs: propPrefs,
   onLockSettingsChange,
+  onVaultWiped,
   activeProfile: _propActiveProfile,
   setActiveProfile: propSetActiveProfile,
   defaultExpandedPillars = [],
@@ -384,30 +386,24 @@ export default function KeysManager({
     try {
       const res = await invoke<{
         status?: string;
-        primary_did?: string;
-        active_profile?: Profile;
         preferences?: UserPreferences;
       }>("wipe_and_regenerate_vault");
       if (res?.preferences) {
         setAppPrefs(res.preferences);
         onLockSettingsChange?.(res.preferences);
       }
-      if (res?.active_profile) {
-        propSetActiveProfile?.(res.active_profile);
-      }
-      await fetchData();
+      propSetActiveProfile?.(null);
       setShowWipeConfirmModal(false);
       setWipeConfirmInput("");
       setWipeStatusMsg(
-        res?.primary_did
-          ? `Vault wiped and regenerated with fresh identity (${res.primary_did.slice(0, 22)}…).`
-          : "Vault wiped and regenerated with fresh sovereign keys.",
+        "Vault factory wiped. Returning to initial setup...",
       );
+      await onVaultWiped?.();
     } catch (err: any) {
       const msg = err?.message ?? String(err);
       setWipeErrorMsg(
         msg.includes("ERR_ENCLAVE_LOCKED")
-          ? "Unlock your enclave before wiping and regenerating the vault."
+          ? "Unlock your enclave before factory wiping the vault."
           : `Vault wipe failed: ${msg}`,
       );
     } finally {
@@ -1599,7 +1595,7 @@ export default function KeysManager({
             }}
           >
             <p style={{ margin: "0 0 0.75rem 0", lineHeight: "1.5" }}>
-              Wiping your vault permanently destroys all local persona keys, contacts, and credentials unless you have an offline seed phrase or .iyoubackup archive.
+              Factory wiping your vault permanently destroys all local persona keys, contacts, and credentials and returns iyou_home to the initial setup screen, where you can create a new identity or import from iyou_mobile or an encrypted .iyoubackup archive.
             </p>
             <button
               type="button"
@@ -1612,7 +1608,7 @@ export default function KeysManager({
                 padding: "0.4rem 0.85rem",
               }}
             >
-              {isGenerating ? "Wiping & Regenerating..." : "Wipe & Regenerate Vault"}
+              {isGenerating ? "Wiping Vault..." : "Factory Wipe Vault"}
             </button>
             {wipeStatusMsg && (
               <div
@@ -2194,7 +2190,7 @@ export default function KeysManager({
         </div>
       )}
 
-      {/* ========== Wipe & Regenerate Vault Confirmation Modal (portaled to document.body) ========== */}
+      {/* ========== Factory Wipe Vault Confirmation Modal (portaled to document.body) ========== */}
       {showWipeConfirmModal &&
         typeof document !== "undefined" &&
         createPortal(
@@ -2209,7 +2205,7 @@ export default function KeysManager({
               style={{ maxWidth: "480px" }}
             >
               <h3 style={{ color: "#dc2626", marginTop: 0 }}>
-                {"\u26A0\uFE0F"} Wipe &amp; Regenerate Vault
+                {"\u26A0\uFE0F"} Factory Wipe Vault
               </h3>
               <div
                 style={{
@@ -2224,9 +2220,9 @@ export default function KeysManager({
                 }}
               >
                 This permanently erases your local Level 0 Anchor, all personas, saved contacts,
-                paired companions, and app lock settings, then generates a brand-new sovereign
-                identity. Ensure you have an offline Master Seed or <code>.iyoubackup</code>{" "}
-                archive before proceeding.
+                paired companions, and app lock settings, and returns iyou_home to the initial
+                setup screen where you can create a new identity or import from iyou_mobile or an
+                encrypted <code>.iyoubackup</code> archive / Master Seed.
               </div>
               <div className="form-group" style={{ marginBottom: "1rem" }}>
                 <label
@@ -2311,7 +2307,7 @@ export default function KeysManager({
                         : "pointer",
                   }}
                 >
-                  {isGenerating ? "Wiping & Regenerating..." : "Wipe & Regenerate Vault"}
+                  {isGenerating ? "Wiping Vault..." : "Factory Wipe Vault"}
                 </button>
               </div>
             </div>

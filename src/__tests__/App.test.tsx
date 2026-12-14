@@ -665,7 +665,7 @@ describe("App", () => {
       screen.getByRole("button", { name: /Create Sovereign Identity/i }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /Sync \/ Restore Existing Device/i }),
+      screen.getByRole("button", { name: /I Already Have an Identity/i }),
     ).toBeInTheDocument();
     // No main navigation while uninitialized.
     expect(document.querySelector(".tabs")).not.toBeInTheDocument();
@@ -776,7 +776,7 @@ describe("App", () => {
     });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Sync \/ Restore Existing Device/i }));
+      fireEvent.click(screen.getByRole("button", { name: /I Already Have an Identity/i }));
     });
     await act(async () => {
       fireEvent.click(screen.getByTestId("gateway-restore-seed"));
@@ -823,7 +823,7 @@ describe("App", () => {
     });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: /Sync \/ Restore Existing Device/i }));
+      fireEvent.click(screen.getByRole("button", { name: /I Already Have an Identity/i }));
     });
     await act(async () => {
       fireEvent.click(screen.getByTestId("gateway-restore-backup"));
@@ -855,5 +855,60 @@ describe("App", () => {
     await waitFor(() => {
       expect(document.querySelector(".tabs")).toBeInTheDocument();
     });
+  });
+
+  it("routes back to FirstRunGateway immediately after Factory Wipe Vault leaves vault Uninitialized", async () => {
+    let status: string = "Ready";
+    mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_vault_status") return Promise.resolve(status);
+      if (cmd === "wipe_and_regenerate_vault") {
+        status = "Uninitialized";
+        return Promise.resolve({
+          status: "Uninitialized",
+          preferences: {
+            app_lock_enabled: false,
+            app_lock_pin_hash: null,
+            app_lock_prf_hash: null,
+            seed_backup_confirmed: false,
+            inactivity_timeout_minutes: 15,
+            appearance: "obsidian",
+            simple_mode: false,
+          },
+        });
+      }
+      return defaultMockHandler(cmd, args);
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(document.querySelector(".tabs")).toBeInTheDocument();
+    });
+
+    // Navigate to Vault & Security tab -> expand Pillar 3 -> Factory Wipe Vault
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /Vault & Security/i }));
+    });
+    const pillar3 = await screen.findByTestId("pillar-redundancy-updates");
+    await act(async () => {
+      fireEvent.click(pillar3);
+    });
+    const wipeBtn = await screen.findByTestId("regenerate-vault-btn");
+    await act(async () => {
+      fireEvent.click(wipeBtn);
+    });
+    const confirmInput = await screen.findByTestId("wipe-vault-confirm-input");
+    await act(async () => {
+      fireEvent.change(confirmInput, { target: { value: "WIPE VAULT" } });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("confirm-wipe-vault-btn"));
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("wipe_and_regenerate_vault");
+      expect(screen.getByTestId("first-run-gateway")).toBeInTheDocument();
+    });
+    expect(document.querySelector(".tabs")).not.toBeInTheDocument();
   });
 });
