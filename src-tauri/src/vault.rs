@@ -1965,41 +1965,62 @@ pub fn derive_dependent_identity(
         .map_err(|e| format!("Dependent key derivation failed: {}", e))
 }
 
-#[allow(dead_code)]
 pub fn import_graduated_dependent(
     bundle: &DependentProvisioningBundle,
 ) -> Result<VaultStore, String> {
-    if bundle.ed25519_private_key_b58.is_empty() {
+    if bundle.ed25519_private_key_b58.trim().is_empty() {
         return Err("Missing leaf Ed25519 private key in bundle".to_string());
     }
-    let leaf_bytes = bs58::decode(&bundle.ed25519_private_key_b58)
+    let leaf_bytes = bs58::decode(bundle.ed25519_private_key_b58.trim())
         .into_vec()
         .map_err(|e| format!("Invalid base58 leaf private key: {}", e))?;
     if leaf_bytes.len() != 32 {
         return Err("Leaf Ed25519 private key must be 32 bytes".to_string());
     }
-    let mut leaf_arr = [0u8; 32];
+    let mut leaf_arr = Zeroizing::new([0u8; 32]);
     leaf_arr.copy_from_slice(&leaf_bytes);
-    let leaf_signing_key = SigningKey::from_bytes(&leaf_arr);
+    let leaf_signing_key = SigningKey::from_bytes(&*leaf_arr);
     let computed_did = format!(
         "did:key:{}",
         ed25519_multibase(leaf_signing_key.verifying_key().as_bytes())
     );
     if computed_did != bundle.did {
         return Err(format!(
-            "Leaf key does not match bundle DID: computed {}, bundle {}",
+            "Leaf Ed25519 key does not match bundle DID: computed {}, bundle {}",
             computed_did, bundle.did
         ));
     }
 
+    // Verify Nostr secp256k1 private key matches bundle.nostr_pubkey_hex byte-for-byte.
+    let nostr_sk_trimmed = bundle.nostr_private_key_hex.trim();
+    if nostr_sk_trimmed.is_empty() {
+        return Err("Missing leaf Nostr private key in bundle".to_string());
+    }
+    let nostr_sk_bytes = hex::decode(nostr_sk_trimmed)
+        .map_err(|e| format!("Invalid hex leaf Nostr private key: {}", e))?;
+    if nostr_sk_bytes.len() != 32 {
+        return Err("Leaf Nostr private key must be 32 bytes".to_string());
+    }
+    let mut nostr_sk_arr = Zeroizing::new([0u8; 32]);
+    nostr_sk_arr.copy_from_slice(&nostr_sk_bytes);
+    let secp_signing_key = k256::schnorr::SigningKey::from_bytes(&*nostr_sk_arr)
+        .map_err(|_| "Invalid secp256k1 private key in leaf bundle".to_string())?;
+    let computed_nostr_pubkey_hex = hex::encode(secp_signing_key.verifying_key().to_bytes());
+    if !computed_nostr_pubkey_hex.eq_ignore_ascii_case(bundle.nostr_pubkey_hex.trim()) {
+        return Err(format!(
+            "Leaf Nostr private key does not match bundle nostr_pubkey_hex: computed {}, bundle {}",
+            computed_nostr_pubkey_hex, bundle.nostr_pubkey_hex
+        ));
+    }
+
     // 1. Generate a fresh independent 32-byte root seed for the newly sovereign child
-    let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut seed);
-    let root_seed_base58 = bs58::encode(seed).into_string();
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    let root_seed_base58 = bs58::encode(&*seed).into_string();
 
     // 2. Anchor at index 0 under the new independent root seed
-    let anchor_kp = derive_deterministic_keypair(&seed, 0);
-    let anchor_nostr_pk = derive_secp256k1_pubkey_hex(&seed, 0);
+    let anchor_kp = derive_deterministic_keypair(&*seed, 0);
+    let anchor_nostr_pk = derive_secp256k1_pubkey_hex(&*seed, 0);
     let anchor_profile = Profile {
         profile_id: ANCHOR_PROFILE_ID.to_string(),
         profile_name: "Anchor Identity".to_string(),
@@ -2024,20 +2045,20 @@ pub fn import_graduated_dependent(
     // 3. Ingest leaf keypair directly into L1 Primary slot, preserving DID/pubkey continuity
     let primary_profile = Profile {
         profile_id: DEFAULT_PERSONA_PROFILE_ID.to_string(),
-        profile_name: if bundle.petname.is_empty() {
+        profile_name: if bundle.petname.trim().is_empty() {
             "Primary Identity".to_string()
         } else {
-            bundle.petname.clone()
+            bundle.petname.trim().to_string()
         },
         derivation_index: 1,
         did: bundle.did.clone(),
         credentials: vec![],
-        nostr_pubkey_hex: bundle.nostr_pubkey_hex.clone(),
+        nostr_pubkey_hex: computed_nostr_pubkey_hex.clone(),
         level: 1,
         is_system_reserved: false,
         active: true,
-        imported_seed_b58: Some(bundle.ed25519_private_key_b58.clone()),
-        imported_nostr_sk_hex: Some(bundle.nostr_private_key_hex.clone()),
+        imported_seed_b58: Some(bundle.ed25519_private_key_b58.trim().to_string()),
+        imported_nostr_sk_hex: Some(nostr_sk_trimmed.to_ascii_lowercase()),
         handle: None,
         display_name: None,
         avatar_url: None,
@@ -2049,13 +2070,13 @@ pub fn import_graduated_dependent(
 
     let sovereign_record = SovereignIdentity {
         did: bundle.did.clone(),
-        profile_name: if bundle.petname.is_empty() {
+        profile_name: if bundle.petname.trim().is_empty() {
             "Sovereign Identity".to_string()
         } else {
-            bundle.petname.clone()
+            bundle.petname.trim().to_string()
         },
-        nostr_pubkey_hex: bundle.nostr_pubkey_hex.clone(),
-        sealed_seed_b64: base64::engine::general_purpose::STANDARD.encode(&leaf_arr),
+        nostr_pubkey_hex: computed_nostr_pubkey_hex,
+        sealed_seed_b64: base64::engine::general_purpose::STANDARD.encode(&*leaf_arr),
         custodial_origin: false,
         graduated_at: bundle.exported_at,
     };
@@ -2257,6 +2278,24 @@ pub fn list_dependents(vault: &VaultStore) -> Vec<DependentProfile> {
     vault.dependents.clone()
 }
 
+pub fn revoke_dependent_profile(
+    vault: &mut VaultStore,
+    dependent_id: &str,
+) -> Result<DependentProfile, String> {
+    let dep = vault
+        .dependents
+        .iter_mut()
+        .find(|d| d.dependent_id == dependent_id)
+        .ok_or_else(|| format!("Dependent '{}' not found", dependent_id))?;
+
+    if dep.custody_stage == 3 || dep.graduated_at.is_some() {
+        return Err("Cannot revoke a graduated sovereign identity".to_string());
+    }
+
+    dep.revoked = true;
+    Ok(dep.clone())
+}
+
 pub fn graduate_dependent(
     vault: &mut VaultStore,
     dependent_id: &str,
@@ -2271,11 +2310,17 @@ pub fn graduate_dependent(
         return Err("Cannot graduate revoked dependent".to_string());
     }
 
+    if vault.dependents[dep_idx].custody_stage >= 3
+        || vault.dependents[dep_idx].graduated_at.is_some()
+    {
+        return Err("Dependent has already graduated to sovereign status".to_string());
+    }
+
     use chrono::Datelike;
     let current_year = chrono::Utc::now().year() as u16;
     if current_year < vault.dependents[dep_idx].birth_year + 18 {
         return Err(format!(
-            "Dependent has not attained sovereign age (current year {}, birth year {})",
+            "Dependent has not attained age of majority (18+) / sovereign age (current year {}, birth year {})",
             current_year, vault.dependents[dep_idx].birth_year
         ));
     }
@@ -2311,8 +2356,10 @@ pub fn graduate_dependent(
         "credentialSubject": {
             "id": dep.did,
             "ageBracket": "ADULT",
+            "status": "GRADUATED",
             "sovereignStatus": "GRADUATED",
             "controller": dep.did,
+            "graduated_at": now_ts,
             "parentAttestation": "Parent attests subject has attained sovereign status and full key stewardship."
         }
     });
@@ -2341,6 +2388,24 @@ pub fn graduate_dependent(
         attestation_vc: attestation_val,
         exported_at: now_ts,
     };
+
+    // Security invariant: graduation bundle must NEVER expose parent root seed or parent/sibling private keys.
+    let bundle_json = serde_json::to_string(&bundle)
+        .map_err(|e| format!("Failed to serialize graduation bundle: {}", e))?;
+    if bundle_json.contains(&vault.root_seed_base58) {
+        return Err("Security invariant violation: graduation bundle contains parent root seed".to_string());
+    }
+    for p in &vault.profiles {
+        if let Ok(kp) = get_profile_keypair(vault, &p.profile_id) {
+            let sk_b58 = bs58::encode(kp.signing_key.to_bytes()).into_string();
+            if bundle_json.contains(&sk_b58) {
+                return Err(
+                    "Security invariant violation: graduation bundle contains parent private key"
+                        .to_string(),
+                );
+            }
+        }
+    }
 
     Ok(bundle)
 }

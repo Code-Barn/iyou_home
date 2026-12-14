@@ -4323,17 +4323,126 @@ fn render_qr_code(data: String) -> Result<String, String> {
     pairing::render_qr_png_b64(&data)
 }
 
+/// Revokes an active non-graduated dependent profile so subsequent leaf-bundle
+/// exports and graduation ceremonies fail closed. Never revokes Stage 3
+/// graduated sovereign identities.
+#[tauri::command]
+fn revoke_dependent_profile(
+    app: AppHandle,
+    dependent_id: String,
+) -> Result<vault::DependentProfile, String> {
+    if enclave_is_locked(&app) {
+        return Err("ERR_ENCLAVE_LOCKED: Enclave must be unlocked to revoke a dependent".to_string());
+    }
+    let mut vault = vault::load_vault(&app)?;
+    let dep = vault::revoke_dependent_profile(&mut vault, &dependent_id)?;
+    vault::save_vault(&app, &vault)?;
+    if let Ok(active) = vault::get_active_profile(&vault) {
+        let _ = app.emit("profile://changed", &active);
+    }
+    Ok(dep)
+}
+
 /// Graduates a dependent who has attained age 18 to sovereign status.
-/// Sets custody_stage = 3 (Sovereign Pending) and returns the sealed graduation bundle.
+/// Advances custody_stage = 3, stamps graduated_at, emits profile://changed,
+/// and returns the leaf-only SovereignGraduationCredential provisioning bundle.
 #[tauri::command]
 fn graduate_dependent_to_sovereign(
     app: AppHandle,
     dependent_id: String,
 ) -> Result<vault::DependentProvisioningBundle, String> {
+    if enclave_is_locked(&app) {
+        return Err(
+            "ERR_ENCLAVE_LOCKED: Enclave must be unlocked to graduate a dependent".to_string(),
+        );
+    }
     let mut vault = vault::load_vault(&app)?;
     let bundle = vault::graduate_dependent(&mut vault, &dependent_id)?;
     vault::save_vault(&app, &vault)?;
+    if let Ok(active) = vault::get_active_profile(&vault) {
+        let _ = app.emit("profile://changed", &active);
+    }
     Ok(bundle)
+}
+
+/// Standalone child Import-Not-Rederive bootstrap (`OMNI-DEP-GRAD-SPEC-V1`).
+/// Validates leaf Ed25519 + secp256k1 private keys against `bundle.did` and
+/// `bundle.nostr_pubkey_hex`, generates an independent OsRng root seed + fresh
+/// Level 0 Anchor, installs the imported leaf keys directly onto Level 1
+/// `primary`, persists `vault.json` atomically, hydrates enclave state, and
+/// emits `vault://initialized` + `profile://changed`.
+#[tauri::command]
+fn import_graduated_dependent(
+    app: AppHandle,
+    state: State<'_, ServiceState>,
+    bundle_json: String,
+) -> Result<serde_json::Value, String> {
+    if vault::vault_status(&app) == vault::VaultStatus::Ready && enclave_is_locked(&app) {
+        return Err(
+            "ERR_ENCLAVE_LOCKED: Unlock your enclave before replacing it with an imported leaf bundle"
+                .to_string(),
+        );
+    }
+
+    let bundle: vault::DependentProvisioningBundle = serde_json::from_str(bundle_json.trim())
+        .map_err(|e| format!("Invalid leaf provisioning bundle JSON: {}", e))?;
+    let new_vault = vault::import_graduated_dependent(&bundle)?;
+
+    vault::save_vault(&app, &new_vault)?;
+    let _ = vault::refresh_persona_cache_from_vault(&app, &new_vault);
+
+    // Hydrate in-memory enclave state with the fresh independent root seed.
+    if let Ok(seed) = vault::decode_root_seed(&new_vault) {
+        if seed.len() == 32 {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&seed);
+            if let Ok(mut buf) = state.secure_seed_buffer.lock() {
+                *buf = Some(Zeroizing::new(arr));
+            }
+        }
+    }
+    state.enclave_locked.store(false, Ordering::SeqCst);
+
+    let anchor_did = new_vault
+        .profiles
+        .iter()
+        .find(|p| p.is_anchor())
+        .map(|p| p.did.clone())
+        .unwrap_or_default();
+    let primary_profile = new_vault
+        .public_persona()
+        .cloned()
+        .ok_or_else(|| "Imported vault missing Level 1 primary profile".to_string())?;
+
+    if let Ok(mut active) = state.active_did.lock() {
+        *active = Some(primary_profile.did.clone());
+    }
+
+    let mut prefs = load_preferences(&app);
+    prefs.active_profile_id = primary_profile.profile_id.clone();
+    prefs.default_signing_profile = primary_profile.profile_id.clone();
+    prefs.active_sovereign_did = None;
+    prefs.seed_backup_confirmed = true;
+    save_preferences(&app, &prefs)?;
+
+    let _ = app.emit(
+        "vault://initialized",
+        serde_json::json!({
+            "status": "Ready",
+            "primary_did": primary_profile.did,
+        }),
+    );
+    let _ = app.emit("profile://changed", &primary_profile);
+    emit_enclave_status_changed(&app);
+    bridge::broadcast_enclave_lock_state(&app, false, 0);
+
+    Ok(serde_json::json!({
+        "status": "Ready",
+        "anchor_did": anchor_did,
+        "primary_did": primary_profile.did,
+        "nostr_pubkey_hex": primary_profile.nostr_pubkey_hex,
+        "active_profile": primary_profile,
+    }))
 }
 
 // ---------- Level 3 Accredited Roles & Level 4 Commerce Entities ----------
@@ -6028,7 +6137,9 @@ pub fn run() {
             get_dependent_provisioning_bundle,
             list_dependents,
             render_qr_code,
+            revoke_dependent_profile,
             graduate_dependent_to_sovereign,
+            import_graduated_dependent,
             list_roles,
             create_role_profile,
             list_businesses,
@@ -7255,5 +7366,143 @@ mod tests {
         state.record_biometric_proof();
         state.clear_biometric_proof();
         assert!(!state.consume_biometric_proof(std::time::Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn test_dependent_revocation_graduation_and_leaf_bundle_import_signing() {
+        use chrono::Datelike;
+        use ed25519_dalek::{Signer as _, Verifier as _};
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "iyou_dep_grad_test_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let mut parent_vault =
+            vault::load_or_bootstrap_vault_at_path(&tmp_path).expect("bootstrap parent vault");
+        let current_year = chrono::Utc::now().year() as u16;
+
+        // 1. Revocation blocks subsequent export & graduation.
+        let minor = vault::add_dependent_profile(
+            &mut parent_vault,
+            "MinorRevoke".to_string(),
+            current_year - 12,
+            1,
+        )
+        .expect("add minor");
+        let revoked = vault::revoke_dependent_profile(&mut parent_vault, &minor.dependent_id)
+            .expect("revoke minor must succeed");
+        assert!(revoked.revoked);
+        assert!(vault::export_dependent_leaf_bundle(&parent_vault, &minor.dependent_id).is_err());
+        assert!(vault::graduate_dependent(&mut parent_vault, &minor.dependent_id).is_err());
+
+        // 2. Graduation rejects under-18 dependent with age of majority error.
+        let teen = vault::add_dependent_profile(
+            &mut parent_vault,
+            "Teen17".to_string(),
+            current_year - 17,
+            2,
+        )
+        .expect("add teen");
+        let err_underage =
+            vault::graduate_dependent(&mut parent_vault, &teen.dependent_id).unwrap_err();
+        assert!(
+            err_underage.contains("age of majority (18+)"),
+            "unexpected underage error: {}",
+            err_underage
+        );
+
+        // 3. Graduation succeeds for 18+ dependent, sets Stage 3 + graduated_at, excludes parent root seed,
+        //    and subsequent revocation fails closed on the graduated identity.
+        let adult = vault::add_dependent_profile(
+            &mut parent_vault,
+            "SovereignChild".to_string(),
+            current_year - 18,
+            2,
+        )
+        .expect("add 18yo dependent");
+        let bundle = vault::graduate_dependent(&mut parent_vault, &adult.dependent_id)
+            .expect("18+ graduation must succeed");
+        assert_eq!(bundle.custody_stage, 3);
+        assert_eq!(bundle.did, adult.did);
+        assert_eq!(bundle.nostr_pubkey_hex, adult.nostr_pubkey_hex);
+        assert_eq!(
+            bundle.attestation_vc["credentialSubject"]["status"].as_str(),
+            Some("GRADUATED")
+        );
+        let bundle_json = serde_json::to_string(&bundle).unwrap();
+        assert!(!bundle_json.contains(&parent_vault.root_seed_base58));
+
+        let dep_after = parent_vault
+            .dependents
+            .iter()
+            .find(|d| d.dependent_id == adult.dependent_id)
+            .unwrap();
+        assert_eq!(dep_after.custody_stage, 3);
+        assert!(dep_after.graduated_at.is_some());
+
+        // Cannot revoke or re-graduate an already graduated identity.
+        let revoke_grad_err =
+            vault::revoke_dependent_profile(&mut parent_vault, &adult.dependent_id).unwrap_err();
+        assert!(
+            revoke_grad_err.contains("Cannot revoke a graduated sovereign identity"),
+            "unexpected error: {}",
+            revoke_grad_err
+        );
+        assert!(vault::graduate_dependent(&mut parent_vault, &adult.dependent_id).is_err());
+
+        // 4. import_graduated_dependent rejects tampered Ed25519 or Nostr private keys.
+        let mut tampered_ed = bundle.clone();
+        tampered_ed.did = "did:key:z6MkTamperedWrongDid".to_string();
+        assert!(vault::import_graduated_dependent(&tampered_ed).is_err());
+
+        let mut tampered_nostr = bundle.clone();
+        tampered_nostr.nostr_pubkey_hex = "00".repeat(32);
+        assert!(vault::import_graduated_dependent(&tampered_nostr).is_err());
+
+        // 5. Valid import creates an independent root seed, preserves exact did & nostr_pubkey_hex
+        //    on "primary", and signs valid Ed25519 + BIP-340 Nostr events with the imported leaf keys.
+        let child_vault =
+            vault::import_graduated_dependent(&bundle).expect("valid leaf bundle must import");
+        assert_ne!(child_vault.root_seed_base58, parent_vault.root_seed_base58);
+        assert!(child_vault.dependents.is_empty());
+
+        let child_primary = child_vault
+            .public_persona()
+            .expect("child vault must have L1 primary");
+        assert_eq!(child_primary.profile_id, "primary");
+        assert_eq!(child_primary.did, bundle.did);
+        assert_eq!(child_primary.nostr_pubkey_hex, bundle.nostr_pubkey_hex);
+        assert_eq!(
+            child_primary.imported_seed_b58.as_deref(),
+            Some(bundle.ed25519_private_key_b58.as_str())
+        );
+        assert_eq!(
+            child_primary.imported_nostr_sk_hex.as_deref(),
+            Some(bundle.nostr_private_key_hex.as_str())
+        );
+
+        // Verify Ed25519 signing via get_profile_keypair matches bundle.did.
+        let kp = vault::get_profile_keypair(&child_vault, "primary")
+            .expect("imported L1 Ed25519 keypair must resolve");
+        assert_eq!(kp.did, bundle.did);
+        let msg = b"iyou sovereign graduation ed25519 check";
+        let sig = kp.signing_key.sign(msg);
+        assert!(kp.verifying_key.verify(msg, &sig).is_ok());
+
+        // Verify BIP-340 Schnorr Nostr event signing uses imported_nostr_sk_hex.
+        let mut nostr_event = serde_json::json!({
+            "kind": 1,
+            "pubkey": bundle.nostr_pubkey_hex,
+            "created_at": 1760000000,
+            "tags": [],
+            "content": "hello from graduated sovereign child enclave"
+        });
+        let event_id = sign_event_in_vault_for_profile(&child_vault, &mut nostr_event, Some("primary"))
+            .expect("graduated L1 Nostr signing must succeed");
+        assert_eq!(event_id.len(), 64);
+        assert_eq!(nostr_event["pubkey"].as_str(), Some(bundle.nostr_pubkey_hex.as_str()));
+        assert!(pairing_transport::verify_nostr_event_signature(&nostr_event).unwrap());
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

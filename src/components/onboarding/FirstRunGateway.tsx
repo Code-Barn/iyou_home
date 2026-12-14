@@ -39,7 +39,8 @@ type Step =
   | "parent-pairing"
   | "restore-choice"
   | "restore-backup"
-  | "restore-seed";
+  | "restore-seed"
+  | "import-leaf";
 
 const seedWords = (seedHex: string): string[] => {
   const normalized = seedHex.toLowerCase();
@@ -91,6 +92,7 @@ export default function FirstRunGateway({ onInitialized }: FirstRunGatewayProps)
   const [pendingBackupBytes, setPendingBackupBytes] = useState<number[] | null>(null);
   const [restorePassword, setRestorePassword] = useState("");
   const [restoreSeed, setRestoreSeed] = useState("");
+  const [leafBundleJson, setLeafBundleJson] = useState("");
 
   const words = useMemo(() => (seedHex ? seedWords(seedHex) : []), [seedHex]);
 
@@ -103,6 +105,7 @@ export default function FirstRunGateway({ onInitialized }: FirstRunGatewayProps)
     setPendingBackupBytes(null);
     setRestorePassword("");
     setRestoreSeed("");
+    setLeafBundleJson("");
     setError(null);
   };
 
@@ -234,6 +237,40 @@ export default function FirstRunGateway({ onInitialized }: FirstRunGatewayProps)
       onInitialized();
     } catch (err: any) {
       setError(`Seed restore failed: ${err.toString()}`);
+      setBusy(false);
+    }
+  };
+
+  const handlePickLeafBundleFile = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: "iyou Leaf Bundle JSON", extensions: ["json"] }],
+      });
+      if (!selected) return;
+      const bytes = await invoke<number[]>("read_binary_file", { path: selected });
+      const text = new TextDecoder().decode(new Uint8Array(bytes));
+      setLeafBundleJson(text);
+    } catch (err: any) {
+      setError(`Failed to read leaf bundle file: ${err.toString()}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportLeafBundle = async () => {
+    if (!leafBundleJson.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await invoke("import_graduated_dependent", {
+        bundleJson: leafBundleJson.trim(),
+      });
+      onInitialized();
+    } catch (err: any) {
+      setError(`Leaf bundle import failed: ${err.toString()}`);
       setBusy(false);
     }
   };
@@ -752,6 +789,27 @@ export default function FirstRunGateway({ onInitialized }: FirstRunGatewayProps)
               Identity directly from your recovery seed.
             </p>
             <button
+              onClick={() => goTo("import-leaf")}
+              disabled={busy}
+              data-testid="gateway-import-leaf"
+              style={{ ...actionButtonStyle(false), cursor: busy ? "not-allowed" : "pointer" }}
+            >
+              🌱 Import Dependent / Graduated Leaf Bundle
+            </button>
+            <p
+              style={{
+                margin: 0,
+                fontSize: "0.8rem",
+                color: "#a5b4fc",
+                textAlign: "center",
+                lineHeight: 1.5,
+              }}
+            >
+              Import a leaf provisioning or Stage 3 graduation bundle JSON to
+              bootstrap an independent iyou_home enclave while preserving your
+              exact did:key and Nostr identity.
+            </p>
+            <button
               onClick={() => goTo("landing")}
               disabled={busy}
               style={secondaryButtonStyle}
@@ -877,6 +935,86 @@ export default function FirstRunGateway({ onInitialized }: FirstRunGatewayProps)
               }}
             >
               {busy ? "Restoring…" : "Restore Vault"}
+            </button>
+            <button
+              onClick={() => {
+                resetCeremony();
+                goTo("restore-choice");
+              }}
+              disabled={busy}
+              style={{ ...secondaryButtonStyle, marginLeft: "0.75rem" }}
+            >
+              ← Back
+            </button>
+          </div>
+        )}
+        {step === "import-leaf" && (
+          <div data-testid="gateway-import-leaf-panel">
+            <h3 style={{ margin: "0 0 0.5rem 0", color: "#fff" }}>
+              🌱 Import Dependent / Graduated Leaf Bundle
+            </h3>
+            <p
+              style={{
+                margin: "0 0 0.75rem 0",
+                fontSize: "0.9rem",
+                color: "#c7d2fe",
+                lineHeight: 1.5,
+              }}
+            >
+              Load a <code>.json</code> leaf bundle exported from a parent
+              enclave or paste the JSON below. A brand-new independent Level 0
+              root seed is generated on this device while keeping your leaf{" "}
+              <code>did:key</code> and Nostr public key intact.
+            </p>
+            <div style={{ marginBottom: "0.75rem" }}>
+              <button
+                type="button"
+                onClick={handlePickLeafBundleFile}
+                disabled={busy}
+                data-testid="gateway-load-leaf-file"
+                style={secondaryButtonStyle}
+              >
+                📂 Load .json File
+              </button>
+            </div>
+            <textarea
+              value={leafBundleJson}
+              onChange={(e) => setLeafBundleJson(e.target.value)}
+              placeholder='Paste DependentProvisioningBundle JSON ({"bundle_version":"1.0",...})'
+              data-testid="gateway-leaf-bundle-input"
+              autoComplete="off"
+              spellCheck={false}
+              rows={6}
+              style={{
+                width: "100%",
+                padding: "0.65rem 0.75rem",
+                borderRadius: "6px",
+                border: "1px solid #6366f1",
+                background: "#0f172a",
+                color: "#e0e7ff",
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                fontSize: "0.82rem",
+                resize: "vertical",
+                marginBottom: "1rem",
+                boxSizing: "border-box",
+              }}
+            />
+            <button
+              onClick={handleImportLeafBundle}
+              disabled={busy || !leafBundleJson.trim()}
+              data-testid="gateway-import-leaf-confirm"
+              style={{
+                background: "#10b981",
+                color: "#ffffff",
+                fontWeight: 700,
+                border: "none",
+                padding: "0.65rem 1.4rem",
+                borderRadius: "6px",
+                opacity: busy || !leafBundleJson.trim() ? 0.45 : 1,
+                cursor: busy || !leafBundleJson.trim() ? "not-allowed" : "pointer",
+              }}
+            >
+              {busy ? "Importing…" : "Import Leaf Bundle"}
             </button>
             <button
               onClick={() => {
