@@ -2870,12 +2870,12 @@ pub(crate) fn handle_sign_handle_claim(
 
 /// Build a `BRIDGE_HELLO` enclave attestation response for `ENCLAVE_ATTESTATION_REQUEST` (SEC-006).
 ///
-/// When unlocked, signs `iyou-bridge-hello/v1:<enclave_did>:<nonce>:<cert_spki_sha256>:<issued_at>`
-/// with the active eligible (non-L0) persona's Ed25519 key so satellite clients
-/// can verify they are speaking to the authentic local enclave rather than a
-/// rogue local process squatting on Port 9001.
-/// When locked, returns unsigned status metadata (`sig: null`, `locked: true`)
-/// without touching any private key material.
+/// When unlocked, signs canonical `"{nonce}\0{enclave_did}\0{cert_spki_sha256}\0{issued_at}"`
+/// with the Level 1 Ed25519 key so satellite clients can cryptographically verify
+/// they are speaking to the authentic local enclave rather than a rogue local
+/// process squatting on Port 9001.
+/// When locked, returns unsigned status metadata (`sig: null`, `enclave_did: null`,
+/// `locked: true`) without touching any private key material.
 pub fn build_bridge_hello_attestation(
     nonce: &str,
     cert_spki_sha256: &str,
@@ -2914,16 +2914,15 @@ pub fn build_bridge_hello_attestation(
         }));
     };
 
-    let target = crate::vault::get_active_profile(v)
-        .ok()
-        .filter(|p| !crate::grace::is_persona_bridge_prohibited(p))
-        .or_else(|| v.public_persona().cloned())
+    let target = v
+        .public_persona()
+        .cloned()
         .filter(|p| !crate::grace::is_persona_bridge_prohibited(p))
         .ok_or_else(|| {
             serde_json::json!({
                 "type": "error",
                 "code": "ERR_NO_PRIMARY_PERSONA",
-                "message": "No eligible non-anchor persona available for attestation"
+                "message": "No eligible Level 1 persona available for attestation"
             })
         })?;
 
@@ -2936,8 +2935,8 @@ pub fn build_bridge_hello_attestation(
     })?;
 
     let canonical = format!(
-        "iyou-bridge-hello/v1:{}:{}:{}:{}",
-        kp.did, clean_nonce, cert_spki_sha256, issued_at
+        "{}\0{}\0{}\0{}",
+        clean_nonce, kp.did, cert_spki_sha256, issued_at
     );
     let signature = kp.signing_key.sign(canonical.as_bytes());
     let sig_hex = hex::encode(signature.to_bytes());
@@ -3007,10 +3006,7 @@ pub fn verify_bridge_hello_attestation(
     let mut sig_arr = [0u8; 64];
     sig_arr.copy_from_slice(&sig_bytes);
     let sig = Signature::from_bytes(&sig_arr);
-    let canonical = format!(
-        "iyou-bridge-hello/v1:{}:{}:{}:{}",
-        did, nonce, spki, issued_at
-    );
+    let canonical = format!("{}\0{}\0{}\0{}", nonce, did, spki, issued_at);
     vk.verify(canonical.as_bytes(), &sig).is_ok()
 }
 
@@ -4008,14 +4004,16 @@ mod tests {
         let nonce = "client-challenge-nonce-9876543210";
         let spki = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
 
-        // 1. Unlocked enclave returns signed BRIDGE_HELLO that verifies cryptographically
+        // 1. Unlocked enclave returns signed BRIDGE_HELLO with L1 DID over canonical
+        //    `"{nonce}\0{enclave_did}\0{cert_spki_sha256}\0{issued_at}"` that verifies cryptographically
+        let expected_l1_did = vault.public_persona().unwrap().did.clone();
         let hello = build_bridge_hello_attestation(nonce, spki, false, Some(&vault), 1_760_000_000)
             .expect("Unlocked attestation must succeed");
         assert_eq!(hello["type"], "BRIDGE_HELLO");
         assert_eq!(hello["locked"], false);
         assert_eq!(hello["nonce"], nonce);
+        assert_eq!(hello["enclave_did"], expected_l1_did);
         assert_eq!(hello["cert_spki_sha256"], spki);
-        assert!(hello["enclave_did"].as_str().unwrap().starts_with("did:key:z"));
         assert!(verify_bridge_hello_attestation(&hello, nonce, spki));
 
         // Tampered nonce or SPKI fails verification

@@ -56,8 +56,8 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::sync::watch;
 
-/// Maximum permitted clock skew (seconds) on NIP-98 / BUD-01 auth events.
-pub const BLOSSOM_AUTH_MAX_SKEW_SECS: i64 = 120;
+/// Maximum permitted clock skew (seconds) on NIP-98 / BUD-01 auth events (±300s).
+pub const BLOSSOM_AUTH_MAX_SKEW_SECS: i64 = 300;
 
 #[derive(Clone)]
 pub struct BlossomState {
@@ -915,11 +915,30 @@ mod tests {
         .unwrap_err();
         assert_eq!(err_rogue.0, StatusCode::FORBIDDEN);
 
-        // 5. Expired timestamp (> 120s skew) fails with 401 Unauthorized
-        let stale_put = sign_test_nostr_auth(
+        // 5. Within ±300s skew passes; > 300s skew fails with 401 Unauthorized
+        let boundary_put = sign_test_nostr_auth(
             &sk,
             27235,
             now - 300,
+            serde_json::json!([
+                ["u", format!("http://127.0.0.1:9002/{}", hash)],
+                ["method", "PUT"]
+            ]),
+        );
+        assert!(verify_blossom_nip98_auth(
+            Some(&boundary_put),
+            "PUT",
+            hash,
+            "127.0.0.1:9002",
+            &allowed,
+            now
+        )
+        .is_ok());
+
+        let stale_put = sign_test_nostr_auth(
+            &sk,
+            27235,
+            now - 301,
             serde_json::json!([
                 ["u", format!("http://127.0.0.1:9002/{}", hash)],
                 ["method", "PUT"]
@@ -931,7 +950,7 @@ mod tests {
             hash,
             "127.0.0.1:9002",
             &allowed,
-            now,
+            now
         )
         .unwrap_err();
         assert_eq!(err_stale.0, StatusCode::UNAUTHORIZED);

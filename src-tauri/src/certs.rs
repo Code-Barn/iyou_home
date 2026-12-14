@@ -166,44 +166,43 @@ pub struct X509Metadata {
 
 #[derive(Debug, Clone)]
 struct ActiveLeafSnapshot {
-    cert_dir: PathBuf,
     cert_mode: String,
     expires_at: String,
     expires_at_unix: i64,
     spki_sha256: String,
 }
 
-static ACTIVE_LEAF_SNAPSHOT: OnceLock<Mutex<Option<ActiveLeafSnapshot>>> = OnceLock::new();
+static ACTIVE_LEAF_SNAPSHOTS: OnceLock<Mutex<std::collections::HashMap<PathBuf, ActiveLeafSnapshot>>> =
+    OnceLock::new();
 
-fn active_snapshot_slot() -> &'static Mutex<Option<ActiveLeafSnapshot>> {
-    ACTIVE_LEAF_SNAPSHOT.get_or_init(|| Mutex::new(None))
+fn active_snapshot_map() -> &'static Mutex<std::collections::HashMap<PathBuf, ActiveLeafSnapshot>> {
+    ACTIVE_LEAF_SNAPSHOTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
 fn record_active_leaf_snapshot(cert_dir: &Path, cert_mode: &str, meta: &X509Metadata) {
-    if let Ok(mut guard) = active_snapshot_slot().lock() {
-        *guard = Some(ActiveLeafSnapshot {
-            cert_dir: cert_dir.to_path_buf(),
-            cert_mode: cert_mode.to_string(),
-            expires_at: meta.expires_at_rfc3339.clone(),
-            expires_at_unix: meta.not_after_unix,
-            spki_sha256: meta.spki_sha256.clone(),
-        });
+    if let Ok(mut guard) = active_snapshot_map().lock() {
+        guard.insert(
+            cert_dir.to_path_buf(),
+            ActiveLeafSnapshot {
+                cert_mode: cert_mode.to_string(),
+                expires_at: meta.expires_at_rfc3339.clone(),
+                expires_at_unix: meta.not_after_unix,
+                spki_sha256: meta.spki_sha256.clone(),
+            },
+        );
     }
 }
 
 fn read_active_leaf_snapshot(cert_dir: &Path) -> Option<ActiveLeafSnapshot> {
-    active_snapshot_slot()
+    active_snapshot_map()
         .lock()
         .ok()
-        .and_then(|g| g.clone())
-        .filter(|s| s.cert_dir == cert_dir)
+        .and_then(|g| g.get(cert_dir).cloned())
 }
 
 fn clear_active_leaf_snapshot(cert_dir: &Path) {
-    if let Ok(mut guard) = active_snapshot_slot().lock() {
-        if guard.as_ref().map(|s| s.cert_dir == cert_dir).unwrap_or(false) {
-            *guard = None;
-        }
+    if let Ok(mut guard) = active_snapshot_map().lock() {
+        guard.remove(cert_dir);
     }
 }
 
