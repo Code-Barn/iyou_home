@@ -210,6 +210,10 @@ export interface UserPreferences {
   appearance?: "daylight" | "obsidian";
   /** Optional override URL for over-the-air TLS certificate bundle refresh. */
   ota_cert_bundle_url?: string | null;
+  /** Optional custom upstream Nostr relay URL for own-author mirroring. */
+  custom_relay_url?: string | null;
+  /** High-water mark (Unix timestamp) of the last own-author relay mirror pass. */
+  last_author_mirror_at?: number | null;
 }
 
 /** Enclave security posture status returned by get_enclave_status IPC command. */

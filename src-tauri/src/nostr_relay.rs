@@ -534,6 +534,570 @@ pub fn probe_relay_status(app_data_dir: &std::path::Path) -> serde_json::Value {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Background Own-Author Relay Self-Healing & Blossom Media Mirroring
+// ---------------------------------------------------------------------------
+
+pub const OWN_AUTHOR_MIRROR_SUB_ID: &str = "iyou_own_author_mirror";
+pub const OWN_AUTHOR_MIRROR_KINDS: &[i64] = &[0, 1, 3, 7, 1063, 1111, 1112, 30023, 30078];
+pub const OWN_AUTHOR_MIRROR_SKEW_SECS: u64 = 300;
+pub const DEFAULT_UPSTREAM_RELAY_URL: &str = "wss://relay.iyou.me";
+pub const DEFAULT_UPSTREAM_BLOSSOM_URLS: &[&str] = &["https://cdn.iyou.me", "https://speed.iyou.me"];
+
+fn is_loopback_relay_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let without_scheme = lower
+        .strip_prefix("wss://")
+        .or_else(|| lower.strip_prefix("ws://"))
+        .unwrap_or(&lower);
+    let host_port = without_scheme.split('/').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "0.0.0.0") || host.ends_with(".localhost")
+}
+
+/// Resolve the upstream Nostr relay URL from preferences (`custom_relay_url`,
+/// then first non-loopback `wss://` entry in `relay_mesh`, else `wss://relay.iyou.me`).
+/// Loopback URLs (`127.0.0.1`, `localhost`, `[::1]`) are strictly skipped to
+/// prevent self-looping against the local `:9003` relay.
+pub fn resolve_upstream_relay_url(
+    custom_relay_url: Option<&str>,
+    relay_mesh: &[String],
+) -> String {
+    if let Some(custom) = custom_relay_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if (custom.starts_with("wss://") || custom.starts_with("ws://"))
+            && !is_loopback_relay_url(custom)
+        {
+            return custom.to_string();
+        }
+    }
+    for entry in relay_mesh {
+        let trimmed = entry.trim();
+        if trimmed.starts_with("wss://") && !is_loopback_relay_url(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    DEFAULT_UPSTREAM_RELAY_URL.to_string()
+}
+
+/// Build the own-author Nostr `REQ` frame scoped strictly to the user's own
+/// non-anchor `L1` and `L2+` pubkeys.
+pub fn build_own_author_mirror_req(authors: &[String], last_author_mirror_at: Option<u64>) -> Value {
+    let since = last_author_mirror_at
+        .map(|ts| ts.saturating_sub(OWN_AUTHOR_MIRROR_SKEW_SECS))
+        .unwrap_or(0);
+    serde_json::json!([
+        "REQ",
+        OWN_AUTHOR_MIRROR_SUB_ID,
+        {
+            "authors": authors,
+            "kinds": OWN_AUTHOR_MIRROR_KINDS,
+            "since": since
+        }
+    ])
+}
+
+/// Extract Blossom SHA-256 hash from an `https://cdn.iyou.me/<64_hex>` or
+/// `https://speed.iyou.me/<64_hex>` URL (ignoring optional file extension or query).
+fn extract_blossom_url_hash(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim().trim_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']' | ',' | ';'));
+    for base in DEFAULT_UPSTREAM_BLOSSOM_URLS {
+        let prefix = format!("{}/", base);
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            let segment = rest.split(['/', '?', '#', '.']).next().unwrap_or("");
+            let candidate = segment.to_ascii_lowercase();
+            if crate::blossom::is_valid_hash(&candidate) {
+                return Some((candidate, (*base).to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Extract deduplicated Blossom SHA-256 blob references (`(hash_hex, optional_origin)`)
+/// from Nostr event tags (`["x", "<64_hex>"]`, `["url", "..."]`, `["imeta", ...]`)
+/// and content URLs pointing to `cdn.iyou.me` / `speed.iyou.me`.
+pub fn extract_blossom_hashes_from_event(event: &Value) -> Vec<(String, Option<String>)> {
+    let mut found: Vec<(String, Option<String>)> = Vec::new();
+    let mut push_ref = |hash: String, origin: Option<String>| {
+        if let Some(existing) = found.iter_mut().find(|(h, _)| *h == hash) {
+            if existing.1.is_none() && origin.is_some() {
+                existing.1 = origin;
+            }
+        } else {
+            found.push((hash, origin));
+        }
+    };
+
+    if let Some(tags) = event.get("tags").and_then(|t| t.as_array()) {
+        for tag in tags {
+            let Some(parts) = tag.as_array() else { continue };
+            let Some(name) = parts.first().and_then(|v| v.as_str()) else { continue };
+            match name {
+                "x" => {
+                    if let Some(h) = parts.get(1).and_then(|v| v.as_str()) {
+                        let lower = h.trim().to_ascii_lowercase();
+                        if crate::blossom::is_valid_hash(&lower) {
+                            push_ref(lower, None);
+                        }
+                    }
+                }
+                "url" | "r" => {
+                    if let Some(u) = parts.get(1).and_then(|v| v.as_str()) {
+                        if let Some((h, origin)) = extract_blossom_url_hash(u) {
+                            push_ref(h, Some(origin));
+                        }
+                    }
+                }
+                "imeta" => {
+                    for entry in parts.iter().skip(1).filter_map(|v| v.as_str()) {
+                        let mut tokens = entry.split_whitespace();
+                        if let (Some(k), Some(v)) = (tokens.next(), tokens.next()) {
+                            if k == "x" {
+                                let lower = v.trim().to_ascii_lowercase();
+                                if crate::blossom::is_valid_hash(&lower) {
+                                    push_ref(lower, None);
+                                }
+                            } else if k == "url" {
+                                if let Some((h, origin)) = extract_blossom_url_hash(v) {
+                                    push_ref(h, Some(origin));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if let Some(content) = event.get("content").and_then(|c| c.as_str()) {
+        for token in content.split_whitespace() {
+            if let Some((h, origin)) = extract_blossom_url_hash(token) {
+                push_ref(h, Some(origin));
+            }
+        }
+    }
+
+    found
+}
+
+/// Fail-closed own-author event ingestion:
+/// 1. Verifies NIP-01 SHA-256 event ID and BIP-340 Schnorr signature.
+/// 2. Asserts `event.pubkey` is in `allowed_authors` (strictly rejecting any
+///    third-party or Level 0 Anchor event).
+/// 3. Ingests idempotently into the local SQLite relay via `INSERT OR IGNORE`.
+/// 4. Extracts any referenced Blossom blob hashes for subsequent mirroring.
+pub fn ingest_mirrored_author_event(
+    event: &Value,
+    allowed_authors: &[String],
+    db: &Arc<Mutex<rusqlite::Connection>>,
+) -> Result<(bool, Vec<(String, Option<String>)>), String> {
+    crate::pairing_transport::verify_nostr_event_signature(event)?;
+
+    let pubkey = event
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or_else(|| "Mirrored event missing pubkey".to_string())?;
+
+    if !allowed_authors
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&pubkey))
+    {
+        return Err(format!(
+            "Rejected mirrored event: author {} is not in own mirrorable persona allowlist",
+            pubkey
+        ));
+    }
+
+    let written = ingest_batch_events(std::slice::from_ref(event), db)?;
+    let blob_refs = extract_blossom_hashes_from_event(event);
+    Ok((written > 0, blob_refs))
+}
+
+async fn mirror_missing_blobs(
+    blob_refs: &[(String, Option<String>)],
+    blobs_dir: &PathBuf,
+) -> u64 {
+    let mut newly_mirrored = 0u64;
+    for (hash, preferred_origin) in blob_refs {
+        if blobs_dir.join(hash).exists() {
+            continue;
+        }
+        let mut candidates: Vec<&str> = Vec::new();
+        if let Some(ref origin) = preferred_origin {
+            candidates.push(origin.as_str());
+        }
+        for base in DEFAULT_UPSTREAM_BLOSSOM_URLS {
+            if !candidates.contains(base) {
+                candidates.push(base);
+            }
+        }
+        for base in candidates {
+            match crate::blossom::mirror_blob_from_remote(hash, base, blobs_dir).await {
+                Ok(true) => {
+                    newly_mirrored += 1;
+                    break;
+                }
+                Ok(false) => continue,
+                Err(e) => {
+                    eprintln!("[WARN] AuthorMirror blob {} verification failed from {}: {}", hash, base, e);
+                    continue;
+                }
+            }
+        }
+    }
+    newly_mirrored
+}
+
+fn current_unix_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn persist_author_mirror_hwm(app: &tauri::AppHandle, new_hwm: u64) {
+    let mut prefs = crate::load_preferences(app);
+    let updated = prefs.last_author_mirror_at.unwrap_or(0).max(new_hwm);
+    if prefs.last_author_mirror_at != Some(updated) {
+        prefs.last_author_mirror_at = Some(updated);
+        let _ = crate::save_preferences(app, &prefs);
+    }
+}
+
+/// One-shot bounded `REQ` -> `EOSE` catch-up pass for own-author Nostr events
+/// and referenced Blossom media blobs. Returns `{ events_mirrored,
+/// blobs_mirrored, last_author_mirror_at }`.
+pub async fn sync_own_author_events_once(
+    app: &tauri::AppHandle,
+) -> Result<serde_json::Value, String> {
+    use tauri::{Emitter, Manager};
+
+    let vault = crate::vault::load_vault(app).map_err(|e| e.to_string())?;
+    let authors = crate::vault::collect_mirrorable_nostr_pubkeys(&vault);
+    let prefs = crate::load_preferences(app);
+    if authors.is_empty() {
+        let hwm = prefs.last_author_mirror_at.unwrap_or(0);
+        return Ok(serde_json::json!({
+            "events_mirrored": 0u64,
+            "blobs_mirrored": 0u64,
+            "last_author_mirror_at": hwm,
+        }));
+    }
+
+    let app_data = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
+    let db = Arc::new(Mutex::new(init_db(&app_data.join("nostr_events.db"))?));
+    let blobs_dir = app_data.join("blobs");
+
+    let relay_url =
+        resolve_upstream_relay_url(prefs.custom_relay_url.as_deref(), &prefs.relay_mesh);
+    let (ws_stream, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio_tungstenite::connect_async(&relay_url),
+    )
+    .await
+    .map_err(|_| format!("Timed out connecting to upstream relay {}", relay_url))?
+    .map_err(|e| format!("Failed to connect to upstream relay {}: {}", relay_url, e))?;
+
+    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+    let req_frame = build_own_author_mirror_req(&authors, prefs.last_author_mirror_at);
+    ws_sender
+        .send(Message::Text(req_frame.to_string()))
+        .await
+        .map_err(|e| format!("Failed to send own-author REQ: {}", e))?;
+
+    let mut events_mirrored = 0u64;
+    let mut blobs_mirrored = 0u64;
+    let mut max_ts = prefs.last_author_mirror_at.unwrap_or(0);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let now_inst = tokio::time::Instant::now();
+        if now_inst >= deadline {
+            break;
+        }
+        let remaining = deadline - now_inst;
+        let next_msg = match tokio::time::timeout(remaining, ws_receiver.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(e))) => {
+                eprintln!("[WARN] AuthorMirror one-shot read error: {}", e);
+                break;
+            }
+            Ok(None) | Err(_) => break,
+        };
+
+        let Message::Text(text) = next_msg else {
+            continue;
+        };
+        let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text) else {
+            continue;
+        };
+        let frame_type = arr.first().and_then(|v| v.as_str()).unwrap_or("");
+        let sub_id = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
+        if sub_id != OWN_AUTHOR_MIRROR_SUB_ID {
+            continue;
+        }
+
+        if frame_type == "EOSE" {
+            break;
+        }
+        if frame_type == "EVENT" {
+            if let Some(event) = arr.get(2) {
+                match ingest_mirrored_author_event(event, &authors, &db) {
+                    Ok((inserted, blob_refs)) => {
+                        if inserted {
+                            events_mirrored += 1;
+                        }
+                        if let Some(ts) = event.get("created_at").and_then(|v| v.as_u64()) {
+                            max_ts = max_ts.max(ts);
+                        }
+                        if !blob_refs.is_empty() {
+                            blobs_mirrored += mirror_missing_blobs(&blob_refs, &blobs_dir).await;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[WARN] AuthorMirror rejected upstream event: {}", e);
+                    }
+                }
+            }
+        }
+    }
+
+    let close_frame = serde_json::json!(["CLOSE", OWN_AUTHOR_MIRROR_SUB_ID]);
+    let _ = ws_sender.send(Message::Text(close_frame.to_string())).await;
+
+    let final_hwm = max_ts.max(current_unix_u64());
+    persist_author_mirror_hwm(app, final_hwm);
+
+    let payload = serde_json::json!({
+        "events_mirrored": events_mirrored,
+        "blobs_mirrored": blobs_mirrored,
+        "last_author_mirror_at": final_hwm,
+    });
+    let _ = app.emit("mirror://author-synced", &payload);
+    Ok(payload)
+}
+
+/// Long-running background own-author Nostr relay & Blossom mirror worker.
+/// Subscribes strictly to the user's non-anchor L1/L2+ pubkeys, verifies every
+/// event fail-closed (NIP-01 + BIP-340 + author allowlist), ingests into local
+/// SQLite (`:9003`), mirrors missing Blossom blobs (`:9002`), advances
+/// `last_author_mirror_at`, and reconnects with bounded exponential backoff
+/// (`5s` -> `60s`), exiting cleanly on `shutdown_rx` or vault wipe.
+pub async fn start_own_author_mirror_loop(
+    app: tauri::AppHandle,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    use tauri::{Emitter, Manager};
+
+    let mut backoff_secs: u64 = 5;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        if crate::vault::vault_status(&app) != crate::vault::VaultStatus::Ready {
+            break;
+        }
+
+        let vault = match crate::vault::load_vault(&app) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let authors = crate::vault::collect_mirrorable_nostr_pubkeys(&vault);
+        if authors.is_empty() {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => continue,
+                _ = shutdown_rx.changed() => break,
+            }
+        }
+
+        let app_data = match app.path().app_local_data_dir() {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let db = match init_db(&app_data.join("nostr_events.db")) {
+            Ok(conn) => Arc::new(Mutex::new(conn)),
+            Err(e) => {
+                eprintln!("[WARN] AuthorMirror failed to open local relay DB: {}", e);
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {
+                        backoff_secs = (backoff_secs * 2).min(60);
+                        continue;
+                    }
+                    _ = shutdown_rx.changed() => break,
+                }
+            }
+        };
+        let blobs_dir = app_data.join("blobs");
+        let prefs = crate::load_preferences(&app);
+        let relay_url =
+            resolve_upstream_relay_url(prefs.custom_relay_url.as_deref(), &prefs.relay_mesh);
+
+        let ws_stream = match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio_tungstenite::connect_async(&relay_url),
+        )
+        .await
+        {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(e)) => {
+                eprintln!(
+                    "[WARN] AuthorMirror connect to {} failed: {} — retrying in {}s",
+                    relay_url, e, backoff_secs
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {
+                        backoff_secs = (backoff_secs * 2).min(60);
+                        continue;
+                    }
+                    _ = shutdown_rx.changed() => break,
+                }
+            }
+            Err(_) => {
+                eprintln!(
+                    "[WARN] AuthorMirror connect to {} timed out — retrying in {}s",
+                    relay_url, backoff_secs
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {
+                        backoff_secs = (backoff_secs * 2).min(60);
+                        continue;
+                    }
+                    _ = shutdown_rx.changed() => break,
+                }
+            }
+        };
+
+        let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+        let req_frame = build_own_author_mirror_req(&authors, prefs.last_author_mirror_at);
+        if let Err(e) = ws_sender.send(Message::Text(req_frame.to_string())).await {
+            eprintln!("[WARN] AuthorMirror REQ send failed: {}", e);
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {
+                    backoff_secs = (backoff_secs * 2).min(60);
+                    continue;
+                }
+                _ = shutdown_rx.changed() => break,
+            }
+        }
+
+        let mut session_events = 0u64;
+        let mut session_blobs = 0u64;
+        let mut current_hwm = prefs.last_author_mirror_at.unwrap_or(0);
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        let close = serde_json::json!(["CLOSE", OWN_AUTHOR_MIRROR_SUB_ID]);
+                        let _ = ws_sender.send(Message::Text(close.to_string())).await;
+                        return;
+                    }
+                }
+                msg_opt = ws_receiver.next() => {
+                    match msg_opt {
+                        Some(Ok(Message::Text(text))) => {
+                            if crate::vault::vault_status(&app) != crate::vault::VaultStatus::Ready {
+                                return;
+                            }
+                            let Ok(arr) = serde_json::from_str::<Vec<Value>>(&text) else {
+                                continue;
+                            };
+                            let frame_type = arr.first().and_then(|v| v.as_str()).unwrap_or("");
+                            let sub_id = arr.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                            if sub_id != OWN_AUTHOR_MIRROR_SUB_ID {
+                                continue;
+                            }
+                            if frame_type == "EOSE" {
+                                backoff_secs = 5;
+                                let hwm = current_hwm.max(current_unix_u64());
+                                current_hwm = hwm;
+                                persist_author_mirror_hwm(&app, hwm);
+                                let _ = app.emit(
+                                    "mirror://author-synced",
+                                    serde_json::json!({
+                                        "events_mirrored": session_events,
+                                        "blobs_mirrored": session_blobs,
+                                        "last_author_mirror_at": hwm,
+                                    }),
+                                );
+                            } else if frame_type == "EVENT" {
+                                if let Some(event) = arr.get(2) {
+                                    match ingest_mirrored_author_event(event, &authors, &db) {
+                                        Ok((inserted, blob_refs)) => {
+                                            let mut changed = inserted;
+                                            if inserted {
+                                                session_events += 1;
+                                            }
+                                            if let Some(ts) = event.get("created_at").and_then(|v| v.as_u64()) {
+                                                current_hwm = current_hwm.max(ts);
+                                            }
+                                            if !blob_refs.is_empty() {
+                                                let mirrored = mirror_missing_blobs(&blob_refs, &blobs_dir).await;
+                                                if mirrored > 0 {
+                                                    session_blobs += mirrored;
+                                                    changed = true;
+                                                }
+                                            }
+                                            if changed {
+                                                let hwm = current_hwm.max(current_unix_u64());
+                                                current_hwm = hwm;
+                                                persist_author_mirror_hwm(&app, hwm);
+                                                let _ = app.emit(
+                                                    "mirror://author-synced",
+                                                    serde_json::json!({
+                                                        "events_mirrored": session_events,
+                                                        "blobs_mirrored": session_blobs,
+                                                        "last_author_mirror_at": hwm,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            eprintln!("[WARN] AuthorMirror rejected event: {}", e);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            let _ = ws_sender.send(Message::Pong(payload)).await;
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Socket disconnected — reconnect with bounded exponential backoff (5s -> 60s).
+        if *shutdown_rx.borrow() || crate::vault::vault_status(&app) != crate::vault::VaultStatus::Ready {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)) => {
+                backoff_secs = (backoff_secs * 2).min(60);
+            }
+            _ = shutdown_rx.changed() => break,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,5 +1226,184 @@ mod tests {
             .unwrap();
         assert!(validate_nostr_ws_upgrade(&req_http, WsResponse::new(()), None, false).is_err());
         assert!(validate_nostr_ws_upgrade(&req_http, WsResponse::new(()), None, true).is_ok());
+    }
+
+    #[test]
+    fn test_collect_mirrorable_nostr_pubkeys_excludes_anchor_roles_businesses_and_dependents() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "iyou_mirror_pubkeys_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        let mut vault =
+            crate::vault::load_or_bootstrap_vault_at_path(&tmp_path).expect("bootstrap vault");
+        let anchor_pk = vault
+            .profiles
+            .iter()
+            .find(|p| p.is_anchor())
+            .unwrap()
+            .nostr_pubkey_hex
+            .clone();
+        let l1_pk = vault.public_persona().unwrap().nostr_pubkey_hex.clone();
+
+        // Add an L2 burner persona (must be included)
+        let burner = crate::vault::create_ephemeral_burner(&mut vault, "mirror-test")
+            .expect("create burner");
+        // Add a Dependent, Level 3 Role, and Level 4 Business (all must be excluded)
+        let dep = crate::vault::add_dependent_profile(&mut vault, "Kid".to_string(), 2015, 1)
+            .expect("add dependent");
+        let role = crate::vault::create_role_profile(
+            &mut vault,
+            "Board".to_string(),
+            "board_dao".to_string(),
+            "did:key:z6MkOrg".to_string(),
+            vec!["vote".to_string()],
+        )
+        .expect("add role");
+        let biz = crate::vault::create_business_profile(
+            &mut vault,
+            "shop_co".to_string(),
+            "Shop LLC".to_string(),
+            "US".to_string(),
+            "USD".to_string(),
+            None,
+            vec!["https://shop.iyou.me".to_string()],
+        )
+        .expect("add business");
+
+        let mirrorable = crate::vault::collect_mirrorable_nostr_pubkeys(&vault);
+        assert!(mirrorable.contains(&l1_pk.to_ascii_lowercase()));
+        assert!(mirrorable.contains(&burner.nostr_pubkey_hex.to_ascii_lowercase()));
+        assert_eq!(mirrorable.len(), 2);
+        assert!(!mirrorable.contains(&anchor_pk.to_ascii_lowercase()));
+        assert!(!mirrorable.contains(&dep.nostr_pubkey_hex.to_ascii_lowercase()));
+        assert!(!mirrorable.contains(&role.nostr_pubkey_hex.to_ascii_lowercase()));
+        assert!(!mirrorable.contains(&biz.nostr_pubkey_hex.to_ascii_lowercase()));
+
+        // Upstream relay resolver skips loopback entries
+        assert_eq!(
+            resolve_upstream_relay_url(Some("ws://127.0.0.1:9003"), &["ws://localhost:9003".to_string()]),
+            DEFAULT_UPSTREAM_RELAY_URL
+        );
+        assert_eq!(
+            resolve_upstream_relay_url(Some("wss://custom.relay.iyou.me"), &[]),
+            "wss://custom.relay.iyou.me"
+        );
+
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    fn sign_test_nostr_event(
+        signing_key: &k256::schnorr::SigningKey,
+        kind: u64,
+        tags: Vec<Vec<String>>,
+        content: &str,
+    ) -> Value {
+        let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let created_at = 1_760_000_000u64;
+        let prehash = serde_json::to_string(&serde_json::json!([
+            0,
+            pubkey_hex,
+            created_at,
+            kind,
+            tags,
+            content
+        ]))
+        .unwrap();
+        let digest: [u8; 32] = Sha256::digest(prehash.as_bytes()).into();
+        let sig = signing_key
+            .sign_raw(&digest, &[0u8; 32])
+            .expect("Schnorr sign");
+        serde_json::json!({
+            "id": hex::encode(digest),
+            "pubkey": pubkey_hex,
+            "created_at": created_at,
+            "kind": kind,
+            "tags": tags,
+            "content": content,
+            "sig": hex::encode(sig.to_bytes()),
+        })
+    }
+
+    #[test]
+    fn test_ingest_mirrored_author_event_verifies_sig_allowlist_and_extracts_blossom_hashes() {
+        use k256::schnorr::SigningKey as SecpSigningKey;
+
+        let db_conn = rusqlite::Connection::open_in_memory().unwrap();
+        db_conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS events (
+                    id TEXT PRIMARY KEY,
+                    pubkey TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    kind INTEGER NOT NULL,
+                    tags TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    sig TEXT NOT NULL,
+                    deleted INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+        let db = Arc::new(Mutex::new(db_conn));
+
+        let l1_sk = SecpSigningKey::from_bytes(&[0x44u8; 32]).unwrap();
+        let l1_pk = hex::encode(l1_sk.verifying_key().to_bytes());
+        let stranger_sk = SecpSigningKey::from_bytes(&[0x55u8; 32]).unwrap();
+        let allowed = vec![l1_pk.clone()];
+
+        let hash_x = "a".repeat(64);
+        let hash_cdn = "b".repeat(64);
+        let hash_speed = "c".repeat(64);
+
+        let tags = vec![
+            vec!["x".to_string(), hash_x.clone()],
+            vec![
+                "imeta".to_string(),
+                format!("url https://cdn.iyou.me/{}.png", hash_cdn),
+                format!("x {}", hash_cdn),
+            ],
+            vec![
+                "url".to_string(),
+                format!("https://speed.iyou.me/{}", hash_speed),
+            ],
+        ];
+        let valid_event = sign_test_nostr_event(
+            &l1_sk,
+            1,
+            tags,
+            "My mirrored note with Blossom attachments",
+        );
+
+        // 1. Valid owned event ingests cleanly and extracts all 3 Blossom hashes
+        let (inserted, blob_refs) =
+            ingest_mirrored_author_event(&valid_event, &allowed, &db).expect("valid own event must ingest");
+        assert!(inserted);
+        assert_eq!(count_events(&db).unwrap(), 1);
+        let hashes: Vec<&str> = blob_refs.iter().map(|(h, _)| h.as_str()).collect();
+        assert!(hashes.contains(&hash_x.as_str()));
+        assert!(hashes.contains(&hash_cdn.as_str()));
+        assert!(hashes.contains(&hash_speed.as_str()));
+
+        // 2. Re-ingesting the same event is idempotent (inserted == false)
+        let (re_inserted, _) =
+            ingest_mirrored_author_event(&valid_event, &allowed, &db).expect("idempotent re-ingest");
+        assert!(!re_inserted);
+        assert_eq!(count_events(&db).unwrap(), 1);
+
+        // 3. Tampered signature fails closed without writing to SQLite
+        let mut tampered = valid_event.clone();
+        tampered["content"] = serde_json::json!("tampered content");
+        assert!(ingest_mirrored_author_event(&tampered, &allowed, &db).is_err());
+        assert_eq!(count_events(&db).unwrap(), 1);
+
+        // 4. Validly signed event by a non-owned author pubkey fails closed
+        let stranger_event = sign_test_nostr_event(
+            &stranger_sk,
+            1,
+            vec![],
+            "unsolicited third-party note",
+        );
+        let err = ingest_mirrored_author_event(&stranger_event, &allowed, &db).unwrap_err();
+        assert!(err.contains("allowlist"), "unexpected error: {}", err);
+        assert_eq!(count_events(&db).unwrap(), 1);
     }
 }
