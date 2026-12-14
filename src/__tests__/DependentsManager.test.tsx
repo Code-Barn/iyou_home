@@ -76,6 +76,14 @@ const { mockInvoke, mockWriteText, state } = vi.hoisted(() => {
         state.dependents.push(newDep);
         return Promise.resolve(newDep);
       }
+      case "revoke_dependent_profile": {
+        const depId = (args?.dependentId as string) || "";
+        const dep = state.dependents.find((d) => d.dependent_id === depId);
+        if (dep) {
+          dep.revoked = true;
+        }
+        return Promise.resolve(dep);
+      }
       case "graduate_dependent_to_sovereign": {
         const depId = (args?.dependentId as string) || "";
         const dep = state.dependents.find((d) => d.dependent_id === depId);
@@ -379,8 +387,8 @@ describe("DependentsManager", () => {
     expect(await screen.findByTestId("dependent-name-dep_leo_123")).toHaveTextContent("Leo");
   });
 
-  describe("Emancipation Guard & Graduation", () => {
-    it("strictly renders emancipation button only for dependents >= 18 and hides it for minors", async () => {
+  describe("Stage 3 Graduation Ceremony & Revocation", () => {
+    it("renders disabled Eligible-in button for minors (<18) and enabled Graduate to Sovereign (18+) for adults", async () => {
       state.dependents = [
         {
           dependent_id: "dep_minor_child",
@@ -428,18 +436,24 @@ describe("DependentsManager", () => {
 
       render(<DependentsManager />);
 
-      // Minors must NOT have the emancipation button
+      // Minors render disabled button with clear Eligible in <year> label/tooltip
       expect(await screen.findByTestId("dependent-card-dep_minor_child")).toBeInTheDocument();
-      expect(screen.queryByTestId("dependent-emancipate-dep_minor_child")).not.toBeInTheDocument();
-      expect(screen.queryByTestId("dependent-emancipate-dep_minor_teen")).not.toBeInTheDocument();
+      const childBtn = screen.getByTestId("dependent-emancipate-dep_minor_child");
+      expect(childBtn).toBeDisabled();
+      expect(childBtn).toHaveTextContent(`Eligible in ${currentYear + 10}`);
+      expect(childBtn).toHaveAttribute("title", `Eligible in ${currentYear + 10}`);
 
-      // 18+ dependent MUST have the emancipation button
-      const adultEmancipateBtn = screen.getByTestId("dependent-emancipate-dep_adult_18");
-      expect(adultEmancipateBtn).toBeInTheDocument();
-      expect(adultEmancipateBtn).toHaveTextContent("Emancipate (18+ / graduate)");
+      const teenBtn = screen.getByTestId("dependent-emancipate-dep_minor_teen");
+      expect(teenBtn).toBeDisabled();
+      expect(teenBtn).toHaveTextContent(`Eligible in ${currentYear + 2}`);
+
+      // 18+ dependent renders enabled Graduate to Sovereign (18+) button
+      const adultGradBtn = screen.getByTestId("dependent-emancipate-dep_adult_18");
+      expect(adultGradBtn).not.toBeDisabled();
+      expect(adultGradBtn).toHaveTextContent(/Graduate to Sovereign \(18\+\)/i);
     });
 
-    it("requires two-step confirmation to graduate dependent to sovereign and opens provisioning modal", async () => {
+    it("opens portaled GraduationCeremonyModal for 18+ dependent, graduates to Stage 3, and exposes bundle QR/download/copy", async () => {
       state.dependents = [
         {
           dependent_id: "dep_adult_19",
@@ -459,19 +473,21 @@ describe("DependentsManager", () => {
 
       render(<DependentsManager />);
 
-      const emancipateBtn = await screen.findByTestId("dependent-emancipate-dep_adult_19");
-      expect(emancipateBtn).toHaveTextContent("Emancipate (18+ / graduate)");
+      const gradBtn = await screen.findByTestId("dependent-emancipate-dep_adult_19");
+      fireEvent.click(gradBtn);
 
-      // Step 1: Click once to arm
-      fireEvent.click(emancipateBtn);
-      expect(emancipateBtn).toHaveTextContent("⚠️ Confirm Emancipation");
+      // Portaled GraduationCeremonyModal explains zero-loss identity preservation & permanent revocation
+      const modal = await screen.findByTestId("graduation-ceremony-modal");
+      expect(modal.parentElement).toBe(document.body);
+      expect(modal).toHaveTextContent(/Zero-Loss Identity Preservation/i);
+      expect(modal).toHaveTextContent(/Permanent Revocation of Parent Stewardship/i);
       expect(mockInvoke).not.toHaveBeenCalledWith(
         "graduate_dependent_to_sovereign",
-        expect.anything()
+        expect.anything(),
       );
 
-      // Step 2: Click again to execute
-      fireEvent.click(emancipateBtn);
+      // Confirm inside modal to execute graduation
+      fireEvent.click(screen.getByTestId("confirm-graduation-btn"));
 
       await waitFor(() => {
         expect(mockInvoke).toHaveBeenCalledWith("graduate_dependent_to_sovereign", {
@@ -479,16 +495,62 @@ describe("DependentsManager", () => {
         });
       });
 
-      // Shows success message
-      expect(
-        await screen.findByText(/🎓 SovereignReady has graduated to sovereign status/i)
-      ).toBeInTheDocument();
+      // Modal transitions to sealed Stage 3 bundle with QR + Download + Copy actions
+      expect(await screen.findByTestId("graduation-bundle-json")).toBeInTheDocument();
+      expect(screen.getByTestId("download-graduation-bundle")).toBeInTheDocument();
+      expect(screen.getByTestId("copy-graduation-bundle")).toBeInTheDocument();
 
-      // Emancipation button is gone and graduated badge is rendered
+      // Graduated badge is rendered and graduation/revoke buttons are gone
       expect(screen.queryByTestId("dependent-emancipate-dep_adult_19")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("dependent-revoke-dep_adult_19")).not.toBeInTheDocument();
       expect(screen.getByTestId("dependent-graduated-badge-dep_adult_19")).toHaveTextContent(
-        "🎓 Sovereign / Graduated"
+        "Stage 3: Graduated",
       );
+    });
+
+    it("supports inline two-step dependent revocation without window.confirm", async () => {
+      const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+      state.dependents = [
+        {
+          dependent_id: "dep_active_revoke",
+          name: "RevokableChild",
+          birth_year: currentYear - 11,
+          custody_stage: 1,
+          dependent_index: 0,
+          did: "did:key:z6MkuRevoke1",
+          nostr_pubkey_hex: "ee".repeat(32),
+          guardian_did: "did:key:z6MkuParentGuardian",
+          allowed_relays: ["wss://relay.iyou.me"],
+          revoked: false,
+          created_at: 1700000400,
+          graduated_at: null,
+        },
+      ];
+
+      render(<DependentsManager />);
+
+      const revokeBtn = await screen.findByTestId("dependent-revoke-dep_active_revoke");
+      expect(revokeBtn).toHaveTextContent("Revoke");
+
+      // Step 1: Arm inline confirmation
+      fireEvent.click(revokeBtn);
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(revokeBtn).toHaveTextContent("⚠️ Confirm Revoke");
+      expect(mockInvoke).not.toHaveBeenCalledWith("revoke_dependent_profile", expect.anything());
+
+      // Step 2: Confirm revocation
+      fireEvent.click(revokeBtn);
+
+      await waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledWith("revoke_dependent_profile", {
+          dependentId: "dep_active_revoke",
+        });
+      });
+
+      expect(await screen.findByTestId("dependent-revoked-badge-dep_active_revoke")).toHaveTextContent(
+        "Revoked",
+      );
+      expect(screen.queryByTestId("dependent-revoke-dep_active_revoke")).not.toBeInTheDocument();
     });
   });
 });

@@ -16,6 +16,7 @@
  */
 
 import React, { useState, useEffect, useCallback } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { DependentProfile, DependentProvisioningBundle } from "../lib/types";
@@ -71,10 +72,18 @@ export default function DependentsManager() {
   const [addLoading, setAddLoading] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
 
-  // Emancipation guard state
-  const [armEmancipateId, setArmEmancipateId] = useState<string | null>(null);
+  // Graduation ceremony modal state
+  const [graduatingDep, setGraduatingDep] = useState<DependentProfile | null>(null);
+  const [graduationBundle, setGraduationBundle] = useState<DependentProvisioningBundle | null>(null);
+  const [graduationQrUrl, setGraduationQrUrl] = useState<string | null>(null);
+  const [graduationCopied, setGraduationCopied] = useState(false);
+  const [graduationModalError, setGraduationModalError] = useState<string | null>(null);
   const [emancipateLoading, setEmancipateLoading] = useState(false);
   const [emancipateSuccessMsg, setEmancipateSuccessMsg] = useState<string | null>(null);
+
+  // Two-step inline revocation state (no window.confirm)
+  const [armRevokeId, setArmRevokeId] = useState<string | null>(null);
+  const [revokeLoadingId, setRevokeLoadingId] = useState<string | null>(null);
 
   const loadDependents = useCallback(async () => {
     setLoading(true);
@@ -176,33 +185,112 @@ export default function DependentsManager() {
     }
   };
 
-  const handleEmancipate = async (dep: DependentProfile) => {
-    if (armEmancipateId !== dep.dependent_id) {
-      setArmEmancipateId(dep.dependent_id);
-      return;
-    }
-    setArmEmancipateId(null);
+  const handleDownloadBundleJson = (bundle: DependentProvisioningBundle, nameHint: string) => {
+    const safeName = (nameHint || bundle.dependent_id || "dependent")
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "_");
+    const filename = `${safeName}-${bundle.custody_stage === 3 ? "graduation" : "leaf"}-bundle.json`;
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleOpenGraduationCeremony = (dep: DependentProfile) => {
+    setGraduatingDep(dep);
+    setGraduationBundle(null);
+    setGraduationQrUrl(null);
+    setGraduationCopied(false);
+    setGraduationModalError(null);
+    setArmRevokeId(null);
+  };
+
+  const handleCloseGraduationCeremony = () => {
+    setGraduatingDep(null);
+    setGraduationBundle(null);
+    setGraduationQrUrl(null);
+    setGraduationCopied(false);
+    setGraduationModalError(null);
+  };
+
+  const handleConfirmGraduation = async () => {
+    if (!graduatingDep) return;
     setEmancipateLoading(true);
+    setGraduationModalError(null);
     setError(null);
     try {
       const bundle = await invoke<DependentProvisioningBundle>("graduate_dependent_to_sovereign", {
-        dependentId: dep.dependent_id,
+        dependentId: graduatingDep.dependent_id,
       });
-      setEmancipateSuccessMsg(`🎓 ${dep.name} has graduated to sovereign status.`);
+      setGraduationBundle(bundle);
+      setEmancipateSuccessMsg(`🎓 ${graduatingDep.name} has graduated to sovereign status.`);
       setTimeout(() => setEmancipateSuccessMsg(null), 5000);
       await loadDependents();
-      setSelectedDep(dep);
-      setProvisionBundle(bundle);
       try {
         const qr = await invoke<string>("render_qr_code", {
           data: JSON.stringify(bundle),
         });
-        setQrDataUrl(qr);
-      } catch {}
-    } catch (err: any) {
-      setError(`Emancipation failed: ${err.toString()}`);
+        setGraduationQrUrl(qr);
+      } catch {
+        // QR fallback to JSON copy/download
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setGraduationModalError(
+        msg.includes("ERR_ENCLAVE_LOCKED")
+          ? "Unlock your enclave before graduating a dependent."
+          : `Graduation failed: ${msg}`,
+      );
     } finally {
       setEmancipateLoading(false);
+    }
+  };
+
+  const handleCopyGraduationBundle = async () => {
+    if (!graduationBundle) return;
+    const bundleText = JSON.stringify(graduationBundle, null, 2);
+    try {
+      await writeText(bundleText);
+      setGraduationCopied(true);
+      setTimeout(() => setGraduationCopied(false), 2500);
+    } catch {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(bundleText);
+        setGraduationCopied(true);
+        setTimeout(() => setGraduationCopied(false), 2500);
+      }
+    }
+  };
+
+  const handleRevokeDependent = async (dep: DependentProfile) => {
+    if (armRevokeId !== dep.dependent_id) {
+      setArmRevokeId(dep.dependent_id);
+      return;
+    }
+    setArmRevokeId(null);
+    setRevokeLoadingId(dep.dependent_id);
+    setError(null);
+    try {
+      await invoke<DependentProfile>("revoke_dependent_profile", {
+        dependentId: dep.dependent_id,
+      });
+      await loadDependents();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(
+        msg.includes("ERR_ENCLAVE_LOCKED")
+          ? "Unlock your enclave before revoking a dependent."
+          : `Revocation failed: ${msg}`,
+      );
+    } finally {
+      setRevokeLoadingId(null);
     }
   };
 
@@ -367,10 +455,11 @@ export default function DependentsManager() {
                     </span>
                     {dep.revoked && (
                       <span
+                        data-testid={`dependent-revoked-badge-${dep.dependent_id}`}
                         style={{
-                          background: "#fee2e2",
-                          color: "#991b1b",
-                          border: "1px solid #fca5a5",
+                          background: "rgba(220, 38, 38, 0.14)",
+                          color: "var(--status-danger, #dc2626)",
+                          border: "1px solid rgba(220, 38, 38, 0.35)",
                           borderRadius: "999px",
                           padding: "2px 8px",
                           fontSize: "0.72rem",
@@ -396,46 +485,120 @@ export default function DependentsManager() {
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-                  {/* Emancipation Guard: strictly renders on individual dependent when age >= 18 */}
-                  {new Date().getFullYear() - dep.birth_year >= 18 && !dep.revoked && dep.custody_stage !== 3 && (
-                    <button
-                      type="button"
-                      data-testid={`dependent-emancipate-${dep.dependent_id}`}
-                      onClick={() => handleEmancipate(dep)}
-                      disabled={emancipateLoading}
-                      className="btn-destructive bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/30 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900 font-medium rounded-lg transition-colors"
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "0.35rem",
-                        fontSize: "0.82rem",
-                        padding: "0.45rem 0.85rem",
-                        borderRadius: "6px",
-                        cursor: "pointer",
-                        background: armEmancipateId === dep.dependent_id ? "#dc2626" : undefined,
-                        color: armEmancipateId === dep.dependent_id ? "#ffffff" : undefined,
-                      }}
-                    >
-                      {armEmancipateId === dep.dependent_id
-                        ? "⚠️ Confirm Emancipation"
-                        : "Emancipate (18+ / graduate)"}
-                    </button>
+                  {/* Stage 3 Graduation button on active non-graduated dependents */}
+                  {!dep.revoked && dep.custody_stage < 3 && !dep.graduated_at && (() => {
+                    const currentYear = new Date().getFullYear();
+                    const eligibleYear = dep.birth_year + 18;
+                    const isEligible = currentYear >= eligibleYear;
+                    return (
+                      <button
+                        type="button"
+                        data-testid={`dependent-emancipate-${dep.dependent_id}`}
+                        onClick={() => isEligible && handleOpenGraduationCeremony(dep)}
+                        disabled={!isEligible || emancipateLoading}
+                        title={
+                          isEligible
+                            ? "Graduate this dependent to an independent Stage 3 sovereign identity"
+                            : `Eligible in ${eligibleYear}`
+                        }
+                        className="btn-secondary font-medium rounded-lg transition-colors"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "0.35rem",
+                          fontSize: "0.8rem",
+                          padding: "0.42rem 0.8rem",
+                          borderRadius: "6px",
+                          border: isEligible
+                            ? "1px solid rgba(16, 185, 129, 0.45)"
+                            : "1px solid var(--border-card)",
+                          background: isEligible
+                            ? "rgba(16, 185, 129, 0.14)"
+                            : "var(--surface-sunken)",
+                          color: isEligible
+                            ? "var(--status-unlocked, #10b981)"
+                            : "var(--text-muted)",
+                          cursor: isEligible && !emancipateLoading ? "pointer" : "not-allowed",
+                          opacity: isEligible ? 1 : 0.7,
+                        }}
+                      >
+                        {isEligible
+                          ? "🎓 Graduate to Sovereign (18+)"
+                          : `Eligible in ${eligibleYear}`}
+                      </button>
+                    );
+                  })()}
+
+                  {/* Inline two-step Revoke action on active non-graduated dependents */}
+                  {!dep.revoked && dep.custody_stage < 3 && !dep.graduated_at && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid={`dependent-revoke-${dep.dependent_id}`}
+                        onClick={() => handleRevokeDependent(dep)}
+                        disabled={revokeLoadingId === dep.dependent_id}
+                        className="btn-destructive font-medium rounded-lg transition-colors"
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "0.3rem",
+                          fontSize: "0.8rem",
+                          padding: "0.42rem 0.75rem",
+                          borderRadius: "6px",
+                          border: "1px solid rgba(220, 38, 38, 0.35)",
+                          background:
+                            armRevokeId === dep.dependent_id
+                              ? "#dc2626"
+                              : "rgba(220, 38, 38, 0.1)",
+                          color:
+                            armRevokeId === dep.dependent_id
+                              ? "#ffffff"
+                              : "var(--status-danger, #dc2626)",
+                          cursor:
+                            revokeLoadingId === dep.dependent_id ? "not-allowed" : "pointer",
+                        }}
+                      >
+                        {revokeLoadingId === dep.dependent_id
+                          ? "Revoking…"
+                          : armRevokeId === dep.dependent_id
+                            ? "⚠️ Confirm Revoke"
+                            : "Revoke"}
+                      </button>
+                      {armRevokeId === dep.dependent_id && (
+                        <button
+                          type="button"
+                          data-testid={`dependent-revoke-cancel-${dep.dependent_id}`}
+                          onClick={() => setArmRevokeId(null)}
+                          style={{
+                            fontSize: "0.78rem",
+                            padding: "0.38rem 0.65rem",
+                            borderRadius: "6px",
+                            border: "1px solid var(--border-card)",
+                            background: "var(--surface-subtle)",
+                            color: "var(--text-secondary)",
+                            cursor: "pointer",
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </>
                   )}
 
                   {(dep.custody_stage === 3 || dep.graduated_at) && (
                     <span
                       data-testid={`dependent-graduated-badge-${dep.dependent_id}`}
                       style={{
-                        background: "#dcfce7",
-                        color: "#166534",
-                        border: "1px solid #86efac",
+                        background: "rgba(16, 185, 129, 0.14)",
+                        color: "var(--status-unlocked, #10b981)",
+                        border: "1px solid rgba(16, 185, 129, 0.4)",
                         borderRadius: "999px",
                         padding: "3px 10px",
                         fontSize: "0.75rem",
                         fontWeight: 600,
                       }}
                     >
-                      🎓 Sovereign / Graduated
+                      🎓 Stage 3: Graduated
                     </span>
                   )}
 
@@ -620,7 +783,22 @@ export default function DependentsManager() {
                   />
                 </div>
 
-                <div style={{ display: "flex", gap: "0.75rem", justifyContent: "flex-end" }}>
+                <div style={{ display: "flex", gap: "0.75rem", justifyContent: "flex-end", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    data-testid="download-provisioning-bundle"
+                    onClick={() => handleDownloadBundleJson(provisionBundle, selectedDep.name)}
+                    style={{
+                      padding: "0.5rem 1rem",
+                      fontSize: "0.85rem",
+                      fontWeight: 600,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "0.35rem",
+                    }}
+                  >
+                    <span>⬇️</span> Download .json
+                  </button>
                   <button
                     type="button"
                     data-testid="copy-provisioning-bundle"
@@ -650,6 +828,215 @@ export default function DependentsManager() {
           </div>
         </div>
       )}
+
+      {/* Portaled Stage 3 Sovereign Graduation Ceremony Modal */}
+      {graduatingDep &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            data-testid="graduation-ceremony-modal"
+            style={{
+              position: "fixed",
+              inset: 0,
+              background: "rgba(15, 23, 42, 0.65)",
+              backdropFilter: "blur(3px)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              zIndex: 1100,
+            }}
+            onClick={handleCloseGraduationCeremony}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="graduation-ceremony-title"
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                background: "var(--surface-card, #ffffff)",
+                color: "var(--text-primary, #0f172a)",
+                border: "1px solid var(--border-card, #e2e8f0)",
+                borderRadius: "12px",
+                padding: "1.75rem",
+                maxWidth: 580,
+                width: "92%",
+                maxHeight: "90vh",
+                overflowY: "auto",
+                boxShadow: "0 25px 50px -12px rgba(0, 0, 0, 0.35)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "0.85rem" }}>
+                <h3 id="graduation-ceremony-title" style={{ margin: 0, fontSize: "1.15rem", fontWeight: 700 }}>
+                  🎓 Sovereign Graduation Ceremony: {graduatingDep.name}
+                </h3>
+                <button
+                  type="button"
+                  data-testid="close-graduation-modal"
+                  onClick={handleCloseGraduationCeremony}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    fontSize: "1.2rem",
+                    cursor: "pointer",
+                    color: "var(--text-muted, #64748b)",
+                    padding: "0.2rem 0.5rem",
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+
+              {graduationModalError && (
+                <div className="error-message" style={{ marginBottom: "0.85rem" }}>
+                  {graduationModalError}
+                </div>
+              )}
+
+              {!graduationBundle ? (
+                <div>
+                  <div
+                    style={{
+                      padding: "0.85rem 1rem",
+                      borderRadius: "8px",
+                      background: "var(--surface-sunken, #f8fafc)",
+                      border: "1px solid var(--border-card, #e2e8f0)",
+                      fontSize: "0.85rem",
+                      lineHeight: 1.55,
+                      color: "var(--text-secondary, #475569)",
+                      marginBottom: "1rem",
+                    }}
+                  >
+                    <p style={{ margin: "0 0 0.6rem 0" }}>
+                      <strong>Zero-Loss Identity Preservation:</strong> {graduatingDep.name}&apos;s{" "}
+                      <code>did:key</code> and Nostr public key remain identical when imported onto
+                      their own independent <code>iyou_home</code> enclave.
+                    </p>
+                    <p style={{ margin: 0 }}>
+                      <strong>Permanent Revocation of Parent Stewardship:</strong> Graduating
+                      advances this account to <strong>Stage 3: Graduated</strong> with a signed{" "}
+                      <code>SovereignGraduationCredential</code>. Parent revocation is permanently
+                      disabled once graduated, and your parent root seed is never exposed.
+                    </p>
+                  </div>
+
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.75rem" }}>
+                    <button
+                      type="button"
+                      data-testid="cancel-graduation-btn"
+                      onClick={handleCloseGraduationCeremony}
+                      disabled={emancipateLoading}
+                      style={{
+                        padding: "0.5rem 1rem",
+                        fontSize: "0.85rem",
+                        borderRadius: "6px",
+                        border: "1px solid var(--border-card)",
+                        background: "var(--surface-subtle)",
+                        color: "var(--text-secondary)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="confirm-graduation-btn"
+                      onClick={handleConfirmGraduation}
+                      disabled={emancipateLoading}
+                      style={{
+                        padding: "0.5rem 1.15rem",
+                        fontSize: "0.85rem",
+                        fontWeight: 700,
+                        borderRadius: "6px",
+                        border: "none",
+                        background: "#10b981",
+                        color: "#ffffff",
+                        cursor: emancipateLoading ? "not-allowed" : "pointer",
+                        opacity: emancipateLoading ? 0.65 : 1,
+                      }}
+                    >
+                      {emancipateLoading ? "Sealing Graduation Bundle…" : "🎓 Confirm Sovereign Graduation"}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <p style={{ fontSize: "0.84rem", color: "var(--text-secondary)", marginTop: 0, lineHeight: 1.5 }}>
+                    Transfer this sealed Stage 3 graduation bundle to {graduatingDep.name}&apos;s
+                    device and import it via <strong>I Already Have an Identity → Import Dependent / Graduated Leaf Bundle</strong>.
+                  </p>
+
+                  {graduationQrUrl && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: "center",
+                        padding: "1rem",
+                        background: "#ffffff",
+                        borderRadius: "8px",
+                        border: "1px solid var(--border-card)",
+                        marginBottom: "1rem",
+                      }}
+                    >
+                      <img
+                        data-testid="graduation-qr-image"
+                        src={graduationQrUrl}
+                        alt={`Graduation QR Code for ${graduatingDep.name}`}
+                        style={{ width: "200px", height: "200px", display: "block" }}
+                      />
+                    </div>
+                  )}
+
+                  <textarea
+                    data-testid="graduation-bundle-json"
+                    readOnly
+                    value={JSON.stringify(graduationBundle, null, 2)}
+                    rows={7}
+                    style={{
+                      width: "100%",
+                      fontFamily: "monospace",
+                      fontSize: "0.72rem",
+                      padding: "0.6rem",
+                      borderRadius: "6px",
+                      border: "1px solid var(--border-card)",
+                      background: "var(--surface-sunken)",
+                      color: "var(--text-primary)",
+                      boxSizing: "border-box",
+                      marginBottom: "1rem",
+                    }}
+                  />
+
+                  <div style={{ display: "flex", gap: "0.75rem", justifyContent: "flex-end", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      data-testid="download-graduation-bundle"
+                      onClick={() => handleDownloadBundleJson(graduationBundle, graduatingDep.name)}
+                      style={{ padding: "0.5rem 1rem", fontSize: "0.85rem", fontWeight: 600 }}
+                    >
+                      ⬇️ Download .json
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="copy-graduation-bundle"
+                      onClick={handleCopyGraduationBundle}
+                      style={{ padding: "0.5rem 1rem", fontSize: "0.85rem", fontWeight: 600 }}
+                    >
+                      {graduationCopied ? "✓ Copied!" : "📋 Copy Bundle"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleCloseGraduationCeremony}
+                      style={{ padding: "0.5rem 1rem", fontSize: "0.85rem" }}
+                    >
+                      Done
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {/* Add Dependent Modal */}
       {showAddModal && (

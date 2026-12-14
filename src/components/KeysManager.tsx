@@ -122,6 +122,13 @@ export default function KeysManager({
   const [importDid, setImportDid] = useState("");
   const [importKey, setImportKey] = useState("");
 
+  // Leaf provisioning bundle import modal (Pillar 1 — Family & Delegations)
+  const [showLeafImportModal, setShowLeafImportModal] = useState(false);
+  const [leafBundleInput, setLeafBundleInput] = useState("");
+  const [leafImportBusy, setLeafImportBusy] = useState(false);
+  const [leafImportError, setLeafImportError] = useState<string | null>(null);
+  const [leafImportStatus, setLeafImportStatus] = useState<string | null>(null);
+
   // Global Session Revocation
   const [showRevokeModal, setShowRevokeModal] = useState(false);
   const [revokeLoading, setRevokeLoading] = useState(false);
@@ -408,6 +415,56 @@ export default function KeysManager({
       );
     } finally {
       setIsGenerating(false);
+    }
+  };
+
+  const handlePickLeafBundleForDevice = async () => {
+    setLeafImportError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: "iyou Leaf Bundle JSON", extensions: ["json"] }],
+      });
+      if (!selected) return;
+      const bytes = await invoke<number[]>("read_binary_file", { path: selected });
+      setLeafBundleInput(new TextDecoder().decode(new Uint8Array(bytes)));
+    } catch (err: unknown) {
+      setLeafImportError(`Failed to read bundle file: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleImportLeafBundleForDevice = async () => {
+    if (!leafBundleInput.trim()) return;
+    setLeafImportBusy(true);
+    setLeafImportError(null);
+    setLeafImportStatus(null);
+    try {
+      const res = await invoke<{
+        primary_did?: string;
+        active_profile?: Profile;
+      }>("import_graduated_dependent", {
+        bundleJson: leafBundleInput.trim(),
+      });
+      if (res?.active_profile) {
+        propSetActiveProfile?.(res.active_profile);
+      }
+      await fetchData();
+      setShowLeafImportModal(false);
+      setLeafBundleInput("");
+      setLeafImportStatus(
+        res?.primary_did
+          ? `Leaf bundle imported on independent root seed (${res.primary_did.slice(0, 22)}…).`
+          : "Leaf provisioning bundle imported successfully.",
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLeafImportError(
+        msg.includes("ERR_ENCLAVE_LOCKED")
+          ? "Unlock your enclave before importing a leaf provisioning bundle."
+          : `Leaf bundle import failed: ${msg}`,
+      );
+    } finally {
+      setLeafImportBusy(false);
     }
   };
 
@@ -1027,6 +1084,65 @@ export default function KeysManager({
           <div>
             <DependentsManager />
           </div>
+
+          {/* Child Device / Graduated Leaf Bundle Provisioning Import */}
+          <div
+            style={{
+              marginTop: "1rem",
+              paddingTop: "0.85rem",
+              borderTop: "1px solid var(--border-card)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: "0.75rem",
+            }}
+          >
+            <div>
+              <div style={{ fontWeight: 600, fontSize: "0.86rem", color: "var(--text-primary)" }}>
+                🌱 Child Device / Graduated Leaf Bundle Setup
+              </div>
+              <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.15rem" }}>
+                Import a leaf provisioning or Stage 3 graduation bundle JSON to set up this device with an independent root seed.
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="keys-import-leaf-bundle-btn"
+              onClick={() => {
+                setLeafImportError(null);
+                setShowLeafImportModal(true);
+              }}
+              className="btn-secondary font-medium rounded-lg transition-colors"
+              style={{
+                fontSize: "0.8rem",
+                padding: "0.4rem 0.85rem",
+                border: "1px solid var(--border-card)",
+                background: "var(--surface-subtle)",
+                color: "var(--text-primary)",
+                cursor: "pointer",
+              }}
+            >
+              Import Leaf Provisioning Bundle
+            </button>
+          </div>
+          {leafImportStatus && (
+            <div
+              data-testid="keys-import-leaf-status"
+              style={{
+                marginTop: "0.65rem",
+                padding: "0.5rem 0.75rem",
+                borderRadius: "6px",
+                background: "rgba(16, 185, 129, 0.12)",
+                border: "1px solid rgba(16, 185, 129, 0.35)",
+                color: "var(--status-unlocked, #10b981)",
+                fontSize: "0.8rem",
+                fontWeight: 600,
+              }}
+            >
+              {leafImportStatus}
+            </div>
+          )}
 
           {/* Collapsible RFC-005 Edge Child Pods */}
           <details style={{ marginTop: "1rem", paddingTop: "0.75rem", borderTop: "1px solid var(--border-card)" }}>
@@ -2308,6 +2424,114 @@ export default function KeysManager({
                   }}
                 >
                   {isGenerating ? "Wiping Vault..." : "Factory Wipe Vault"}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* ========== Import Leaf Provisioning Bundle Modal (portaled to document.body) ========== */}
+      {showLeafImportModal &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="modal-overlay"
+            data-testid="keys-import-leaf-modal"
+            onClick={() => !leafImportBusy && setShowLeafImportModal(false)}
+          >
+            <div
+              className="modal-content"
+              onClick={(e) => e.stopPropagation()}
+              style={{ maxWidth: "520px" }}
+            >
+              <h3 style={{ marginTop: 0, color: "var(--text-primary)" }}>
+                🌱 Import Leaf Provisioning Bundle
+              </h3>
+              <p style={{ fontSize: "0.84rem", color: "var(--text-secondary)", lineHeight: 1.5, marginTop: 0 }}>
+                Load a <code>.json</code> bundle or paste the leaf provisioning / Stage 3
+                graduation bundle JSON. This provisions this device with a brand-new independent
+                Level 0 root seed while preserving the child&apos;s exact <code>did:key</code> and
+                Nostr public key.
+              </p>
+              <div style={{ marginBottom: "0.75rem" }}>
+                <button
+                  type="button"
+                  data-testid="keys-load-leaf-file-btn"
+                  onClick={handlePickLeafBundleForDevice}
+                  disabled={leafImportBusy}
+                  style={{ fontSize: "0.8rem", padding: "0.35rem 0.75rem" }}
+                >
+                  📂 Load .json File
+                </button>
+              </div>
+              <textarea
+                data-testid="keys-leaf-bundle-textarea"
+                value={leafBundleInput}
+                onChange={(e) => {
+                  setLeafBundleInput(e.target.value);
+                  setLeafImportError(null);
+                }}
+                placeholder='Paste DependentProvisioningBundle JSON ({"bundle_version":"1.0",...})'
+                rows={6}
+                disabled={leafImportBusy}
+                style={{
+                  width: "100%",
+                  fontFamily: "var(--font-mono, monospace)",
+                  fontSize: "0.78rem",
+                  padding: "0.6rem",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-card)",
+                  background: "var(--surface-sunken)",
+                  color: "var(--text-primary)",
+                  boxSizing: "border-box",
+                  marginBottom: "0.85rem",
+                }}
+              />
+              {leafImportError && (
+                <div
+                  data-testid="keys-leaf-import-error"
+                  style={{
+                    marginBottom: "0.85rem",
+                    padding: "0.5rem 0.75rem",
+                    borderRadius: "6px",
+                    background: "rgba(220, 38, 38, 0.1)",
+                    border: "1px solid rgba(220, 38, 38, 0.35)",
+                    color: "var(--status-danger, #dc2626)",
+                    fontSize: "0.82rem",
+                    fontWeight: 600,
+                  }}
+                >
+                  {leafImportError}
+                </div>
+              )}
+              <div style={{ display: "flex", gap: "0.75rem", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  onClick={() => setShowLeafImportModal(false)}
+                  disabled={leafImportBusy}
+                  style={{ fontSize: "0.85rem", padding: "0.45rem 0.9rem" }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  data-testid="keys-confirm-leaf-import-btn"
+                  onClick={handleImportLeafBundleForDevice}
+                  disabled={leafImportBusy || !leafBundleInput.trim()}
+                  style={{
+                    fontSize: "0.85rem",
+                    padding: "0.45rem 1rem",
+                    fontWeight: 600,
+                    background: "#10b981",
+                    color: "#ffffff",
+                    border: "none",
+                    borderRadius: "6px",
+                    opacity: leafImportBusy || !leafBundleInput.trim() ? 0.5 : 1,
+                    cursor: leafImportBusy || !leafBundleInput.trim() ? "not-allowed" : "pointer",
+                  }}
+                >
+                  {leafImportBusy ? "Importing…" : "Import Leaf Bundle"}
                 </button>
               </div>
             </div>

@@ -25,7 +25,7 @@ import { sha256Hex } from "../lib/appLock";
 const TEST_SEED_HEX = "0123456789abcdefa1b2c3d4e5f60718293a4b5c6d7e8f901122334455667788";
 
 const mockInvoke = vi.hoisted(() =>
-  vi.fn((cmd: string, _args?: Record<string, unknown>) => {
+  vi.fn((cmd: string, _args?: Record<string, unknown>): Promise<any> => {
     switch (cmd) {
       case "reveal_master_seed":
         return Promise.resolve(TEST_SEED_HEX);
@@ -259,5 +259,52 @@ describe("FirstRunGateway mobile-first adoption", () => {
         /Restores your deterministic Level 0 Anchor and Level 1 Primary Identity directly from your recovery seed\./i,
       ),
     ).toBeInTheDocument();
+    expect(screen.getByTestId("gateway-import-leaf")).toHaveTextContent(
+      /Import Dependent \/ Graduated Leaf Bundle/i,
+    );
+  });
+
+  it("imports a Dependent / Graduated Leaf Bundle JSON and invokes import_graduated_dependent", async () => {
+    const onInitialized = vi.fn();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "import_graduated_dependent") {
+        return Promise.resolve({
+          status: "Ready",
+          primary_did: "did:key:z6MkGraduatedChild",
+        });
+      }
+      return Promise.resolve();
+    });
+
+    render(<FirstRunGateway onInitialized={onInitialized} />);
+
+    fireEvent.click(screen.getByTestId("gateway-restore"));
+    fireEvent.click(await screen.findByTestId("gateway-import-leaf"));
+
+    const input = await screen.findByTestId("gateway-leaf-bundle-input");
+    const sampleJson = JSON.stringify({
+      bundle_version: "1.0",
+      dependent_id: "dep_grad_1",
+      petname: "GraduatedChild",
+      did: "did:key:z6MkGraduatedChild",
+      ed25519_private_key_b58: "MockKeyB58",
+      nostr_private_key_hex: "11".repeat(32),
+      nostr_pubkey_hex: "22".repeat(32),
+      guardian_did: "did:key:z6MkGuardian",
+      custody_stage: 3,
+      allowed_relays: ["wss://relay.iyou.me"],
+      attestation_vc: {},
+      exported_at: 1760000000,
+    });
+
+    fireEvent.change(input, { target: { value: sampleJson } });
+    fireEvent.click(screen.getByTestId("gateway-import-leaf-confirm"));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("import_graduated_dependent", {
+        bundleJson: sampleJson,
+      });
+      expect(onInitialized).toHaveBeenCalledTimes(1);
+    });
   });
 });
