@@ -20,6 +20,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { LocalCaActionResult, TlsStatus } from "../lib/types";
 import BlossomBrowser from "./BlossomBrowser";
+import EncryptedFileSharePanel from "./EncryptedFileSharePanel";
 import SovereignFootprint from "./SovereignFootprint";
 import SovereigntyStatusPanel from "./SovereigntyStatusPanel";
 import InviteManager from "./invites/InviteManager";
@@ -1010,6 +1011,28 @@ export default function ServiceSwitchPanel() {
 
       {subView === "media" && (
         <>
+          <div
+            data-testid="service-encrypted-share-card"
+            style={{
+              marginBottom: "1.25rem",
+              background: "var(--surface-card)",
+              border: "1px solid var(--border-card)",
+              borderRadius: "10px",
+              padding: "1rem 1.15rem",
+            }}
+          >
+            <div style={{ marginBottom: "0.75rem" }}>
+              <div style={{ fontWeight: 700, fontSize: "0.95rem", color: "var(--text-primary)" }}>
+                🔒 Encrypted Share (<code>file.iyou.me</code>)
+              </div>
+              <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.15rem" }}>
+                Encrypt local files or folders in Rust, pin to local Blossom (<code>:9002</code>),
+                upload via BUD-02 to <code>cdn.iyou.me</code>, and register with{" "}
+                <code>file.iyou.me</code>.
+              </div>
+            </div>
+            <EncryptedFileSharePanel compact />
+          </div>
           <BlossomBrowser />
           {!simpleMode && (
             <details

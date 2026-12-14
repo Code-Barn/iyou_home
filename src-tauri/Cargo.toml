@@ -60,6 +60,8 @@ k256 = { version = "0.13", features = ["schnorr"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 hkdf = "0.12"
 aes-gcm = "0.10"
+aes-kw = "0.2"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac", "sha2"] }
 zeroize = "1"
 reqwest = { version = "0.12", features = ["rustls-tls"], default-features = false }
 qrcode = { version = "0.14", default-features = false }

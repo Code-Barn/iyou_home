@@ -39,6 +39,7 @@ pub mod bridge;
 pub mod certs;
 mod compliance;
 mod contacts;
+pub mod file_share;
 pub mod grace;
 mod invites;
 pub mod local_gate_crypto;
@@ -5286,6 +5287,36 @@ fn get_sync_status(app: AppHandle) -> Result<SyncStatus, String> {
     })
 }
 
+/// Native encrypted file & folder drop pipeline for `file.iyou.me` / Blossom.
+/// Enforces enclave unlock state and Level 0 Anchor air-gap before touching keys.
+#[tauri::command]
+async fn create_encrypted_file_share(
+    app: AppHandle,
+    source_path: String,
+    passphrase: Option<String>,
+    expires_in_hours: Option<u32>,
+    max_downloads: Option<u32>,
+    upload_remote: Option<bool>,
+    remote_blossom_upload_url: Option<String>,
+    file_gateway_url: Option<String>,
+    profile_id: Option<String>,
+) -> Result<file_share::EnclaveShareResult, String> {
+    file_share::create_encrypted_file_share_inner(
+        &app,
+        file_share::CreateEncryptedShareOptions {
+            source_path,
+            passphrase,
+            expires_in_hours,
+            max_downloads,
+            upload_remote,
+            remote_blossom_upload_url,
+            file_gateway_url,
+            profile_id,
+        },
+    )
+    .await
+}
+
 /// One-shot manual trigger for the own-author Nostr relay & Blossom mirror.
 /// Enclave-lock gated (`ERR_ENCLAVE_LOCKED`); queries strictly the user's
 /// non-anchor L1/L2+ pubkeys and returns `{ events_mirrored, blobs_mirrored,
@@ -6229,6 +6260,7 @@ pub fn run() {
             get_sync_status,
             trigger_manual_sync,
             sync_own_author_events_now,
+            create_encrypted_file_share,
             get_ecosystem_footprint,
             dispatch_nostr_event,
             create_ephemeral_burner_cmd,

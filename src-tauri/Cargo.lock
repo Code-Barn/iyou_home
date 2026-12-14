@@ -44,6 +44,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-kw"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69fa2b352dcefb5f7f3a5fb840e02665d311d878955380515e4fd50095dd3d8c"
+dependencies = [
+ "aes",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2508,6 +2517,7 @@ name = "iyou-home"
 version = "0.2.24"
 dependencies = [
  "aes-gcm",
+ "aes-kw",
  "argon2",
  "axum",
  "base64 0.22.1",
@@ -2523,6 +2533,7 @@ dependencies = [
  "hkdf",
  "http",
  "k256",
+ "pbkdf2",
  "qrcode",
  "quick-xml 0.31.0",
  "rand 0.8.6",
@@ -3366,6 +3377,17 @@ name = "pathdiff"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df94ce210e5bc13cb6651479fa48d14f601d9858cfe0467f43ae157023b938d3"
+
+[[package]]
+name = "pbkdf2"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
+dependencies = [
+ "digest 0.10.7",
+ "hmac",
+ "sha2",
+]
 
 [[package]]
 name = "pem"

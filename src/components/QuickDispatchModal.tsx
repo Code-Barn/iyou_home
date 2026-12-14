@@ -19,6 +19,7 @@ import { useState, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { Profile } from "../lib/types";
+import EncryptedFileSharePanel from "./EncryptedFileSharePanel";
 
 interface QuickDispatchModalProps {
   isOpen: boolean;
@@ -26,7 +27,7 @@ interface QuickDispatchModalProps {
   activeProfile?: Profile | null;
 }
 
-type DispatchTab = "note" | "media" | "poll";
+type DispatchTab = "note" | "media" | "poll" | "file_share";
 
 export const OUTBOX_RELAY_ENDPOINTS = [
   "ws://127.0.0.1:9003",
@@ -539,6 +540,23 @@ export default function QuickDispatchModal({
             }}
           >
             🗳️ Civic Poll (Kind 30023)
+          </button>
+          <button
+            data-testid="dispatch-tab-file-share"
+            onClick={() => setTab("file_share")}
+            style={{
+              flex: 1,
+              padding: "0.75rem",
+              border: "none",
+              borderBottom: tab === "file_share" ? "2px solid var(--accent-violet)" : "none",
+              background: tab === "file_share" ? "var(--pill-active-bg)" : "transparent",
+              fontWeight: tab === "file_share" ? 700 : 500,
+              color: tab === "file_share" ? "var(--pill-active-fg)" : "var(--pill-inactive-fg)",
+              cursor: "pointer",
+              fontSize: "0.88rem",
+            }}
+          >
+            🔒 Encrypted Share
           </button>
         </div>
 
@@ -1070,6 +1088,11 @@ export default function QuickDispatchModal({
                 </button>
               </div>
             </div>
+          )}
+
+          {/* TAB 4: Native Encrypted File & Folder Drop (file.iyou.me) */}
+          {tab === "file_share" && (
+            <EncryptedFileSharePanel activeProfile={activeProfile} onCancel={onClose} />
           )}
         </div>
       </div>
