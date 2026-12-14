@@ -19,6 +19,7 @@ import { render, screen, fireEvent, waitFor, act } from "@testing-library/react"
 import { vi } from "vitest";
 import FirstRunSeedGate from "../components/auth/FirstRunSeedGate";
 import AppLockOverlay from "../components/auth/AppLockOverlay";
+import FirstRunGateway from "../components/onboarding/FirstRunGateway";
 import { sha256Hex } from "../lib/appLock";
 
 const TEST_SEED_HEX = "0123456789abcdefa1b2c3d4e5f60718293a4b5c6d7e8f901122334455667788";
@@ -38,6 +39,10 @@ const mockInvoke = vi.hoisted(() =>
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: mockInvoke,
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn().mockResolvedValue(null),
 }));
 
 describe("FirstRunSeedGate", () => {
@@ -218,5 +223,41 @@ describe("AppLockOverlay", () => {
     await waitFor(() => {
       expect(onUnlock).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe("FirstRunGateway mobile-first adoption", () => {
+  it("surfaces mobile-first identity adoption copy and guided .iyoubackup / Master Seed options", async () => {
+    render(<FirstRunGateway onInitialized={vi.fn()} />);
+
+    const existingBtn = screen.getByTestId("gateway-restore");
+    expect(existingBtn).toHaveTextContent("I Already Have an Identity");
+    expect(
+      screen.getByText(/Started on iyou_mobile, or restoring an encrypted/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(existingBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("gateway-restore-choice")).toBeInTheDocument();
+    });
+
+    expect(screen.getByTestId("gateway-restore-backup")).toHaveTextContent(
+      /Restore \.iyoubackup Archive \(Recommended from Mobile\)/i,
+    );
+    expect(
+      screen.getByText(
+        /from iyou_mobile Settings \(or another computer\) to bring over your identity, @handle, personas, and contacts\./i,
+      ),
+    ).toBeInTheDocument();
+
+    expect(screen.getByTestId("gateway-restore-seed")).toHaveTextContent(
+      /Enter Master Seed \(64-char Hex or Base58\)/i,
+    );
+    expect(
+      screen.getByText(
+        /Restores your deterministic Level 0 Anchor and Level 1 Primary Identity directly from your recovery seed\./i,
+      ),
+    ).toBeInTheDocument();
   });
 });

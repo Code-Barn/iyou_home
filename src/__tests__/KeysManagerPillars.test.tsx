@@ -78,18 +78,7 @@ const { mockInvoke, mockWriteText, mockDialogOpen, mockDialogSave, state } = vi.
         return Promise.resolve("OK");
       case "wipe_and_regenerate_vault":
         return Promise.resolve({
-          status: "wiped",
-          anchor_did: "did:key:z6MkFreshAnchorWiped",
-          primary_did: "did:key:z6MkFreshPrimaryWiped12345",
-          active_profile: {
-            profile_id: "primary",
-            profile_name: "Primary Persona",
-            derivation_index: 1,
-            did: "did:key:z6MkFreshPrimaryWiped12345",
-            nostr_pubkey_hex: "b".repeat(64),
-            level: 1,
-            active: true,
-          },
+          status: "Uninitialized",
           preferences: {
             ...DEFAULT_USER_PREFERENCES,
             app_lock_enabled: false,
@@ -535,15 +524,17 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
       expect(screen.getByText("• Download encrypted backup copy")).toBeInTheDocument();
     });
 
-    it("opens portaled WIPE VAULT modal (without window.confirm) and invokes wipe_and_regenerate_vault", async () => {
+    it("opens portaled Factory Wipe Vault modal (without window.confirm), invokes wipe_and_regenerate_vault, and triggers onVaultWiped", async () => {
       const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
       const onLockSettingsChange = vi.fn();
       const setActiveProfile = vi.fn();
+      const onVaultWiped = vi.fn();
 
       render(
         <KeysManager
           prefs={defaultPrefs}
           onLockSettingsChange={onLockSettingsChange}
+          onVaultWiped={onVaultWiped}
           setActiveProfile={setActiveProfile}
         />,
       );
@@ -552,6 +543,10 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
       fireEvent.click(pillar3);
 
       const wipeBtn = await screen.findByTestId("regenerate-vault-btn");
+      expect(wipeBtn).toHaveTextContent("Factory Wipe Vault");
+      expect(
+        screen.getByText(/returns iyou_home to the initial setup screen/i),
+      ).toBeInTheDocument();
       fireEvent.click(wipeBtn);
 
       expect(confirmSpy).not.toHaveBeenCalled();
@@ -560,6 +555,7 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
       expect(modal.parentElement).toBe(document.body);
 
       const confirmBtn = screen.getByTestId("confirm-wipe-vault-btn");
+      expect(confirmBtn).toHaveTextContent("Factory Wipe Vault");
       expect(confirmBtn).toBeDisabled();
 
       const confirmInput = screen.getByTestId("wipe-vault-confirm-input");
@@ -581,14 +577,13 @@ describe("KeysManager Three-Pillar Architecture & Security Controls", () => {
             seed_backup_confirmed: false,
           }),
         );
-        expect(setActiveProfile).toHaveBeenCalledWith(
-          expect.objectContaining({ did: "did:key:z6MkFreshPrimaryWiped12345" }),
-        );
+        expect(setActiveProfile).toHaveBeenCalledWith(null);
+        expect(onVaultWiped).toHaveBeenCalledTimes(1);
       });
 
       await waitFor(() => {
         expect(screen.queryByTestId("wipe-vault-modal")).not.toBeInTheDocument();
-        expect(screen.getByTestId("wipe-vault-status")).toHaveTextContent(/Vault wiped and regenerated/i);
+        expect(screen.getByTestId("wipe-vault-status")).toHaveTextContent(/Vault factory wiped/i);
       });
     });
   });
