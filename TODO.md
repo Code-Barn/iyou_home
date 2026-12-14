@@ -1,7 +1,7 @@
 # TODO — iyou_home (Tauri/Rust Local Enclave)
 
 **Codified from:** `docs/RELEASE_SPEC_V2.md`  
-**Last updated:** 2026-12-05 (v0.2.18 real Tauri auto-updater & v0.2.19 beta polish)
+**Last updated:** 2026-12-13 (SEC-002/005/006 hardening, OTA TLS hot-reload, bidirectional mobile sync, Stage 3 dependent graduation, own-author relay mirror)
 
 ---
 
@@ -165,7 +165,7 @@ All execution phases are complete and verified across both backend and frontend.
   - `[ ⚙️ Daemons & Protocols ]`: Status cards and toggle switches for `:9001`, `:9002`, `:9003`, `:5222` and Sync-to-Home controls.
   - `[ 🗄️ Offline Media Vault ]`: Blossom media browser thumbnail grid, details drawer, and delete routes.
 - [x] **11.4** Dev-Mode TLS Certificate Auto-Staging: Ensure `certs.rs` automatically stages bundled cert/key assets to `~/Library/Application Support/com.byers-brands.iyou-home/certs/` with `0o600` permissions on boot in debug environments.
-- [ ] **11.5** Over-The-Air (OTA) Certificate Refresher: Background task checking `production.crt` expiration on boot and weekly; if validity is `< 20 days`, securely fetch the updated cert bundle from `https://iyou.me/api/v1/enclave/cert-bundle/`, stage atomically, and reload TLS acceptors.
+- [x] **11.5** Over-The-Air (OTA) Certificate Refresher: Background task checking `production.crt` expiration on boot and every 7 days while unlocked; if validity is `< 20 days` or expired, securely fetch the Minisign-verified cert bundle from `https://iyou.me/api/v1/enclave/cert-bundle/`, verify SPKI + `home.iyou.me` SAN + expiry, stage atomically (`0600`), and hot-reload `LiveTlsState` across `:9001` and `:5222`.
 
 ### Phase 12: Sovereign Auto-Updater & Cryptographic Release Vetting
 - [x] **12.1** Tauri v2 Updater Integration: Add `tauri-plugin-updater` backed by Minisign public key verification against `updates.iyou.me/home/latest.json`.
@@ -223,17 +223,40 @@ All execution phases are complete and verified across both backend and frontend.
 
 ---
 
-## Standing Security Backlog
+### Phase 17: Security Hardening, Bidirectional Sync, Dependent Graduation & Self-Healing Mirror
+> Completed `SEC-002`, `SEC-005`, `SEC-006`, bidirectional mobile sync, mobile-first gateway recovery, Stage 3 dependent graduation, and background own-author mirroring.
 
-- [x] **SEC-002** — Runtime domain certificate loading (`production.crt` / `production.key`) from `{app_data}/certs/` with ephemeral self-signed in-memory fallback.
+- [x] **17.1** Rust-Authoritative Auto-Sign Grace Window & Gate Hardening (`grace.rs`, `bridge.rs`, `biometrics.rs`, `lib.rs`): Closed `Level 0` anchor signing gap, enforced lock guards on profile switching and security preferences, removed spoofable frontend biometric booleans and empty-PIN bypass, implemented memory-only `GraceSession` (`0 | 15 | 30 | 60m`) with macOS sleep/screen-lock and wall-clock jump invalidation, and bound auto-sign strictly to verified `https://*.iyou.me` origins and routine actions.
+- [x] **17.2** `SEC-002` Per-Device Local Root CA, X.509 Hygiene & Live TLS Hot-Reload (`certs.rs`, `ServiceSwitchPanel.tsx`): Added `LocalCaManager` (`provision_local_ca` / `revoke_local_ca`), 24h in-memory CA-signed leaf rotation with `IP:::1` SAN, ASN.1 X.509 expiry + `0600` key permission + SPKI diagnostics, shared `LiveTlsState` hot-reload across `:9001` and `:5222`, and Minisign-verified OTA `production.{crt,key}` bundle refresh (`refresh_tls_cert_bundle`, `< 20` days renewal window).
+- [x] **17.3** `SEC-006` Dual-Loopback Transport Hardening (`bridge.rs`, `prosody.rs`, `blossom.rs`, `nostr_relay.rs`): Bound all four daemons explicitly to `127.0.0.1` + `[::1]` (`IPV6_V6ONLY`), enforced `Host` + strict `*.iyou.me` `Origin` validation across `:9001`/`:5222`/`:9002`/`:9003` (gating plaintext `http://localhost:*` in release builds behind `allow_localhost_dev_origins`), added signed `BRIDGE_HELLO` enclave attestation, 5s TLS handshake timeout, and NIP-98/BUD-01 auth on Blossom `PUT`/`DELETE`.
+- [x] **17.4** `SEC-005` Push Events & Polling Removal (`bridge.rs`, `lib.rs`, `GlobalStatusBar.tsx`, `App.tsx`): Replaced 10s enclave status polling and 5s inactivity polling with `enclave://status-changed`, `enclave://auto-signed`, Port 9001 `enclave_lock_state` / `signing_pending` push frames, and a single resettable inactivity `setTimeout`.
+- [x] **17.5** Bidirectional Mobile Sync & Canonical `L1 DID` Manifest Publishing (`pairing_transport.rs`, `pairing.rs`, `lib.rs`): Implemented unified `authorize_sync_delta` (`Path R` pre-pairing DID + `Path S` shared-seed `L1 DID` gated on non-revoked companions), deterministic `derivation_index` collision reallocation (`max + 1`), signed `kind: 24133` `iyou-sync-delta-ack` diagnostics, and canonical `L1 DID` `kind: 30078` + `iyouhome://manifest-sync` QR sealing (`HKDF-SHA256` `b"iyou-home/manifest-sync/v1"` + `AES-256-GCM`).
+- [x] **17.6** Factory Wipe to `FirstRunGateway` & Mobile-First Onboarding (`lib.rs`, `KeysManager.tsx`, `FirstRunGateway.tsx`): Updated `wipe_and_regenerate_vault` to leave the vault `Uninitialized` (routing immediately back to `FirstRunGateway`) and clarified mobile-first `.iyoubackup`, Master Seed, and Graduated Leaf Bundle adoption paths.
+- [x] **17.7** Dependent Stage 3 Sovereign Graduation & Leaf-Bundle Onboarding (`OMNI-DEP-GRAD-SPEC-V1`, `vault.rs`, `lib.rs`, `DependentsManager.tsx`): Added `revoke_dependent_profile`, 18+ majority-enforced `graduate_dependent_to_sovereign` (with `SovereignGraduationCredential` attestation and portaled `GraduationCeremonyModal`), and `import_graduated_dependent` import-not-rederive standalone bootstrap (`imported_seed_b58` / `imported_nostr_sk_hex`).
+- [x] **17.8** Background Own-Author Nostr Relay & Blossom Self-Healing Mirror (`vault.rs`, `nostr_relay.rs`, `blossom.rs`, `lib.rs`, `ServiceSwitchPanel.tsx`): Added `collect_mirrorable_nostr_pubkeys` (`L1` + `L2+` only, strictly excluding `L0`/roles/businesses/dependents), background `start_own_author_mirror_loop` with BIP-340 verification and SHA-256-verified Blossom blob mirroring, manual `sync_own_author_events_now` IPC, and live `mirror://author-synced` UI telemetry.
+
+---
+
+## Completed Security Hardening Items
+
+- [x] **SEC-002** — Zero bundled TLS private keys, per-device Local Root CA (`local_ca.{crt,key}`), 24h in-memory ephemeral leaf signing, ASN.1 X.509 expiry/SPKI validation, `LiveTlsState` hot-reload, and Minisign-verified OTA `production.{crt,key}` bundle refresh.
 - [x] **SEC-003** — Submodule commit-hash alignment between `iyou_home` and `did_rust`.
+- [x] **SEC-005** — Rust-authoritative `GraceSession` + push event lifecycle (`enclave://status-changed`, `enclave://auto-signed`, `enclave_lock_state`, `signing_pending`) eliminating 10s/5s UI polling loops.
+- [x] **SEC-006** — Explicit dual-loopback (`127.0.0.1` + `[::1]`) bindings, `Host` + strict `*.iyou.me` `Origin` validation across `:9001`, `:5222`, `:9002`, and `:9003`, signed `BRIDGE_HELLO` attestation, and NIP-98/BUD-01 Blossom write auth.
 - [x] **Tray Lifecycle** — Monochrome menu bar icon with macOS template mode and hide-on-close daemon persistence.
+
+---
+
+## Future Backlog (Unbuilt)
+
+- [ ] **SOCKS5 / Tor Outbound Federation Proxy** — Optional onion/SOCKS5 routing toggle for upstream Nostr relay, Blossom mirror, OTA certificate bundle, and session revocation HTTP/WSS traffic.
+- [ ] **Enclave Share Tray** — Native desktop quick-share drop target / tray drawer for one-step local Blossom (`:9002`) blob hashing, selective-disclosure signing, and satellite dispatch.
 
 ---
 
 ## Test & Build Verification
 
-- **Rust Backend Suite (`cargo test`)**: **236 passed, 0 failed**
-- **Frontend Test Suite (`vitest`)**: **254 passed across 25 test files, 0 failed**
-- **TypeScript Typecheck (`tsc`)**: **Clean compilation, 0 errors**
+- **Rust Backend Suite (`cargo test --manifest-path src-tauri/Cargo.toml`)**: **300 passed, 0 failed**
+- **Frontend Test Suite (`npx vitest run --testTimeout=15000`)**: **341 passed across 37 test files, 0 failed**
+- **TypeScript Typecheck (`npx tsc --noEmit`)**: **Clean compilation, 0 errors**
 - **Production Bundle (`npm run build`)**: **Vite build complete, 0 errors**
