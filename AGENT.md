@@ -1,4 +1,4 @@
-# AGENT.md — Project Zero Architecture & Invariants (v0.2.18+ Sovereign Release)
+# AGENT.md — Project Zero Architecture & Invariants (Sovereign Release)
 
 This document serves as the canonical system reference, architecture specification, and root operational contract for the `iyou_home` sovereign identity hub and Personal Data Store (PDS) enclave.
 
@@ -6,98 +6,103 @@ This document serves as the canonical system reference, architecture specificati
 
 ## 1. System Role & Core Invariants
 
-`iyou_home` is a zero-custody, local-first identity enclave and background service switchboard built on Tauri v2 and Rust. It secures private key seeds, manages persona derivations, orchestrates local P2P microservices, and serves cryptographic signatures over a secure local WebSocket bridge (`127.0.0.1:9001`).
+`iyou_home` is a zero-custody, local-first identity enclave and background service switchboard built on Tauri v2 and Rust. It secures private key seeds, manages hierarchical persona derivations, orchestrates local loopback microservices, and serves cryptographic signatures over a hardened local WebSocket bridge (`wss://home.iyou.me:9001`).
 
 ### 1.1 Non-Negotiable Core Invariants
 
-1. **Zero Raw Key Leakage**:
-   - Private keys and root seed entropy never cross the FFI boundary or leave the Rust enclave.
-   - The React frontend receives only public DIDs (`did:key:z...`), Nostr public key hex strings, and cryptographically signed envelopes.
-2. **Strict Loopback Binding (`127.0.0.1`)**:
-   - All local daemons (Signature Bridge `:9001`, Blossom Server `:9002`, Nostr Relay `:9003`, XMPP Mesh `:5222`) bind exclusively to IPv4 loopback `127.0.0.1`.
-   - No daemon ever listens on `0.0.0.0`, `[::]`, or public interfaces.
-3. **BIP-340 Nostr Signing (`sign_raw`)**:
-   - Nostr event IDs are already single SHA-256 hashes of the serialized event. Secp256k1 signing must invoke `k256::schnorr::SigningKey::sign_raw` to prevent double-hashing bugs.
-4. **Air-Gapped Tier Isolation & Profile Metadata Guard (`ERR_AIR_GAP_VIOLATION`)**:
-   - **Level 0 Anchor** is permanently air-gapped from browser-initiated signing requests, public UI pickers, chat JID bindings, and public profile metadata (RFC-006).
-   - Any external bridge attempt to read or mutate Level 0 metadata immediately fails closed with `ERR_AIR_GAP_VIOLATION`.
-   - External WebSocket bridge signing requests can only target **Level 1 Public** or **Level 2+ Burner** personas.
-5. **Fail-Closed File Quarantine**:
+1. **Zero Raw Key Leakage & Zero Bundled Private Keys (`SEC-002`)**:
+   - Private keys and root seed entropy never cross the Tauri IPC boundary into React/JavaScript (only high-assurance typed-confirmation `reveal_master_seed` and encrypted backups expose seed material explicitly to the operator).
+   - Release binaries ship with **zero embedded TLS private keys** (`include_bytes!` / `include_str!` key embedding is forbidden). At runtime, `certs.rs` resolves TLS assets strictly in priority order:
+     1. Valid, unexpired `{app_data}/certs/production.{crt,key}` (`0600` key permissions enforced on Unix; refreshed via Minisign-verified OTA bundles when `< 20` days remain).
+     2. Opt-in per-device Local Root CA (`{app_data}/certs/local_ca.{crt,key}`) minting 24-hour in-memory ephemeral leaf certificates (`home.iyou.me`, `localhost`, `127.0.0.1`, `::1`).
+     3. Zero-disk `rcgen` in-memory self-signed TLS fallback.
+   - `LiveTlsState` (`Arc<RwLock<Option<Arc<TlsAcceptor>>>>`) is shared by both SigBridge (`:9001`) and Prosody XMPP (`:5222`), enabling live hot-reload without restarting listeners or dropping active sockets.
+2. **Explicit Dual-Loopback Binding & Transport Hardening (`SEC-006`)**:
+   - All four local daemons (`:9001` Signature Bridge, `:9002` Blossom Media PDS, `:9003` Nostr Relay, `:5222` Prosody XMPP) bind strictly to explicit IPv4 `127.0.0.1` + IPv6 `[::1]` (`IPV6_V6ONLY`) sockets—never wildcard `0.0.0.0` or `[::]`.
+   - Every HTTP probe, PNA pre-flight, and WebSocket upgrade enforces strict `Host` validation (`home.iyou.me:<port>`, `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`) and the strict `*.iyou.me` `Origin` allowlist (`https://iyou.me`, `https://*.iyou.me`, `tauri://localhost`, `https://tauri.localhost`, plus optional `custom_origin`). Plaintext `http://localhost:*` / `127.0.0.1:*` / `[::1]:*` origins are gated to debug builds or explicit `allow_localhost_dev_origins` opt-in (default `false` in release).
+   - Port `9001` supports `ENCLAVE_ATTESTATION_REQUEST` → signed `BRIDGE_HELLO` attestation (L1 Ed25519 signature over canonical `"{nonce}\0{enclave_did}\0{cert_spki_sha256}\0{issued_at}"`) to defeat local port-squatting, enforces a `5s` TLS handshake timeout, and uses narrowed `Access-Control-Allow-Headers`.
+   - Blossom (`:9002`) requires BIP-340 Schnorr NIP-98 (`kind: 27235`, `±300s` window) or BUD-01 (`kind: 24242`) `Authorization: Nostr <base64>` signed by an active non-anchor persona on `PUT` and `DELETE`, while keeping `GET` and `HEAD` readable even when locked.
+3. **Fail-Closed Rust Lock Gate, Anti-Coercion & Push Lifecycle (`SEC-005`)**:
+   - Ready vaults initialize in a locked posture (`enclave_locked = true`), zeroizing `secure_seed_buffer` and clearing `GraceSession` immediately on lock, macOS sleep/screen-lock/session-resign (`NSWorkspace*`), clock-jump/drift (`> 30s`), or app exit (`RunEvent::Exit`).
+   - `GraceSession` (`0 | 15 | 30 | 60m`, default `0` = Always Prompt) lives strictly in Rust memory, never persists to disk, and auto-approves **only** routine requests from verified `https://*.iyou.me` origins targeting `Level 1` or `Level 2+` personas. High-risk operations (`OMNI_SIGN_REQUEST` governance ballots, credentials, sensitive Nostr kinds, non-`*.iyou.me` origins) always require explicit `WsSignPopup` confirmation.
+   - Lock/grace/status transitions push directly via Tauri `enclave://status-changed` and `enclave://auto-signed` events and Port `9001` `enclave_lock_state` / `signing_pending` frames, replacing periodic status and inactivity polling loops.
+4. **BIP-340 Nostr Signing (`sign_raw`)**:
+   - Nostr event IDs are already single SHA-256 hashes of the serialized event. Secp256k1 signing invokes `k256::schnorr::SigningKey::sign_raw` to prevent double-hashing bugs and honors `imported_nostr_sk_hex` / `imported_seed_b58` on graduated sovereign personas.
+5. **5-Tier Enclave & Dependent Isolation (`ERR_AIR_GAP_VIOLATION`)**:
+   - **Level 0 Anchor** (`index == 0`, `is_system_reserved: true`) is permanently air-gapped from browser-initiated signing, Nostr relay mirroring, public UI pickers, chat JID bindings, and public profile metadata (RFC-006).
+   - **Level 1 Primary** (`index 1`, advancing on break-glass rotation) and **Level 2+ Burners** (`index >= 2`) are the only bridge-exposable personal tiers.
+   - **Level 3 Roles** (`roles`), **Level 4 Businesses** (`businesses`), and domain-separated **Dependents** (`dependents` under `m/iyou/dependent/<index>`) are segregated from personal signing tiers and never expose parent root seeds.
+6. **Fail-Closed File Quarantine**:
    - Store files (`vault.json`, `contacts.json`, `preferences.json`, `auto_start.json`, `pairing.json`, `ledgers/`) write atomically via staging files (`.tmp`) and `sync_all()`.
-   - Corrupt files are never silently overwritten or auto-healed; they are quarantined to `{filename}.corrupt_{timestamp}.bak` (retaining the 5 most recent backups) and place the application into the terminal `Quarantined` state.
-6. **First-Run Gateway & Neutral Age Gate (RFC-001 & RFC-004)**:
-   - Greenfield vaults require interactive master seed verification before dashboard access.
-   - The first-run onboarding path routes through the Neutral Age Gate (`NeutralAgeGate.tsx`), computing a sealed `AgeTier` (`child`, `teen`, `adult`) without leaking raw birth month/year over IPC. Teen brackets automatically enforce protective defaults (`mutual_contacts_only_dm: true`, `restricted_feed_indexing: true`, `public_persona_broadcast: false`).
-7. **Daemon Dormancy Invariant (RFC-001 Rules D1–D6)**:
-   - No daemon binds or spawns while `vault_status != Ready`.
-   - Greenfield installs and uninitialized states defer all daemon startup until `start_ready_services` is invoked post-ceremony.
-8. **Zero-Custody Escrow & Shamir Secrecy (RFC-005)**:
-   - Child pod root seeds are minted in-enclave, split into 3 Shamir shares over GF(2⁸), and immediately zeroized.
-   - The enclave only retains share $x=1$ in `escrow_store.json`. Reconstructing the seed requires an external 2-of-3 threshold ceremony and never retains child seed material post-ceremony.
-9. **Sovereign Capabilities & Denial Codes (RFC-002)**:
-   - Invites are cryptographically signed capability tokens (`InviteCapabilityToken`).
-   - Token validation fails closed and evaluates schema $\rightarrow$ expiry $\rightarrow$ signature $\rightarrow$ revocation $\rightarrow$ budget $\rightarrow$ replay, returning canonical RFC-002 denial codes (`INVALID`, `EXPIRED`, `USED`, `REVOKED`).
-   - **Genesis / Operator bootstrap bypass**: the anti-Sybil mutual-contact gate is waived for the vault's root identity (the current Level 1 Public Persona, resolved structurally against the local vault and therefore unforgeable) and for `Admin` issuers. The rolling 30-day issuance quota is waived on the same signal — a cap of 3 locks the operator out of its own onboarding run, which is the same chicken-and-egg deadlock — and `IssuerStatus.issuance_quota_limit` reports the effective ceiling (`None` when uncapped) so the UI never assumes 3. Revoking a token that was never redeemed (`uses_count == 0`) refunds its quota slot; a token that carried real admissions keeps it. The moderation-flag gate is never waived at any tier, and the contact requirement itself remains operator-tunable within a clamped floor so it can be tightened or relaxed but never disabled for ordinary members.
-10. **Operator Moderation & Live Severing (RFC-003)**:
-    - Operator actions are persisted to an append-only `moderation.db` ledger.
-    - Ban enforcement severs live connections via typed termination frames, blocks event ingestion at relay ingress, and cascades tombstones (T1 events, T2 media blobs, T3 kind:1605 broadcasts).
+   - Corrupt files are never silently overwritten or auto-healed; they are quarantined to `{filename}.corrupt_{timestamp}.bak` (retaining the 5 most recent backups) and place the application into the terminal `Corrupt` / `Quarantined` recovery screen.
+7. **First-Run Gateway, Neutral Age Gate & Daemon Dormancy (`RFC-001` & `RFC-004`)**:
+   - Greenfield and factory-wiped vaults remain `Uninitialized` with zero bound daemons until onboarding completes via `FirstRunGateway` and invokes `start_ready_services`.
+   - New-identity creation routes through `NeutralAgeGate.tsx`, computing a sealed `AgeTier` (`child`, `teen`, `adult`) from birth month/year only without leaking raw birth dates over IPC. Teen brackets automatically enable protective defaults (`mutual_contacts_only_dm: true`, `restricted_feed_indexing: true`, `public_persona_broadcast: false`).
+8. **Zero-Custody Escrow & Shamir Secrecy (`RFC-005`)**:
+   - Child pod root seeds are minted in-enclave, split into 3 Shamir shares over GF(2⁸), and immediately zeroized. Only share `x=1` is retained in `escrow_store.json`.
+9. **Sovereign Capabilities & Denial Codes (`RFC-002`)**:
+   - Invites are L1-signed `InviteCapabilityToken` records evaluated fail-closed (schema → expiry → signature → revocation → budget → replay), returning canonical denial codes (`INVALID`, `EXPIRED`, `USED`, `REVOKED`). Genesis/Operator and `Admin` issuers bypass the anti-Sybil mutual-contact gate and rolling 30-day quota; revoking an unredeemed token (`uses_count == 0`) refunds its quota slot.
+10. **Operator Moderation & Live Severing (`RFC-003`)**:
+    - Operator actions persist to an append-only `moderation.db` ledger. Ban enforcement severs live connections, blocks event ingestion at `:9003`, and cascades tombstones (T1 events, T2 media blobs, T3 `kind: 1605` broadcasts).
 
 ---
 
 ## 2. Daemon Matrix & Port Registry
 
-All daemons are orchestrated within the native Tauri process and managed via `ServiceState`.
+All daemons are orchestrated within the native Tauri process, managed via `ServiceState`, and bound exclusively to explicit dual-loopback (`127.0.0.1` + `[::1]`).
 
-| Service | Port | Wire Protocol | Loopback URI | Security & Feature Capabilities |
+| Service | Port | Wire Protocol | Dual-Loopback Binding | Security & Feature Capabilities |
 |---|---|---|---|---|
-| **Signature Bridge** | `:9001` | WSS (RFC 6455 over TLS) | `wss://home.iyou.me:9001` | Private Network Access (PNA) headers, OIDC signing, `OMNI_SIGN_REQUEST`, `POLY_CREDENTIAL_REQUEST`, `RESOLVE_PEER_ALIASES`, `SYNC_TO_HOME_REQUEST`, `ENCLAVE_DIAGNOSTIC_QUERY`, `SET_PROFILE_METADATA`, multi-client `profile_sync` fan-out. |
-| **Blossom Server** | `:9002` | HTTP / BUD-01 | `http://127.0.0.1:9002` | SHA-256 content-addressed media store, GET/PUT/DELETE, PNA pre-flights, Axum `GET /` and `GET /health` diagnostic probes. |
-| **Nostr Relay** | `:9003` | WS / NIP-01 | `ws://127.0.0.1:9003` | Embedded SQLite relay (`nostr_events.db`), Kinds 1 (notes), 1063 (files), 1112 (ballots), 30023 (polls). NIP-11 probe status, RFC-003 ban-gate filtering. |
-| **Prosody XMPP-over-WS** | `:5222` | WSS (RFC 7395) | `wss://127.0.0.1:5222/xmpp-websocket` | OMEMO Double Ratchet end-to-end encryption, SASL PLAIN authentication bound to Level 1 persona hex key, JID `{nostr_pubkey_hex}@127.0.0.1` (RFC 7622 / XEP-0106 nodeprep sanitized). |
+| **Signature Bridge** | `:9001` | WSS (RFC 6455 over TLS) | `127.0.0.1:9001` + `[::1]:9001` (`wss://home.iyou.me:9001`) | `LiveTlsState` hot-reload, strict `Host` + `Origin` allowlist, PNA headers, `BRIDGE_HELLO` attestation, Rust-authoritative `GraceSession`, `enclave_lock_state` / `signing_pending` push frames, multi-client `profile_sync` fan-out. |
+| **Blossom Server** | `:9002` | HTTP / BUD-01 | `127.0.0.1:9002` + `[::1]:9002` | SHA-256 content-addressed media store, strict `Host` + `Origin` + PNA middleware, NIP-98 (`kind: 27235`) / BUD-01 (`kind: 24242`) auth on `PUT`/`DELETE`, lock-tolerant `GET`/`HEAD` and `/health` probes. |
+| **Nostr Relay** | `:9003` | WS / NIP-01 | `127.0.0.1:9003` + `[::1]:9003` | Embedded SQLite relay (`nostr_events.db`), strict WS upgrade `Host` + `Origin` validation, RFC-003 ban-gate filtering, background `AuthorMirror` self-healing subscription for L1/L2+ own-author events. |
+| **Prosody XMPP-over-WS** | `:5222` | WSS (RFC 7395) | `127.0.0.1:5222` + `[::1]:5222` | `LiveTlsState` hot-reload, strict `Host` + `Origin` checks, `5s` TLS timeout, OMEMO Double Ratchet signaling, SASL PLAIN bound to L1 persona hex key (`{nostr_pubkey_hex}@127.0.0.1`). |
 
 ---
 
 ## 3. Identity Derivation Hierarchy & Persona Matrix
 
-Identity keys are derived deterministically from a single 32-byte cryptographic root seed:
-- **Ed25519 DID Key**: $\text{SHA-256}(\text{root\_seed} \parallel \text{LE32}(\text{derivation\_index}))$
-- **Nostr secp256k1 Key**: $\text{SHA-256}(\text{"secp256k1-nostr"} \parallel \text{root\_seed} \parallel \text{LE32}(\text{derivation\_index}))$
+Identity keys are derived deterministically from a single 32-byte cryptographic root seed (except graduated sovereign personas imported via `import_graduated_dependent`, which preserve their leaf keys on `"primary"` via `imported_seed_b58` / `imported_nostr_sk_hex` atop an independent `Level 0` root seed):
+
+- **Ed25519 DID Key**: `SHA-256(root_seed || LE32(derivation_index))`
+- **Nostr secp256k1 Key**: `SHA-256("secp256k1-nostr" || root_seed || LE32(derivation_index))`
+- **Dependent Leaf Subkeys**: domain-separated derivation under `m/iyou/dependent/<dependent_index>`
 
 ```
                      ┌────────────────────────────────┐
                      │   32-byte Root Master Seed     │
                      └───────────────┬────────────────┘
                                      │
-           ┌─────────────────────────┼─────────────────────────┐
-           ▼                         ▼                         ▼
-  Derivation Index #0       Derivation Index #1       Derivation Index #2+
-┌───────────────────────┐ ┌───────────────────────┐ ┌───────────────────────┐
-│ Level 0: Anchor       │ │ Level 1: Primary      │ │ Level 2+: Burners     │
-│ profile_id: "anchor"  │ │ profile_id: "primary" │ │ Contextual / Sockets  │
-│ 🛡️ Air-Gapped Sanctum │ │ 👤 Public Persona     │ │ 🎭 Disposable Anons   │
-│ is_system_reserved: true│ │ Default Active Signer │ │ Deletable             │
-└───────────────────────┘ └───────────────────────┘ └───────────────────────┘
+      ┌──────────────────────────────┼──────────────────────────────┐
+      ▼                              ▼                              ▼
+Derivation Index #0         Derivation Index #1           Derivation Index #2+
+┌───────────────────────┐   ┌───────────────────────┐     ┌───────────────────────┐
+│ Level 0: Anchor       │   │ Level 1: Primary      │     │ Level 2+: Burners     │
+│ profile_id: "anchor"  │   │ profile_id: "primary" │     │ Contextual / Sockets  │
+│ 🛡️ Air-Gapped Sanctum │   │ 👤 Public Persona     │     │ 🎭 Disposable Anons   │
+│ is_system_reserved    │   │ Default Active Signer │     │ Deletable / Syncable  │
+└───────────────────────┘   └───────────────────────┘     └───────────────────────┘
+      │ (Segregated Collections)
+      ├── Level 3: Accredited Roles (`vault.roles`)
+      ├── Level 4: Commerce Businesses (`vault.businesses`)
+      └── Dependents (`vault.dependents` — Stage 1/2 Stewarded → Stage 3 Graduated)
 ```
-
-### 3.1 Persona Tiers
-1. **Level 0 (Anchor Sanctum — Index 0)**:
-   - Reserved exclusively for private root P2P containment, high-assurance introductions, and selective disclosure signing.
-   - `is_system_reserved = true`, `level = 0`, `derivation_index = 0`.
-   - Air-gapped from all cross-origin bridge queries, public feeds, and profile metadata endpoints.
-2. **Level 1 (Public Persona — Index 1)**:
-   - Default persona for social broadcasting, public Nostr relays, W3C Verifiable Credentials, and external authentication challenges.
-   - Initialized automatically at bootstrap with `profile_id: "primary"`.
-   - Supports Break-Glass emergency rotation: tombstones current primary to Level 2 and advances index to $N = \max(\text{indices}) + 1$.
-3. **Level 2+ (Contextual Burners — Index 2+)**:
-   - Disposable, topic-specific identities for isolating interactions without linking to Level 1 or Level 0.
-   - Can be freely created (`add_profile`) and deleted (`remove_profile`).
-4. **Roles & Businesses (`level >= 3`)**:
-   - Specialized identity profiles for organizations, business entities, and administrative roles.
-   - Bridge signing for dependent, role, and business identities is blocked by `bridge_access_denial_reason` unless authorized.
 
 ---
 
-## 4. Application Architecture & Subsystems
+## 4. UI Navigation, Onboarding & Subsystems
+
+### 4.1 Onboarding & Factory Wipe Lifecycle (`FirstRunGateway.tsx`, `FirstRunSeedGate.tsx`)
+- **`FirstRunGateway.tsx`** renders full-screen whenever `get_vault_status` returns `"Uninitialized"` (fresh install or after **Factory Wipe Vault**):
+  1. **Create Sovereign Identity** → `NeutralAgeGate` (`RFC-004`) → `generate_did` → mandatory write-down seed challenge / acknowledgment ceremony → `start_ready_services`.
+  2. **I Already Have an Identity** (*"Started on iyou_mobile, or restoring an encrypted `.iyoubackup` or Master Seed"*):
+     - **Restore `.iyoubackup` Archive (Recommended from Mobile)** (`restore_vault_backup`)
+     - **Enter Master Seed (64-char Hex or Base58)** (`bootstrap_from_seed`)
+     - **Import Dependent / Graduated Leaf Bundle** (`import_graduated_dependent` — standalone import-not-rederive bootstrap preserving exact `did:key` + Nostr pubkey on an independent root seed)
+- **`FirstRunSeedGate.tsx`** gates legacy vaults that exist on disk (`Ready`) without `seed_backup_confirmed`.
+- **`SimpleModeContext.tsx`** synchronizes accessible plain-language labels (`Simple` vs. `Tech`) alongside dual theme parity (`Obsidian Slate` / `Daylight Workstation`) across the entire cockpit.
+
+### 4.2 Primary Navigation Cockpit (`App.tsx`)
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -106,47 +111,37 @@ Identity keys are derived deterministically from a single 32-byte cryptographic 
 │ [🛡️ Enclave]     [🔑 Vault & Security]     [🖥️ Node Services]     [🛠️ Dev] │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │                                                                             │
-│  1. 🛡️ Enclave: Project Zero Persona Matrix, Contact Enclave & VCs          │
-│  2. 🔑 Vault & Security: Seed Reveal, .iyoubackup, App Lock & Updates       │
-│  3. 🖥️ Node Services: Services & Sync, Media & Audit, Invites & Admin       │
-│  4. 🛠️ Developer Tools (Dev Mode): Raw Signer & Local XMPP Harness (:5222)  │
+│  1. 🛡️ Enclave: Persona Matrix (L0–L4), Contact Enclave & Credentials (VCs) │
+│  2. 🔑 Vault & Security (Vault & Recovery): Pairing, Dependents, Lock,      │
+│     Seed Reveal, .iyoubackup, Updates, Factory Wipe & Rollback              │
+│  3. 🖥️ Node Services: Services & Sync (TLS CA/OTA + Mirror), Media & Audit, │
+│     Invites & Admin                                                         │
+│  4. 🛠️ Developer Tools (Dev Mode Gate): Raw Signer & Local XMPP (:5222)    │
 │                                                                             │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-> **Note on Messaging Architecture**: User-facing messaging has been consolidated into the standalone `iyou_chat` satellite (`https://chat.iyou.me` or `http://127.0.0.1:8017` in local dev mode). `iyou_home` serves as the local Sovereign Enclave (signing bridge `:9001`, Blossom storage `:9002`, contact petname SSOT, and local XMPP daemon `:5222`). The legacy `PeerChat` UI is preserved under Developer Tools (`Local XMPP Loopback Harness (:5222)`) for raw diagnostics. External launcher buttons (`Open iyou_chat ↗`) in the Services panel and Contact List hand off directly to `iyou_chat`.
+> **Note on Messaging & Credentials Layout**: User-facing messaging is consolidated into the standalone `iyou_chat` satellite (`https://chat.iyou.me`, launched via `Open iyou_chat ↗`); the legacy `PeerChat` UI remains under Developer Tools (`Local XMPP Loopback Harness (:5222)`). W3C Verifiable Credentials (`TrustAssets.tsx`) are integrated inside `🛡️ Enclave` (`ProjectZero.tsx`) and also routable via the internal `"assets"` tab ID.
 
-1. **`🛡️ Enclave` (`ProjectZero.tsx`)**:
-   - Persona Matrix: Single interactive 5-tier strip (L0 Anchor, L1 Public, L2+ Burners, L3 Roles, L4 Businesses) with break-glass rotation and RFC-006 `@handle` / `nip05` parity.
-   - Contact Enclave: 3-tier trust badges (`Inner Circle`, `Trusted Alliance`, `Peer`), alias management, and selective disclosure card issuance/import.
-   - Verified Cards (`TrustAssets.tsx`): W3C Verifiable Credential repository with persona filtering, linked VC presentation support over Port `9001`, and universal `[ + Import Credential ]` modal.
-   - Cross-App Chat Launch: Contact actions hand off directly to `iyou_chat` satellite via `@tauri-apps/plugin-opener`.
-2. **`🔑 Vault & Security` (`KeysManager.tsx`)**:
-   - Master Seed Reveal (typed `REVEAL MY SEED` confirmation, 10s countdown, 30s auto-dismiss).
-   - Encrypted `.iyoubackup` export and restore (HKDF-SHA256 + AES-256-GCM) with full `ledgers/` archive.
-   - Mobile Pairing Station (`PairingModal.tsx` / `DevicePairing.tsx`): QR-based ECDH X25519 sealed seed transit and inline two-step device revocation (no `WKWebView` `window.confirm` dialogs).
-   - **Family & Delegations Enclave (`FamilyEnclave.tsx` & `PodBindingModal.tsx`, RFC-005)**: Custodial child pods, 3-share Shamir escrow distribution, supervisory grants (`kind:9114`), and 2-of-3 seed recovery.
-   - **Enclave Lock & Native Biometrics (`AppLockOverlay.tsx`, `biometrics_macos.m`)**: Native macOS `LocalAuthentication` (`LAContext`) tries `LAPolicyDeviceOwnerAuthenticationWithBiometrics` and automatically fails over to `LAPolicyDeviceOwnerAuthentication` (Touch ID + macOS user-password sheet). `biometric_only` hides the 6-digit PIN form behind a subtle `Use PIN instead` toggle; `biometric_plus_passphrase` enforces sequential 2FA; `passphrase_only` disables biometrics. Includes non-bricking **Master Seed Recovery** (`enclave_unlock_with_seed`).
-   - **Sovereign Updater & Rollback (`UpdateVettingModal.tsx`, `updater.rs`)**: Real `tauri-plugin-updater` checks against GitHub Releases `latest.json` verified with embedded Minisign pubkey (`A4A90C6E8E5ED7EA`), staging `bin/iyou-home.previous` before install and calling `app.restart()`.
-   - **Danger Zone**: Portaled `WIPE VAULT` typed confirmation modal invoking `wipe_and_regenerate_vault` (refuses when locked, wipes vault/contacts/pairing/cache, preserves theme & Simple Mode, bootstraps fresh L0+L1 keys) + One-Click Binary Rollback.
-   - Global Session Revocation Kill-Switch (signs `GLOBAL_SESSION_REVOKE` token dispatched to IdP).
-3. **`🖥️ Node Services` (`ServiceSwitchPanel.tsx`)**:
-   - **3 Consolidated Intent-Based Sub-Views**:
-     1. `⚙️ Services & Sync` (`Services` in Simple Mode): Collapsible Sovereignty HUD (`SovereigntyStatusPanel.tsx`), Sovereign Footprint (`SovereignFootprint.tsx`), daemon switchboard (`:9001`, `:9002`, `:9003`, `:5222`), `Open iyou_chat ↗`, and Sync-to-Home controls.
-     2. `🗄️ Media & Audit` (`Saved Media` in Simple Mode): Blossom local blob browser (`BlossomBrowser.tsx`), plus collapsible `GovernanceAuditor.tsx` (`🔍 Poll & Merkle Snapshot Auditor`) in Tech Mode.
-     3. `📨 Invites & Admin` (`Invites` in Simple Mode): RFC-002 capability tokens and admission ledger (`InviteManager.tsx`), plus collapsible `AdminPanel.tsx` (`🛡️ Satellite Admin & Moderation`) when authorized via `admin_probe` or in Tech Mode.
+1. **`🛡️ Enclave` (`ProjectZero.tsx` + `TrustAssets.tsx`)**:
+   - 5-tier Persona Matrix (`L0`–`L4`), break-glass L1 rotation, RFC-006 `@handle` / `nip05` editing.
+   - Contact Enclave (`MyContactQrModal`, `ScanQrModal` with `jsqr` image decoding, `DisclosureModal` excluding L0) and `TrustAssets` W3C Credential repository.
+2. **`🔑 Vault & Security` (`KeysManager.tsx` — 3-Column Collapsible Pillar Deck)**:
+   - *Pillar 1 (Family & Companion Devices)*: Mobile QR Pairing (`DevicePairing` / `PairingModal`, bidirectional manifest sync + QR), `DependentsManager` (Stage 1/2 creation, leaf-bundle QR/download, inline two-step revocation, disabled under-18 / enabled 18+ portaled `GraduationCeremonyModal`), **Import Leaf Provisioning Bundle** modal, and collapsible `RFC-005` Shamir Edge Child Pods (`FamilyEnclave`).
+   - *Pillar 2 (Enclave Security & Access)*: App Lock, resettable-timeout inactivity auto-lock, Anti-Coercion Unlock Modes (`biometric_only`, `passphrase_only`, `biometric_plus_passphrase`), Rust-authoritative Signing Grace Window (`0 | 15 | 30 | 60m`), hardened Master Seed Reveal, and Global Session Revocation kill-switch.
+   - *Pillar 3 (Redundancy, Storage & Updates)*: `.iyoubackup` export/restore, `tauri-plugin-updater` release vetting (`UpdateVettingModal`) + rollback, and Danger Zone **Factory Wipe Vault** (leaves vault `Uninitialized` and returns immediately to `FirstRunGateway`).
+3. **`🖥️ Node Services` (`ServiceSwitchPanel.tsx` — 3 Consolidated Sub-Views)**:
+   - `⚙️ Services & Sync`: Collapsible `SovereigntyStatusPanel`, `SovereignFootprint`, daemon switchboard (`:9001`, `:9002`, `:9003`, `:5222`), SigBridge TLS Diagnostics Strip (Local Enclave CA trust/revoke, `"tls://status-changed"` live updates, **"↻ Refresh TLS Bundle"** OTA trigger), Sync to Home, and **Own-Author Relay Mirror** (`"mirror://author-synced"` counters + **"↻ Mirror My Relay Posts"**).
+   - `🗄️ Media & Audit`: `BlossomBrowser` + collapsible `GovernanceAuditor`.
+   - `📨 Invites & Admin`: `InviteManager` (`RFC-002`) + collapsible `AdminPanel` (`RFC-003`).
 4. **`🛠️ Developer Tools` (`DeveloperTools.tsx`, Developer Mode Only)**:
-   - Raw Challenge Signer (`SovereignSigner.tsx`): Ad-hoc challenge signing across all active Level 1/2 personas.
-   - Local XMPP Loopback Harness (`:5222`): Collapsible diagnostic harness mounting legacy `PeerChat.tsx` for raw local loopback testing.
-5. **Workstation UX (`App.tsx`, `WhatsNewBanner.tsx`, `ShortcutHelpModal.tsx`)**:
-   - Post-update `"✨ Updated to vX.Y.Z"` dismissible banner keyed on `localStorage["iyou_last_seen_version"]` (silent on greenfield installs).
-   - Global keyboard shortcuts (`Cmd/Ctrl+L` lock, `Cmd/Ctrl+1–3` / `4` tab switching, `?` cheat-sheet modal, `Esc` dismiss), ignored inside editable inputs and while locked.
+   - `SovereignSigner` ad-hoc challenge signer and Local XMPP Loopback Harness (`:5222`).
 
 ---
 
 ## 5. WebSocket Bridge Protocol (`wss://home.iyou.me:9001`)
 
-The Signature Bridge terminates TLS natively with runtime certificate loading from `{app_data}/certs/` **only when an operator has manually provisioned valid, unexpired `production.crt` and `production.key`**; otherwise it uses the opt-in per-device Local Enclave CA (`local_ca.{crt,key}`) to mint in-memory 24-hour ephemeral leaves or falls back to an ephemeral in-memory self-signed authority. **Zero private key material is compiled into the binary (SEC-002).** All PNA pre-flights, HTTP probes, and WebSocket upgrades strictly validate both the `Host` header (`home.iyou.me:9001`, `127.0.0.1:9001`, `localhost:9001`, `[::1]:9001` — DNS rebinding defense) and the `Origin` allowlist (`https://iyou.me`, `https://*.iyou.me`, `tauri://localhost`, `https://tauri.localhost`, plus optional `custom_origin`; plaintext `http://localhost:*` / `127.0.0.1:*` / `[::1]:*` are gated to debug builds or explicit `allow_localhost_dev_origins` opt-in), reflecting only the validated `Origin` with `Vary: Origin`, narrowed `Access-Control-Allow-Headers`, and `Access-Control-Allow-Private-Network: true` (SEC-006). Sibling loopback daemons (`:5222`, `:9002`, `:9003`) enforce matching `Host` and `Origin` checks, and Blossom `PUT`/`DELETE` require signed NIP-98 / BUD-01 Nostr authorization.
+The Signature Bridge terminates TLS via `LiveTlsState` (runtime `production.{crt,key}`, opt-in per-device Local Enclave CA `local_ca.{crt,key}` with 24h in-memory leaf rotation, or zero-disk `rcgen` fallback — **zero bundled private keys, SEC-002**). All PNA pre-flights, HTTP probes, and WebSocket upgrades enforce `Host` validation (`home.iyou.me:9001`, `127.0.0.1:9001`, `localhost:9001`, `[::1]:9001`) and the strict `*.iyou.me` `Origin` allowlist (plaintext `http://localhost:*` gated behind debug or `allow_localhost_dev_origins`), narrowed `Access-Control-Allow-Headers`, `Vary: Origin`, and `5s` TLS handshake timeout (`SEC-006`).
 
 ### 5.1 Inbound Frame Dispatch Matrix
 
@@ -155,201 +150,162 @@ The Signature Bridge terminates TLS natively with runtime certificate loading fr
 | `ping` | Keepalive | Responds with `{"type":"pong"}`. |
 | `get_profile` | All Satellites | Returns secret-free `PublicProfileProjection` (`did`, `nostr_pubkey_hex`, `handle`, `avatar_url`, etc.). Never exposes Level 0 Anchor. |
 | `list_profiles` / `LIST_PERSONAS` | Satellite Selector | Returns `personas_list` array of bridge-exposable personas (`level >= 1`, non-anchor). |
-| `set_active_profile` / `switch_persona` | Satellite Re-anchoring | Switches active persona in vault, emits `profile://changed`, and broadcasts `profile_sync` to all open satellite tabs (RFC-006 §9). |
-| `SET_PROFILE_METADATA` | Satellite Profile Claim | Validates handle regex, computes `nip05`, persists atomically to `vault.json`, emits `profile_sync` echo + broadcast. Fails closed with `ERR_AIR_GAP_VIOLATION` if targeting Level 0. |
-| `RESOLVE_PEER_ALIASES` | Contact Enclave Lens | Reads `contacts.json` (max 256 keys). Returns minimal `{ matches: {...}, unknown: [...] }` without touching root keys. |
-| `sign` / `sign_raw` | OIDC / Auth | Prompts user via `WsSignPopup.tsx`, signs challenge with Ed25519, returns Verifiable Presentation. |
-| `sign_event` | Nostr NIP-01 | Prompts user, signs with secp256k1 Schnorr (`sign_raw` over SHA-256 prehash), returns signed Nostr event. |
-| `sign_credential` | W3C VCs | Prompts user, signs credential subject, returns signed Verifiable Credential. |
-| `POLY_CREDENTIAL_REQUEST` | iyou_poly | Selects matching credential, orders by fidelity/expiration, acquires `PopupGuard`, prompts user, returns VP. |
-| `OMNI_SIGN_REQUEST` (`POLY_V2`) | iyou_poly Headless | Validates schema, signs ballot with Ed25519 without popup, returns Kind 1112 envelope. |
-| `SYNC_TO_HOME_REQUEST` | Satellite Mirroring | Ingests batch Nostr events into local SQLite (`:9003`), mirrors Blossom media blobs into local storage (`:9002`), updates sync high-water mark. |
-| `ENCLAVE_ATTESTATION_REQUEST` | SEC-006 Enclave Identity Pinning | Returns `BRIDGE_HELLO` (`nonce`, `enclave_did`, `cert_spki_sha256`, `issued_at`, Ed25519 `sig` when unlocked; unsigned status metadata when locked) to defeat local port-squatting. |
-| `ENCLAVE_DIAGNOSTIC_QUERY` | Enclave Diagnostic Probes | Evaluates local daemon statuses, key custody readiness, gossip mesh count, and backup freshness without leaking private keys. |
+| `set_active_profile` / `switch_persona` | Satellite Re-anchoring | Enclave-lock gated (`ERR_ENCLAVE_LOCKED`); switches active persona in vault, emits `profile://changed`, and broadcasts `profile_sync` to all open satellite tabs (RFC-006 §9). |
+| `SET_PROFILE_METADATA` | Satellite Profile Claim | Validates handle regex, derives `nip05`, persists atomically to `vault.json`, emits `profile_sync` echo + broadcast. Fails closed with `ERR_AIR_GAP_VIOLATION` on Level 0. |
+| `SIGN_HANDLE_CLAIM` | RFC-006 Handle Proof | Signs `iyou-handle-claim/v1:<did>:<handle>:<nip05>` via grace policy or explicit `WsSignPopup`; rejects Level 0 (`ERR_AIR_GAP_VIOLATION`). |
+| `RESOLVE_PEER_ALIASES` | Contact Enclave Lens | Reads `contacts.json` (max 256 keys). Returns `{ matches: {...}, unknown: [...] }` without touching root keys. |
+| `OFFLINE_CHALLENGE_VERIFY` | SEC-004 Offline Auth | Signs time-bounded (`<= 300s`) VP under grace policy or `WsSignPopup`; returns `OFFLINE_CHALLENGE_RESPONSE` (`verifiablePresentation` + backward-compatible `vp`). |
+| `sign` / `sign_raw` | OIDC / Auth | Evaluates Rust `GraceSession` policy; auto-signs routine `https://*.iyou.me` requests or queues `WsSignPopup` (sending `signing_pending`) and returns VP. |
+| `sign_event` | Nostr NIP-01 | Evaluates Rust `GraceSession` policy (routine kinds `1`/`7` eligible; sensitive kinds `{0,1112,1604,1605,9113,9114,24133,30023}` always prompt), signs via `sign_raw`, strictly rejects Level 0. |
+| `sign_credential` | W3C VCs | Always requires explicit `WsSignPopup` confirmation (sends `signing_pending`), signs VC with Ed25519. |
+| `POLY_CREDENTIAL_REQUEST` | `iyou_poly` | Always requires explicit `WsSignPopup` confirmation (`PopupGuard`, sends `signing_pending`), returns selected VP. |
+| `OMNI_SIGN_REQUEST` (`POLY_V2`) | `iyou_poly` Governance | Always requires explicit `WsSignPopup` confirmation regardless of grace window (sends `signing_pending`), signs Kind 1112 governance ballot with Ed25519. |
+| `DERIVE_EPHEMERAL_BURNER` | Burner Provisioning | Enclave-lock gated; derives and persists a new Level 2 burner persona and returns its public projection. |
+| `SYNC_TO_HOME_REQUEST` | Satellite Mirroring | Ingests batch Nostr events into local SQLite (`:9003`), mirrors Blossom media blobs (`:9002`), updates sync high-water mark. |
+| `ENCLAVE_ATTESTATION_REQUEST` | SEC-006 Identity Pinning | Returns `BRIDGE_HELLO` (`nonce`, `enclave_did`, `cert_spki_sha256`, `locked`, `issued_at`, L1 Ed25519 `sig` over `"{nonce}\0{enclave_did}\0{cert_spki_sha256}\0{issued_at}"` when unlocked; `locked: true, enclave_did: null, sig: null` when locked). |
+| `ENCLAVE_DIAGNOSTIC_QUERY` | Diagnostic Probes | Evaluates daemon health, key custody, gossip mesh, and backup freshness without leaking private keys. |
 
-### 5.2 Outbound Multi-Client Fan-Out (`profile_sync`)
-
-When profile metadata updates or the active persona changes, `broadcast_profile_sync` iterates every connection in `WsState.broadcast_clients` and dispatches the canonical `profile_sync` envelope, pruning disconnected clients.
+### 5.2 Outbound Push Frames (`WsState`)
+- `profile_sync`: Fan-out to every client in `WsState.broadcast_clients` when active persona or profile metadata changes.
+- `enclave_lock_state`: Fan-out `{ type: "enclave_lock_state", locked, grace_active, grace_remaining_secs }` on every lock/unlock/grace state transition (`SEC-005`).
+- `signing_pending`: Targeted delivery `{ type: "signing_pending", req_id, requires_approval: true, action, reason }` exclusively to the requesting `conn_id` whenever a request is queued for manual `WsSignPopup` review (`SEC-005`).
 
 ---
 
 ## 6. Complete Tauri IPC Command Reference
 
-All commands below are registered in `tauri::generate_handler!` (`src-tauri/src/lib.rs`).
+All commands below match `tauri::generate_handler!` in `src-tauri/src/lib.rs`.
 
-### Vault Lifecycle & Onboarding (RFC-001)
-- `get_vault_status`: Read-only query returning `"Uninitialized" | "Ready" | "Corrupt"`. Never causes file creation.
-- `generate_did`: Bootstraps dual identities (Level 0 Anchor + Level 1 Primary) from a fresh root seed.
-- `import_did`: Imports an existing identity from base58 seed.
-- `bootstrap_from_seed`: Re-derives L0+L1 deterministically from a 32-byte hex/0x-hex/base58 seed string; refuses if vault exists.
-- `start_ready_services`: Ready-gated single entry point; spawns SigBridge and enabled auto-start daemons.
-- `set_seed_backup_confirmed`: Records user completion of the cold seed backup ceremony.
-- `reveal_master_seed`: Returns master hex root seed for high-assurance display (typed confirmation).
-- `create_vault_backup`: Exports password-encrypted `.iyoubackup` archive byte vector (includes `ledgers/`).
-- `restore_vault_backup`: Restores vault, contacts, preferences, and ledgers from encrypted archive bytes.
+### Vault Lifecycle, Onboarding & Backup (`RFC-001`)
+- `get_vault_status`: Read-only query returning `"Uninitialized" | "Ready" | "Corrupt"`. Never creates files.
+- `generate_did`: Bootstraps dual identities (Level 0 Anchor + Level 1 Primary) from a fresh 32-byte root seed.
+- `import_did`: Imports an existing identity from a 32-byte base58 seed.
+- `bootstrap_from_seed`: Re-derives L0+L1 deterministically from a 64-char hex / `0x`-hex / base58 seed; refuses to overwrite an existing vault.
+- `start_ready_services`: Ready-gated bootstrap spawning SigBridge (`:9001`), auto-start daemons, `PairingMesh`, and `AuthorMirror`.
+- `set_seed_backup_confirmed`: Records completion of the cold seed backup ceremony.
+- `reveal_master_seed`: Returns master hex root seed for high-assurance display (enclave-lock gated).
+- `create_vault_backup`: Exports password-encrypted `.iyoubackup` archive bytes (vault, contacts, pairing, preferences, and `ledgers/`).
+- `restore_vault_backup`: Restores vault, contacts, pairing, preferences, and `ledgers/` from encrypted archive bytes.
+- `wipe_and_regenerate_vault`: Fail-closed factory wipe (requires unlocked enclave); zeroizes memory, removes `vault.json`, `contacts.json`, `paired_devices.json`, `pairing.json`, `persona_cache.json`, stops `AuthorMirror`, resets lock/onboarding flags while preserving theme & Simple Mode, emits `vault://wiped` + `profile://changed` (`null`), and leaves `VaultStatus::Uninitialized` so `App.tsx` routes immediately to `FirstRunGateway`.
+- `record_backup_timestamp`: Updates `last_backup_at` timestamp in preferences.
 
-### Persona & Identity Derivations
+### Persona & Identity Derivations (`RFC-006`)
 - `get_active_did`: Returns active DID string (defaults to Level 1 Primary).
 - `get_active_profile`: Returns active `Profile` object.
-- `list_profiles`: Lists all personas with tier level, derivation index, and metadata.
-- `add_profile`: Derives new Level 2+ burner persona at next unused index.
+- `list_profiles`: Lists all personas with tier level, derivation index, and RFC-006 metadata.
+- `add_profile`: Derives a new Level 2+ burner persona at next unused index.
+- `create_ephemeral_burner_cmd`: Creates a contextual Level 2 ephemeral burner persona.
 - `set_active_profile`: Sets active profile, persists to `preferences.json`, and fans out `profile_sync`.
 - `activate_persona`: Activates a persona profile by `profile_id`.
-- `remove_profile`: Deletes burner persona (structurally blocked on Level 0 / Anchor).
-- `rotate_primary_persona`: Breaks glass, tombstones current Primary to Level 2, and derives new Primary at $N = \max(\text{indices}) + 1$.
-- `sign_auth_challenge`: Signs authentication challenge string using active persona.
+- `remove_profile`: Deletes a Level 2+ burner persona (structurally blocked on Level 0 Anchor).
+- `rotate_primary_persona`: Break-glass rotation tombstoning current Primary to Level 2 and deriving a new Primary at `max(indices) + 1`.
+- `set_profile_metadata`: Scoped write to public profile metadata (`handle`, `display_name`, `avatar_url`, `banner_url`, `bio`); derives `nip05`, fails closed on Level 0 (`ERR_AIR_GAP_VIOLATION`), and fans out `profile_sync`.
+- `reconcile_profile_handles`: Pull-reconciles non-L0 persona `@handle` / `nip05` records against `iyou_link`.
+- `sign_handle_claim`: Signs an Ed25519 `iyou-handle-claim/v1` proof for a non-L0 persona.
+- `sign_auth_challenge`: Signs an OIDC/VP authentication challenge with the active persona.
 - `get_public_did_document`: Resolves public W3C DID document JSON.
-- `list_roles`: Lists specialized role profiles (`level >= 3`).
-- `create_role_profile`: Creates a role-specific identity profile.
-- `list_businesses`: Lists business identity profiles.
-- `create_business_profile`: Creates a business identity profile.
+- `list_roles` / `create_role_profile`: Lists and derives Level 3 accredited role profiles (`vault.roles`).
+- `list_businesses` / `create_business_profile`: Lists and derives Level 4 commerce profiles (`vault.businesses`).
 
-### Compliance & Neutral Age Gate (RFC-004)
-- `classify_age`: Computes three-tier bracket (`child`, `teen`, `adult`) with 1st-of-birth-month math; sets teen protective defaults.
-- `get_age_tier`: Returns sealed `Option<AgeTier>` from `preferences.json`.
-- `record_disclaimer_audit`: Appends sealed audit entry to `disclaimer_audit.json` with enclave-stamped IDs.
+### Compliance & Neutral Age Gate (`RFC-004`)
+- `classify_age`: Computes sealed `AgeTier` (`child`, `teen`, `adult`) from birth month/year; enables Teen protective defaults.
+- `get_age_tier`: Reads sealed `Option<AgeTier>` from `preferences.json`.
+- `record_disclaimer_audit`: Appends enclave-sealed legal disclaimer entry to `disclaimer_audit.json`.
 
-### Invites & Capability Tokens (RFC-002)
-- `create_invite_token`: Mints an L1-signed `InviteCapabilityToken` (Admin unlimited / Member quota-capped).
-- `list_invites`: Lists all invite records from `invites.db` with computed status pills.
-- `revoke_invite`: Tombstones invite nonce and prunes graph edge in `invites.db`.
-- `validate_invite_token`: Admission-gate preview checking schema, expiry, signature, revocation, budget, and replay.
-- `get_issuer_status`: Returns caller's role (`Admin`, `Member`, `Guest`), quota allowance, vetting attributes, and `is_genesis` standing.
+### Invites & Capability Tokens (`RFC-002`)
+- `create_invite_token`: Mints an L1-signed `InviteCapabilityToken` (Admin/Genesis uncapped; Member quota-capped).
+- `list_invites`: Lists invite records from `invites.db` with computed status pills.
+- `revoke_invite`: Tombstones invite nonce and refunds quota slot when `uses_count == 0`.
+- `validate_invite_token`: Evaluates schema → expiry → signature → revocation → budget → replay.
+- `get_issuer_status`: Returns caller role, quota ceiling (`None` when uncapped), vetting threshold, and `is_genesis`.
 - `set_issuer_role`: Admin role assignment in `invites.db`.
-- `set_vetting_threshold`: Persists the operator-tunable mutual-contact requirement (`invite_min_contacts`, clamped to 1–50) in `preferences.json`.
-- `render_invite_qr`: Validates the token JSON, then returns the scannable airlock deep link (`https://iyou.me/airlock/?invite=<base64url>`) plus a PNG QR data URL encoding that same link. The link is built in Rust so the copyable link and the scanned QR cannot drift; an absolute HTTPS payload is what makes phone cameras open a browser instead of mis-parsing the QR as an SMS number.
+- `set_vetting_threshold`: Updates clamped `invite_min_contacts` (1–50) in `preferences.json`.
+- `render_invite_qr`: Builds canonical `https://iyou.me/airlock/?invite=<base64url>` link + PNG QR data URL.
 
-### Operator Moderation & Admin (RFC-003)
-- `admin_probe`: Verifies operator admin status for a satellite.
-- `admin_list_members`: Member directory projected from the RFC-002 invite graph.
-- `admin_list_bans`: Lists active (non-expired, non-soft-deleted) ban records from `moderation.db`.
-- `admin_list_actions`: Returns append-only `moderation_actions` audit trail.
-- `admin_sever`: Severs live satellite WebSocket connections for a target DID.
-- `admin_ban`: Executes immutable ban, severs connections, broadcasts kind:1604, and optionally prunes branches.
-- `admin_unban`: Soft-deletes ban record with audit trail entry.
-- `admin_purge`: Purges T1/T2 events, deletes Blossom blobs, and broadcasts signed kind:1605 tombstones.
+### Operator Moderation & Admin (`RFC-003`)
+- `admin_probe`: Verifies operator admin authorization for a satellite.
+- `admin_list_members` / `admin_list_bans` / `admin_list_actions`: Projects invite-graph members, active bans, and append-only audit logs from `moderation.db`.
+- `admin_sever` / `admin_ban` / `admin_unban` / `admin_purge`: Live WebSocket severing, immutable bans (`kind: 1604`), soft unban, and T1/T2/T3 tombstone purges (`kind: 1605`).
 
-### Family, Custodial Pods & Sovereign Graduation (RFC-005)
-- `bind_child_pod`: Registers child DID, device ID, and public keys in the parent vault.
-- `generate_pod_escrow_shares`: Mints child root seed in-enclave, splits into 3 Shamir shares, persists share x=1, zeroizes seed.
-- `create_supervisory_grant`: Issues expiring supervisory capability `kind:9114` signed with parent L1 key.
-- `revoke_supervisory_grant`: Revokes active supervisory grants for a pod.
-- `list_child_pods`: Lists registered child pods from vault.
-- `emancipate_child_pod`: Initiates or advances two-stage child emancipation.
-- `verify_and_reconstruct_escrow`: 2-of-3 threshold reconstruction over GF(2⁸) to recover seed.
-- `generate_transit_keypair`: Generates ephemeral X25519 transit keypair for graduation handshake.
-- `process_graduation_ingest`: Ingests encrypted child seed during sovereign graduation ceremony.
-- `activate_sovereign_identity`: Completes graduation and activates sovereign identity vault.
-- `create_dependent_profile`: Creates a dependent persona profile in the vault.
-- `export_dependent_leaf_bundle`: Exports dependent key bundle for device provisioning.
-- `graduate_dependent_to_sovereign`: Promotes dependent identity to sovereign status.
-
-### Profile Metadata & Cross-Satellite Sync (RFC-006)
-- `set_profile_metadata`: Scoped write to public profile metadata; fails closed on Level 0 (`ERR_AIR_GAP_VIOLATION`); broadcasts `profile_sync`.
+### Family, Custodial Pods & Dependent Stage 3 Graduation (`RFC-005` & `OMNI-DEP-GRAD-SPEC-V1`)
+- `bind_child_pod` / `list_child_pods` / `emancipate_child_pod`: Registers, lists, and emancipates RFC-005 edge child pods.
+- `generate_pod_escrow_shares` / `verify_and_reconstruct_escrow`: 2-of-3 GF(2⁸) Shamir share generation and threshold recovery.
+- `create_supervisory_grant` / `revoke_supervisory_grant`: Issues and revokes `kind: 9114` supervisory capability grants.
+- `generate_transit_keypair` / `process_graduation_ingest` / `activate_sovereign_identity`: Ephemeral X25519 graduation transit handshake.
+- `create_dependent_profile` / `list_dependents`: Derives monotonic `DependentProfile` records under `m/iyou/dependent/<index>` with `AgeBracketCredential`.
+- `export_dependent_leaf_bundle` / `get_dependent_provisioning_bundle`: Exports leaf-only `DependentProvisioningBundle` (fails closed on revoked dependents; asserts zero parent root seed/key leakage).
+- `revoke_dependent_profile`: Enclave-lock gated; sets `revoked = true` and blocks subsequent export/graduation (fails closed on Stage 3 graduated identities).
+- `graduate_dependent_to_sovereign`: Enclave-lock gated; validates 18+ majority, advances `custody_stage = 3` + `graduated_at`, signs `SovereignGraduationCredential`, emits `profile://changed`, and returns leaf-only Stage 3 bundle.
+- `import_graduated_dependent`: Standalone child Import-Not-Rederive bootstrap; verifies Ed25519 + secp256k1 leaf keys byte-for-byte (`Zeroizing`), generates an independent `OsRng` root seed + L0 Anchor, installs leaf keys onto `"primary"` (`imported_seed_b58` / `imported_nostr_sk_hex`), saves `vault.json` + `persona_cache.json`, hydrates `ServiceState`, and emits `vault://initialized` + `profile://changed`.
 
 ### Contact Enclave & Selective Disclosure
-- `list_contacts`: Loads all contacts from `contacts.json`.
-- `upsert_contact`: Inserts or updates contact by `peer_id`, deduplicating aliases.
-- `delete_contact`: Removes contact from `contacts.json`.
-- `generate_disclosure_card`: Generates and signs a Verifiable Disclosure Card.
-- `import_disclosure_card`: Verifies signature and imports peer disclosure card.
+- `list_contacts` / `upsert_contact` / `delete_contact`: Manages `contacts.json` petnames and trust tiers.
+- `bootstrap_sponsor_contact`: Idempotently seeds sponsor contact from invite admission.
+- `generate_disclosure_card` / `import_disclosure_card`: Signs and imports selective disclosure cards (L0 excluded).
 - `resolve_peer_aliases`: Resolves alias metadata for up to 256 pubkeys.
+- `revoke_contact_attestation`: Enclave-lock gated; revokes contact attestation and broadcasts `kind: 9113`.
 
-### Sovereign Custody (WebAuthn PRF)
-- `derive_prf_identity`: Derives deterministic public identity parameters from WebAuthn PRF output.
-
-### Mobile Pairing
-- `pair_begin`: Initiates QR pairing session, generates ephemeral X25519 keypair, returns `iyouhome://pair` deep link.
-- `pair_seal_seed_for_device`: Encrypts master root seed for mobile device using HKDF `iyou-home/pair/v1` and AES-256-GCM.
-- `pair_confirm`: Finalizes device registration and records paired device in `pairing.json`.
-- `pair_list_devices`: Returns all active paired mobile devices.
-- `pair_revoke_device`: Revokes paired mobile device by `device_id`.
+### Mobile Pairing & Bidirectional Sync (`pairing.rs`, `pairing_transport.rs`)
+- `pair_begin` / `pair_cancel` / `pair_process_offline_response`: Starts/cancels X25519 pairing (`iyouhome://pair`) and parses offline mobile responses.
+- `pair_seal_seed_for_device` / `pair_reauthorize_device` / `pair_confirm`: Seals `PairingManifestV2` (`HKDF-SHA256` `iyou-home/pair/v1` + `AES-256-GCM`) and registers companions in `pairing.json`.
+- `pair_list_devices` / `pair_revoke_device` / `pair_remove_device`: Lists, revokes, and removes paired companions.
+- `pair_import_mobile_delta` / `pair_import_mobile_delta_uri`: Unified dual-path (`Path R` / `Path S`) ingestion of `PendingSyncItem` deltas with L2 `derivation_index` collision reallocation (`max + 1`).
+- `pair_publish_manifest_sync`: Publishes encrypted addressable `kind: 30078` manifests (`d = iyou-home-manifest-sync:<l1_did>` canonical target first, plus legacy device DIDs).
+- `pair_export_manifest_sync_qr`: Seals offline `iyouhome://manifest-sync` QR code for a registered `device_did`, `"l1"`, `"canonical"`, or `l1_did`.
 
 ### Messaging & OMEMO
-- `get_chat_session_credentials`: Resolves XMPP credentials for local Prosody connection (`:5222`).
-- `omemo_publish_bundle`: Signs and publishes identity key, signed prekey, and OTPK bundle to `omemo_store.json`.
-- `omemo_fetch_peer_bundle`: Fetches OMEMO device bundle for a peer JID.
-- `omemo_list_devices`: Lists registered OMEMO devices for a peer JID.
+- `get_chat_session_credentials`: Resolves local XMPP `:5222` credentials bound to Level 1 persona.
+- `omemo_publish_bundle` / `omemo_fetch_peer_bundle` / `omemo_list_devices`: Manages OMEMO Double Ratchet bundles in `omemo_store.json`.
 
 ### Credentials & Governance
-- `import_verifiable_credential`: Validates W3C structural properties and saves credential to vault.
-- `save_credential`: Validates and saves VC into persona credentials.
-- `store_credential`: Stores a raw verifiable credential in the vault.
-- `get_credentials`: Returns stored credentials for a persona.
-- `delete_credential`: Deletes credential by `vc_id`.
-- `sync_vote_records`: Ingests poll vote records to `poll_ledger.json`.
-- `get_vote_history`: Returns local poll voting audit trail.
-- `calculate_vote_merkle_root`: Computes SHA-256 Merkle root over ballot records.
-- `sync_poll_ledger`: Offline timeline validation and Merkle checkpoint.
+- `save_credential` / `import_verifiable_credential` / `store_credential` / `get_credentials` / `delete_credential`: W3C VC storage and structural validation.
+- `link_credential_to_profile_cmd` / `unlink_credential_from_profile_cmd` / `get_profile_credentials_cmd`: Links/unlinks stored VCs to L1/L2+ personas for Port `9001` presentations.
+- `sync_vote_records` / `get_vote_history` / `calculate_vote_merkle_root` / `sync_poll_ledger`: Governance ballot ledger (`poll_ledger.json`) and second-preimage-resistant SHA-256 Merkle verification.
 
-### Services, Sync & Media
-- `get_service_statuses`: Returns live running/stopped/starting status of all daemons.
-- `toggle_service`: Starts or stops a specific background daemon.
-- `get_auto_start_settings`: Returns map of daemon auto-start preferences.
-- `set_auto_start`: Persists auto-start preference for a daemon.
-- `get_sync_status`: Returns last synced timestamp and mirrored note/blob counts.
-- `trigger_manual_sync`: Manually executes local mirroring sync pipeline.
-- `list_local_blobs`: Lists stored Blossom blobs with hashes, MIME types, and sizes.
-- `delete_local_blob`: Deletes local Blossom media blob by SHA-256 hash.
-- `get_local_blobs_count`: Returns total stored blob count.
+### Services, Own-Author Mirror, Relays & Media
+- `get_service_statuses` / `toggle_service` / `get_auto_start_settings` / `set_auto_start`: Daemon lifecycle switchboard.
+- `get_sync_status` / `trigger_manual_sync`: Local note/blob sync telemetry and manual Sync-to-Home trigger.
+- `sync_own_author_events_now`: Enclave-lock gated one-shot `REQ` → `EOSE` own-author mirror catch-up (`L1`/`L2+` only, BIP-340 verified, SQLite `:9003` + SHA-256 Blossom `:9002` mirroring).
+- `list_local_blobs` / `delete_local_blob` / `get_local_blobs_count`: Local Blossom `:9002` blob management.
+- `dispatch_nostr_event`: Dual-broadcasts Kind `1`, `1063`, or `30023` events to local `:9003` and remote mesh.
+- `get_ecosystem_footprint` / `get_enclave_diagnostics`: Aggregates cross-satellite counts and Sovereignty HUD checks.
+- `get_relay_mesh` / `add_mesh_relay` / `remove_mesh_relay` / `reset_mesh_relays`: Manages public Nostr gossip relay mesh.
 
-### Mesh Relays & Nostr Dispatch
-- `dispatch_nostr_event`: Dispatches Kind 1, 1063, or 30023 events to local relay and remote mesh.
-- `get_ecosystem_footprint`: Aggregates notes, blobs, credentials, contacts, and poll audit counts.
-- `get_enclave_diagnostics`: Returns full Sovereignty HUD diagnostic matrix.
-- `record_backup_timestamp`: Updates `last_backup_at` preference timestamp.
-- `get_relay_mesh`: Returns configured public Nostr relays for the gossip mesh.
-- `add_mesh_relay`: Adds a new public relay URL to the mesh.
-- `remove_mesh_relay`: Removes a relay URL from the mesh.
-- `reset_mesh_relays`: Restores default relay mesh list.
+### TLS PKI, Local Root CA & OTA Refresh (`SEC-002`)
+- `certs::get_tls_status`: Returns `TlsStatus` (`cert_mode`, `expires_at`, `expires_at_unix`, `is_expired`, `spki_sha256`, `warning`).
+- `certs::provision_local_ca`: Enclave-lock gated; generates per-device Local Root CA (`local_ca.{crt,key}` `0600`), installs OS trust (macOS Keychain / Linux & Windows instructions), and hot-reloads `LiveTlsState`.
+- `certs::revoke_local_ca`: Enclave-lock gated; revokes Local Root CA from OS trust store, deletes files, and hot-reloads `LiveTlsState`.
+- `certs::refresh_tls_cert_bundle`: Fetches, validates (SPKI match, `home.iyou.me` SAN, expiry/monotonicity, Minisign signature against `A4A90C6E8E5ED7EA`), atomically installs `production.{crt,key}`, and hot-reloads `LiveTlsState` (enclave-lock gated when `force == true`).
 
 ### WebSocket Bridge Pipeline
-- `submit_ws_response`: Submits generic WebSocket response to client pipe.
-- `submit_ws_event_response`: Submits signed Nostr event response.
-- `submit_ws_credential_response`: Submits signed credential response.
-- `submit_ws_credential_presentation`: Submits signed presentation response.
-- `register_challenge_pipe`: Registers IPC channel for incoming bridge signing challenges.
+- `register_challenge_pipe`: Registers Tauri channel for `WsSignPopup` signing requests.
+- `submit_ws_response` / `submit_ws_event_response` / `submit_ws_credential_response` / `submit_ws_credential_presentation` / `submit_ws_offline_challenge_response` / `submit_ws_omni_sign_response` / `submit_ws_handle_claim_response`: Routes approved/denied `WsSignPopup` decisions back to the originating `conn_id` + `req_id`.
 
-### Application Preferences & Settings
-- `get_user_preferences`: Reads user preferences from `preferences.json`.
-- `save_user_preferences`: Persists updated user preferences.
-- `revoke_all_sessions`: Builds signed `GLOBAL_SESSION_REVOKE` token and posts to IdP.
-- `show_main_window`: Restores and focuses hidden application window from tray.
-
-### Application Updater & Rollback
-- `get_update_preferences`: Returns update channel and auto-update configuration.
-- `set_update_preferences`: Persists update preferences.
-- `check_for_update_vetting`: Queries `tauri_plugin_updater` (`latest.json` on GitHub Releases, verified against `tauri.conf.json` Minisign pubkey `A4A90C6E8E5ED7EA`), caches pending `Update` in `PendingUpdateState`, and surfaces network/signature errors directly without false up-to-date states.
-- `install_vetted_update`: Stages the active binary to `bin/iyou-home.previous` for rollback, runs `update.download_and_install(...)` with Minisign signature verification, and calls `app.restart()`.
-- `rollback_to_previous_binary`: Reverts to cached previous binary on failure.
-- `has_rollback_binary`: Checks if a rollback binary is present on disk.
-
-### App Lock, Biometrics & Security
-- `enclave_lock` / `enclave_unlock` / `set_enclave_locked`: Locks or authenticates unlock of the enclave respecting `biometric_only`, `passphrase_only`, and `biometric_plus_passphrase` postures.
-- `enclave_unlock_with_seed`: Constant-time 32-byte Master Seed verification recovery unlock (prevents lockout across ad-hoc binary rebuilds or hardware changes).
-- `wipe_and_regenerate_vault`: Fail-closed factory reset (requires unlocked enclave); removes vault, contacts, pairing, and persona cache, resets lock/onboarding flags while preserving theme & Simple Mode, and bootstraps fresh L0+L1 keys.
-- `get_enclave_lock_status` / `get_enclave_status`: Returns live locked posture, lock mode, and signing grace window telemetry.
-- `verify_biometric_auth`: Native macOS `LAContext` (`LAPolicyDeviceOwnerAuthenticationWithBiometrics` with automatic `LAPolicyDeviceOwnerAuthentication` macOS password failover) returning structured error codes (`ERR_BIOMETRIC_CANCELLED`, `ERR_BIOMETRIC_NOT_ENROLLED`, `ERR_BIOMETRIC_UNAVAILABLE`, `ERR_BIOMETRIC_LOCKOUT`).
-- `get_tls_status`: Resolves TLS certificate health and expiration status for Port 9001.
-
-### Utilities & I/O
-- `write_binary_file`: Writes byte vector atomically to a specified destination path.
-- `read_binary_file`: Reads binary file contents from a specified path.
-- `greet`: Diagnostic greeting probe.
+### App Lock, Biometrics, Preferences & Updates (`SEC-005`)
+- `enclave_lock` / `enclave_unlock` / `set_enclave_locked`: Locks or authenticates unlock (Rust invokes native biometrics directly; rejects unauthenticated `set_enclave_locked(false)`), starts/clears `GraceSession`, emits `enclave://status-changed`, and broadcasts `enclave_lock_state`.
+- `enclave_unlock_with_seed`: Constant-time 32-byte Master Seed recovery unlock.
+- `verify_fresh_credentials`: Rust-verified fresh re-authentication gate for high-stakes actions.
+- `biometrics::verify_biometric_auth`: Native macOS `LAContext` verification with automatic OS-password failover (fails closed on non-macOS).
+- `get_enclave_lock_status` / `get_enclave_status`: Live lock posture and `GraceSession` telemetry.
+- `get_user_preferences` / `save_user_preferences`: Persists preferences (requires unlocked enclave; requires fresh credential re-auth on security-sensitive fields).
+- `derive_prf_identity`: Derives deterministic public identity parameters from WebAuthn PRF output.
+- `revoke_all_sessions` / `broadcast_compromise_revocation`: Dispatches signed `GLOBAL_SESSION_REVOKE` and compromise revocation broadcasts.
+- `get_update_preferences` / `set_update_preferences` / `check_for_update_vetting` / `install_vetted_update` / `rollback_to_previous_binary` / `has_rollback_binary`: Minisign-verified `tauri-plugin-updater` lifecycle and one-click rollback.
+- `show_main_window` / `render_qr_code` / `write_binary_file` / `read_binary_file` / `greet`: Window, QR PNG, file I/O, and diagnostic utilities.
 
 ---
 
 ## 7. Verification & Test Commands
 
 ```bash
-# Rust Backend Unit & Integration Tests (190 tests)
+# Rust Backend Unit & Integration Tests (300 tests)
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # Frontend TypeScript Typecheck & Production Build
 npx tsc --noEmit && npm run build
 
-# Vitest Suite (168 unit tests across 19 test files)
-npx vitest run
+# Vitest Suite (341 unit tests across 37 test files)
+npx vitest run --testTimeout=15000
 ```
 
 ---
