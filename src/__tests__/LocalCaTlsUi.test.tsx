@@ -21,13 +21,19 @@ import ServiceSwitchPanel from "../components/ServiceSwitchPanel";
 import type { TlsStatus } from "../lib/types";
 
 const mockInvoke = vi.fn();
+const listenHandlers: Record<string, (event: { payload: unknown }) => void> = {};
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
 }));
 
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn().mockResolvedValue(() => {}),
+  listen: vi.fn((eventName: string, cb: (event: { payload: unknown }) => void) => {
+    listenHandlers[eventName] = cb;
+    return Promise.resolve(() => {
+      delete listenHandlers[eventName];
+    });
+  }),
 }));
 
 function installDefaultMocks(tlsStatus: TlsStatus) {
@@ -111,6 +117,18 @@ function installDefaultMocks(tlsStatus: TlsStatus) {
             spki_sha256: "",
             warning: null,
           },
+        });
+      case "refresh_tls_cert_bundle":
+        return Promise.resolve({
+          is_production_cert: true,
+          domain: "home.iyou.me",
+          cert_path: "/mock/certs/production.crt",
+          cert_mode: "production",
+          expires_at: "2027-03-15T00:00:00+00:00",
+          expires_at_unix: Math.floor(Date.now() / 1000) + 90 * 24 * 3600,
+          is_expired: false,
+          spki_sha256: "f".repeat(64),
+          warning: null,
         });
       default:
         return Promise.resolve(null);
@@ -201,5 +219,73 @@ describe("ServiceSwitchPanel — SEC-002 Local Enclave CA & X.509 Hygiene UI", (
 
     const warningBanner = await screen.findByTestId("tls-warning-banner");
     expect(warningBanner).toHaveTextContent(/production\.crt expired/i);
+  });
+
+  it("updates TLS status immediately on live tls://status-changed events", async () => {
+    installDefaultMocks({
+      is_production_cert: true,
+      domain: "home.iyou.me",
+      cert_path: "/mock/certs/production.crt",
+      cert_mode: "production",
+      expires_at: "2026-12-20T00:00:00+00:00",
+      expires_at_unix: Math.floor(Date.now() / 1000) + 5 * 24 * 3600,
+      is_expired: false,
+      spki_sha256: "1111222233334444".repeat(4),
+      warning: null,
+    });
+
+    render(<ServiceSwitchPanel />);
+
+    expect(await screen.findByTestId("tls-spki-sha256")).toHaveTextContent("1111222233334444");
+    expect(listenHandlers["tls://status-changed"]).toBeDefined();
+
+    await act(async () => {
+      listenHandlers["tls://status-changed"]({
+        payload: {
+          is_production_cert: true,
+          domain: "home.iyou.me",
+          cert_path: "/mock/certs/production.crt",
+          cert_mode: "production",
+          expires_at: "2027-03-15T00:00:00+00:00",
+          expires_at_unix: Math.floor(Date.now() / 1000) + 90 * 24 * 3600,
+          is_expired: false,
+          spki_sha256: "9999888877776666".repeat(4),
+          warning: null,
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("tls-spki-sha256")).toHaveTextContent("9999888877776666");
+    });
+  });
+
+  it("renders Refresh TLS Bundle button for production TLS and invokes refresh_tls_cert_bundle({ force: true })", async () => {
+    installDefaultMocks({
+      is_production_cert: true,
+      domain: "home.iyou.me",
+      cert_path: "/mock/certs/production.crt",
+      cert_mode: "production",
+      expires_at: "2026-12-20T00:00:00+00:00",
+      expires_at_unix: Math.floor(Date.now() / 1000) + 10 * 24 * 3600,
+      is_expired: false,
+      spki_sha256: "aaaa1111bbbb2222".repeat(4),
+      warning: null,
+    });
+
+    render(<ServiceSwitchPanel />);
+
+    const refreshBtn = await screen.findByTestId("refresh-tls-bundle-btn");
+    expect(refreshBtn).toHaveTextContent(/Refresh TLS Bundle/i);
+
+    await act(async () => {
+      fireEvent.click(refreshBtn);
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("refresh_tls_cert_bundle", { force: true });
+      expect(screen.getByTestId("tls-spki-sha256")).toHaveTextContent("ffffffffffffffff");
+      expect(screen.getByTestId("local-ca-feedback")).toHaveTextContent(/hot-reloaded live/i);
+    });
   });
 });

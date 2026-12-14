@@ -23,8 +23,6 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::handshake::server::{
     ErrorResponse as WsErrorResponse, Request as WsRequest, Response as WsResponse,
@@ -35,7 +33,7 @@ use tokio_tungstenite::tungstenite::Message;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 
-use crate::certs::{resolve_tls_assets, ReadBuffered};
+use crate::certs::{LiveTlsState, ReadBuffered};
 
 use crate::WsState;
 
@@ -2349,27 +2347,14 @@ async fn listen_on_port(
             return;
         }
     };
-    let (certs, key) = match resolve_tls_assets(&cert_dir) {
-        Ok(assets) => assets,
-        Err(e) => {
-            eprintln!("Signature Bridge TLS failure (fail-closed, NOT started): {}", e);
-            return;
-        }
-    };
-
-    let config = match ServerConfig::builder_with_provider(Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())
-        .and_then(|b| b.with_no_client_auth().with_single_cert(certs, key).map_err(|e| e.to_string()))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Signature Bridge TLS config rejected (fail-closed): {}", e);
-            return;
-        }
-    };
-
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let live_tls = app
+        .try_state::<LiveTlsState>()
+        .map(|s| s.inner().clone())
+        .unwrap_or_default();
+    if let Err(e) = live_tls.get_or_init(&cert_dir) {
+        eprintln!("Signature Bridge TLS failure (fail-closed, NOT started): {}", e);
+        return;
+    }
 
     let (listener_v4, listener_v6) = match bind_dual_loopback(port) {
         Ok((v4, Some(v6))) => {
@@ -2401,7 +2386,10 @@ async fn listen_on_port(
                 match result {
                     Ok((stream, peer)) => {
                         println!("TCP Connection received from: {:?}", peer);
-                        let acceptor = acceptor.clone();
+                        let Some(acceptor) = live_tls.current() else {
+                            eprintln!("Signature Bridge live TLS acceptor unavailable; dropping {:?}", peer);
+                            continue;
+                        };
                         let app_handle = app.clone();
                         tokio::spawn(async move {
                             match tokio::time::timeout(

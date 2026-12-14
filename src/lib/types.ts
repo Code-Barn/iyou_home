@@ -208,6 +208,8 @@ export interface UserPreferences {
   simple_mode?: boolean;
   /** Visual appearance theme: "obsidian" (default) or "daylight" light. */
   appearance?: "daylight" | "obsidian";
+  /** Optional override URL for over-the-air TLS certificate bundle refresh. */
+  ota_cert_bundle_url?: string | null;
 }
 
 /** Enclave security posture status returned by get_enclave_status IPC command. */

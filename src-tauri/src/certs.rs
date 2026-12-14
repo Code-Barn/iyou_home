@@ -2,18 +2,23 @@
 // checks, and stream buffering utilities used by both the Signature Bridge
 // (bridge.rs) and the XMPP server (prosody.rs).
 
+use base64::Engine as _;
 use chrono::{Datelike, TimeZone, Timelike, Utc};
+use ed25519_dalek::{Signature as Ed25519Signature, Verifier as _, VerifyingKey as Ed25519VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::TlsAcceptor;
 
 // ---------------------------------------------------------------------------
 // ReadBuffered — replays a chunk of already-read bytes before delegating to
@@ -116,6 +121,92 @@ pub const EPHEMERAL_LEAF_TTL_SECS: i64 = 24 * 60 * 60;
 const NOT_BEFORE_SKEW_SECS: i64 = 5 * 60;
 /// Local Root CA validity (10 years).
 const LOCAL_CA_TTL_SECS: i64 = 10 * 365 * 24 * 60 * 60;
+/// Renewal window threshold for operator-provisioned `production.crt` (20 days).
+pub const OTA_CERT_RENEWAL_THRESHOLD_SECS: u64 = 20 * 24 * 3600;
+/// Default over-the-air certificate bundle endpoint.
+pub const DEFAULT_OTA_CERT_BUNDLE_URL: &str = "https://iyou.me/api/v1/enclave/cert-bundle/";
+/// Background OTA check interval while unlocked (7 days).
+pub const OTA_CERT_BACKGROUND_CHECK_INTERVAL_SECS: u64 = 7 * 24 * 3600;
+/// Minisign public key from `src-tauri/tauri.conf.json` (key ID `A4A90C6E8E5ED7EA`).
+pub const OTA_MINISIGN_PUBKEY_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE0QTkwQzZFOEU1RUQ3RUEKUldUcTExNk9iZ3lwcENEMklpVlRVLzJFTTBRQlhxcUgvdlEva0FVUUpTVUpSSEdkckR4ZzdVRmcK";
+
+/// Over-the-air certificate bundle payload fetched from `ota_cert_bundle_url`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtaCertBundlePayload {
+    pub cert_pem: String,
+    pub key_pem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minisign_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix: Option<u64>,
+}
+
+/// Build a rustls `TlsAcceptor` using the ring crypto provider and strict
+/// single-cert verification.
+pub fn build_tls_acceptor(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<TlsAcceptor>, String> {
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("TLS protocol configuration failed: {}", e))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| format!("TLS certificate/key rejected by rustls: {}", e))?;
+    Ok(Arc::new(TlsAcceptor::from(Arc::new(config))))
+}
+
+/// Thread-safe reloadable TLS acceptor registry managed in Tauri state and
+/// shared by both SigBridge (`:9001`) and Prosody XMPP (`:5222`).
+///
+/// Each incoming TCP connection clones the current `Arc<TlsAcceptor>`, so
+/// calling `reload_from_dir` / `reload_live_tls` takes effect immediately for
+/// all subsequent handshakes without restarting listeners or dropping active
+/// sockets.
+#[derive(Clone, Default)]
+pub struct LiveTlsState {
+    acceptor: Arc<RwLock<Option<Arc<TlsAcceptor>>>>,
+}
+
+impl LiveTlsState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn current(&self) -> Option<Arc<TlsAcceptor>> {
+        self.acceptor.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Return the currently loaded `TlsAcceptor`, or resolve from `cert_dir`
+    /// on first use.
+    pub fn get_or_init(&self, cert_dir: &Path) -> Result<Arc<TlsAcceptor>, String> {
+        if let Some(existing) = self.current() {
+            return Ok(existing);
+        }
+        let (certs, key) = resolve_tls_assets(cert_dir)?;
+        let built = build_tls_acceptor(certs, key)?;
+        if let Ok(mut guard) = self.acceptor.write() {
+            *guard = Some(built.clone());
+        }
+        Ok(built)
+    }
+
+    /// Re-resolve TLS assets from `cert_dir`, build a new `TlsAcceptor`,
+    /// atomically swap it into place (updating `ACTIVE_LEAF_SNAPSHOTS` so
+    /// `BRIDGE_HELLO` `cert_spki_sha256` immediately reflects the new leaf),
+    /// and return the refreshed `TlsStatus`.
+    pub fn reload_from_dir(&self, cert_dir: &Path) -> Result<TlsStatus, String> {
+        let (certs, key) = resolve_tls_assets(cert_dir)?;
+        let built = build_tls_acceptor(certs, key)?;
+        if let Ok(mut guard) = self.acceptor.write() {
+            *guard = Some(built);
+        }
+        clear_ota_warning(cert_dir);
+        Ok(check_tls_status_in_dir(cert_dir))
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TlsStatus {
@@ -172,11 +263,35 @@ struct ActiveLeafSnapshot {
     spki_sha256: String,
 }
 
-static ACTIVE_LEAF_SNAPSHOTS: OnceLock<Mutex<std::collections::HashMap<PathBuf, ActiveLeafSnapshot>>> =
+static ACTIVE_LEAF_SNAPSHOTS: OnceLock<Mutex<HashMap<PathBuf, ActiveLeafSnapshot>>> =
     OnceLock::new();
+static OTA_LAST_WARNINGS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
-fn active_snapshot_map() -> &'static Mutex<std::collections::HashMap<PathBuf, ActiveLeafSnapshot>> {
-    ACTIVE_LEAF_SNAPSHOTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+fn active_snapshot_map() -> &'static Mutex<HashMap<PathBuf, ActiveLeafSnapshot>> {
+    ACTIVE_LEAF_SNAPSHOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ota_warning_map() -> &'static Mutex<HashMap<PathBuf, String>> {
+    OTA_LAST_WARNINGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn set_ota_warning(cert_dir: &Path, warning: String) {
+    if let Ok(mut guard) = ota_warning_map().lock() {
+        guard.insert(cert_dir.to_path_buf(), warning);
+    }
+}
+
+fn read_ota_warning(cert_dir: &Path) -> Option<String> {
+    ota_warning_map()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(cert_dir).cloned())
+}
+
+fn clear_ota_warning(cert_dir: &Path) {
+    if let Ok(mut guard) = ota_warning_map().lock() {
+        guard.remove(cert_dir);
+    }
 }
 
 fn record_active_leaf_snapshot(cert_dir: &Path, cert_mode: &str, meta: &X509Metadata) {
@@ -972,6 +1087,9 @@ pub fn check_tls_status_in_dir_at(cert_dir: &Path, now_unix: i64) -> TlsStatus {
     let has_prod_cert = cert_path.exists();
     let has_prod_key = key_path.exists();
     let mut warnings: Vec<String> = Vec::new();
+    if let Some(ota_warn) = read_ota_warning(cert_dir) {
+        warnings.push(ota_warn);
+    }
     let mut expired_flag = false;
 
     // 1. Evaluate operator-provisioned production certs if present.
@@ -1121,6 +1239,28 @@ pub fn check_tls_status_in_dir_at(cert_dir: &Path, now_unix: i64) -> TlsStatus {
     }
 }
 
+/// Reload live TLS acceptors for SigBridge (`:9001`) and Prosody (`:5222`),
+/// refreshing `ACTIVE_LEAF_SNAPSHOTS` (for `BRIDGE_HELLO` `cert_spki_sha256`)
+/// and emitting `"tls://status-changed"` to the frontend.
+pub fn reload_live_tls(app: &tauri::AppHandle) -> Result<TlsStatus, String> {
+    use tauri::{Emitter, Manager};
+    let cert_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Cannot resolve certs directory: {}", e))?
+        .join("certs");
+    let status = if let Some(live_tls) = app.try_state::<LiveTlsState>() {
+        live_tls.reload_from_dir(&cert_dir)?
+    } else {
+        let (certs, key) = resolve_tls_assets(&cert_dir)?;
+        let _ = build_tls_acceptor(certs, key)?;
+        clear_ota_warning(&cert_dir);
+        check_tls_status_in_dir(&cert_dir)
+    };
+    let _ = app.emit("tls://status-changed", &status);
+    Ok(status)
+}
+
 #[tauri::command]
 pub fn get_tls_status(app: tauri::AppHandle) -> Result<TlsStatus, String> {
     use tauri::Manager;
@@ -1145,7 +1285,11 @@ pub fn provision_local_ca(app: tauri::AppHandle) -> Result<LocalCaActionResult, 
         .app_local_data_dir()
         .map_err(|e| format!("Cannot resolve certs directory: {}", e))?
         .join("certs");
-    LocalCaManager::new(cert_dir).provision_local_ca()
+    let mut result = LocalCaManager::new(cert_dir).provision_local_ca()?;
+    if let Ok(reloaded_status) = reload_live_tls(&app) {
+        result.tls_status = reloaded_status;
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1161,7 +1305,533 @@ pub fn revoke_local_ca(app: tauri::AppHandle) -> Result<LocalCaActionResult, Str
         .app_local_data_dir()
         .map_err(|e| format!("Cannot resolve certs directory: {}", e))?
         .join("certs");
-    LocalCaManager::new(cert_dir).revoke_local_ca()
+    let mut result = LocalCaManager::new(cert_dir).revoke_local_ca()?;
+    if let Ok(reloaded_status) = reload_live_tls(&app) {
+        result.tls_status = reloaded_status;
+    }
+    Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Over-The-Air (OTA) TLS Certificate Bundle Verification & Atomic Installer
+// ---------------------------------------------------------------------------
+
+const BLAKE2B_IV: [u64; 8] = [
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+];
+
+const BLAKE2B_SIGMA: [[usize; 16]; 12] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+    [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+    [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+    [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+    [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+    [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+    [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+    [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+];
+
+/// Pure RFC 7693 BLAKE2b-512 digest used for Minisign `"ED"` prehashed
+/// signature verification without adding external Cargo dependencies.
+fn blake2b_512(input: &[u8]) -> [u8; 64] {
+    #[inline]
+    fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+        v[d] = (v[d] ^ v[a]).rotate_right(32);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(24);
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+        v[d] = (v[d] ^ v[a]).rotate_right(16);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(63);
+    }
+
+    fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, is_last: bool) {
+        let mut m = [0u64; 16];
+        for i in 0..16 {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&block[i * 8..(i + 1) * 8]);
+            m[i] = u64::from_le_bytes(word);
+        }
+
+        let mut v = [0u64; 16];
+        v[..8].copy_from_slice(h);
+        v[8..16].copy_from_slice(&BLAKE2B_IV);
+        v[12] ^= t as u64;
+        v[13] ^= (t >> 64) as u64;
+        if is_last {
+            v[14] = !v[14];
+        }
+
+        for round in &BLAKE2B_SIGMA {
+            g(&mut v, 0, 4, 8, 12, m[round[0]], m[round[1]]);
+            g(&mut v, 1, 5, 9, 13, m[round[2]], m[round[3]]);
+            g(&mut v, 2, 6, 10, 14, m[round[4]], m[round[5]]);
+            g(&mut v, 3, 7, 11, 15, m[round[6]], m[round[7]]);
+            g(&mut v, 0, 5, 10, 15, m[round[8]], m[round[9]]);
+            g(&mut v, 1, 6, 11, 12, m[round[10]], m[round[11]]);
+            g(&mut v, 2, 7, 8, 13, m[round[12]], m[round[13]]);
+            g(&mut v, 3, 4, 9, 14, m[round[14]], m[round[15]]);
+        }
+
+        for i in 0..8 {
+            h[i] ^= v[i] ^ v[i + 8];
+        }
+    }
+
+    let mut h = BLAKE2B_IV;
+    h[0] ^= 0x0101_0000 ^ 64u64;
+
+    if input.is_empty() {
+        compress(&mut h, &[0u8; 128], 0, true);
+    } else {
+        let mut offset = 0usize;
+        while input.len() - offset > 128 {
+            let mut block = [0u8; 128];
+            block.copy_from_slice(&input[offset..offset + 128]);
+            offset += 128;
+            compress(&mut h, &block, offset as u128, false);
+        }
+        let mut last = [0u8; 128];
+        let rem = input.len() - offset;
+        last[..rem].copy_from_slice(&input[offset..]);
+        compress(&mut h, &last, input.len() as u128, true);
+    }
+
+    let mut out = [0u8; 64];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+fn decode_minisign_text(raw_or_b64: &str) -> Result<String, String> {
+    let trimmed = raw_or_b64.trim();
+    if trimmed.is_empty() {
+        return Err("Empty Minisign input".to_string());
+    }
+    if trimmed.contains('\n') || trimmed.starts_with("untrusted comment:") {
+        return Ok(trimmed.to_string());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|e| format!("Invalid base64 Minisign envelope: {}", e))?;
+    String::from_utf8(decoded).map_err(|e| format!("Minisign envelope is not UTF-8: {}", e))
+}
+
+fn parse_minisign_pubkey(pubkey_b64_or_text: &str) -> Result<([u8; 8], Ed25519VerifyingKey), String> {
+    let text = decode_minisign_text(pubkey_b64_or_text)?;
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let key_b64 = if lines.len() >= 2 && lines[0].starts_with("untrusted comment:") {
+        lines[1]
+    } else if lines.len() == 1 {
+        lines[0]
+    } else {
+        return Err("Malformed Minisign public key format".to_string());
+    };
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(key_b64)
+        .map_err(|e| format!("Invalid Minisign public key base64: {}", e))?;
+    if raw.len() != 42 {
+        return Err(format!("Invalid Minisign public key length: {} (expected 42)", raw.len()));
+    }
+    if &raw[0..2] != b"Ed" {
+        return Err("Unsupported Minisign public key algorithm (expected 'Ed')".to_string());
+    }
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&raw[2..10]);
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(&raw[10..42]);
+    let vk = Ed25519VerifyingKey::from_bytes(&pk)
+        .map_err(|e| format!("Invalid Ed25519 verifying key in Minisign pubkey: {}", e))?;
+    Ok((key_id, vk))
+}
+
+/// Verify a Minisign signature (raw 4-line text or base64-encoded 4-line text)
+/// supporting both standard prehashed `"ED"` (BLAKE2b-512) and legacy `"Ed"`
+/// modes, checking key ID, primary signature, and trusted-comment global sig.
+pub fn verify_minisign_signature(
+    pubkey_b64_or_text: &str,
+    sig_b64_or_text: &str,
+    message: &[u8],
+) -> Result<(), String> {
+    let (expected_key_id, vk) = parse_minisign_pubkey(pubkey_b64_or_text)?;
+    let text = decode_minisign_text(sig_b64_or_text)?;
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    if lines.len() < 4 {
+        return Err("Malformed Minisign signature: expected 4 lines".to_string());
+    }
+    if !lines[0].starts_with("untrusted comment:") {
+        return Err("Malformed Minisign signature: missing untrusted comment header".to_string());
+    }
+    let sig_raw = base64::engine::general_purpose::STANDARD
+        .decode(lines[1].trim())
+        .map_err(|e| format!("Invalid Minisign signature base64: {}", e))?;
+    if sig_raw.len() != 74 {
+        return Err(format!(
+            "Invalid Minisign signature length: {} (expected 74)",
+            sig_raw.len()
+        ));
+    }
+    let alg = &sig_raw[0..2];
+    let is_prehashed = match alg {
+        b"ED" => true,
+        b"Ed" => false,
+        _ => {
+            return Err("Unsupported Minisign signature algorithm (expected 'ED' or 'Ed')".to_string());
+        }
+    };
+    if sig_raw[2..10] != expected_key_id {
+        return Err("Minisign signature key ID does not match trusted updater public key".to_string());
+    }
+    let mut primary_sig_bytes = [0u8; 64];
+    primary_sig_bytes.copy_from_slice(&sig_raw[10..74]);
+    let primary_sig = Ed25519Signature::from_bytes(&primary_sig_bytes);
+
+    let trusted_comment = lines[2]
+        .strip_prefix("trusted comment: ")
+        .ok_or_else(|| "Malformed Minisign signature: missing 'trusted comment: ' line".to_string())?;
+
+    let global_sig_raw = base64::engine::general_purpose::STANDARD
+        .decode(lines[3].trim())
+        .map_err(|e| format!("Invalid Minisign global signature base64: {}", e))?;
+    if global_sig_raw.len() != 64 {
+        return Err(format!(
+            "Invalid Minisign global signature length: {} (expected 64)",
+            global_sig_raw.len()
+        ));
+    }
+    let mut global_sig_bytes = [0u8; 64];
+    global_sig_bytes.copy_from_slice(&global_sig_raw);
+    let global_sig = Ed25519Signature::from_bytes(&global_sig_bytes);
+
+    if is_prehashed {
+        let digest = blake2b_512(message);
+        vk.verify(&digest, &primary_sig)
+            .map_err(|_| "Minisign prehashed signature verification failed".to_string())?;
+    } else {
+        vk.verify(message, &primary_sig)
+            .map_err(|_| "Minisign legacy signature verification failed".to_string())?;
+    }
+
+    let mut global_payload = Vec::with_capacity(64 + trusted_comment.len());
+    global_payload.extend_from_slice(&primary_sig_bytes);
+    global_payload.extend_from_slice(trusted_comment.as_bytes());
+    vk.verify(&global_payload, &global_sig)
+        .map_err(|_| "Minisign trusted-comment global signature verification failed".to_string())?;
+
+    Ok(())
+}
+
+/// Zero-trust OTA certificate bundle verifier and atomic installer.
+///
+/// Validates fail-closed BEFORE writing anything to disk:
+/// 1. Parses `cert_pem` and `key_pem` via `rustls_pemfile` and verifies the
+///    private key's derived SPKI matches the leaf certificate's SPKI.
+/// 2. Parses leaf X.509 metadata: requires `!is_expired`, valid `notBefore`,
+///    SAN containing `"home.iyou.me"`, and (unless `force == true`) strictly
+///    newer `notAfter` than any existing non-expired `production.crt`.
+/// 3. If `minisign_sig` is present (or `require_signature == true`), verifies
+///    the Minisign signature over canonical `"{cert_pem}\0{key_pem}"` against
+///    the updater public key (`A4A90C6E8E5ED7EA`).
+/// 4. Atomically writes `production.crt` and `production.key` (`0600` on Unix)
+///    via `.tmp` files + rename.
+pub fn install_verified_cert_bundle_in_dir(
+    cert_dir: &Path,
+    bundle: &OtaCertBundlePayload,
+    force: bool,
+    require_signature: bool,
+) -> Result<X509Metadata, String> {
+    install_verified_cert_bundle_in_dir_with_pubkey_at(
+        cert_dir,
+        bundle,
+        force,
+        require_signature,
+        OTA_MINISIGN_PUBKEY_B64,
+        now_unix_secs(),
+    )
+}
+
+fn install_verified_cert_bundle_in_dir_with_pubkey_at(
+    cert_dir: &Path,
+    bundle: &OtaCertBundlePayload,
+    force: bool,
+    require_signature: bool,
+    minisign_pubkey: &str,
+    now_unix: i64,
+) -> Result<X509Metadata, String> {
+    // 1. Parse PEM certificate chain and private key via rustls_pemfile.
+    let mut cert_reader = BufReader::new(bundle.cert_pem.as_bytes());
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Invalid OTA certificate PEM: {}", e))?;
+    if certs.is_empty() {
+        return Err("OTA certificate bundle contains no X.509 certificates".to_string());
+    }
+
+    let mut key_reader = BufReader::new(bundle.key_pem.as_bytes());
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| format!("Invalid OTA private key PEM: {}", e))?
+        .ok_or_else(|| "OTA certificate bundle contains no private key material".to_string())?;
+
+    // Verify private key's public key (SPKI) matches the leaf certificate's SPKI.
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    let signing_key = provider
+        .key_provider
+        .load_private_key(key)
+        .map_err(|e| format!("OTA private key rejected by rustls crypto provider: {}", e))?;
+    let certified = tokio_rustls::rustls::sign::CertifiedKey::new(certs.clone(), signing_key);
+    certified
+        .keys_match()
+        .map_err(|_| "OTA private key SPKI does not match leaf certificate SPKI".to_string())?;
+
+    // 2. Parse leaf X.509 metadata and enforce validity, SAN, and monotonicity.
+    let meta = parse_x509_metadata(certs[0].as_ref())?;
+    if now_unix >= meta.not_after_unix {
+        return Err(format!(
+            "OTA certificate is already expired (notAfter={})",
+            meta.expires_at_rfc3339
+        ));
+    }
+    if now_unix + NOT_BEFORE_SKEW_SECS < meta.not_before_unix {
+        return Err(format!(
+            "OTA certificate is not yet valid (notBefore={})",
+            format_unix_rfc3339(meta.not_before_unix)
+        ));
+    }
+    let has_home_san = meta
+        .san_dns
+        .iter()
+        .any(|dns| dns.eq_ignore_ascii_case("home.iyou.me"));
+    if !has_home_san {
+        return Err("OTA certificate SANs must include 'home.iyou.me'".to_string());
+    }
+
+    let cert_path = cert_dir.join(RUNTIME_CERT_FILE);
+    let key_path = cert_dir.join(RUNTIME_KEY_FILE);
+    if !force && cert_path.exists() && key_path.exists() {
+        if let Ok((_c, _k, existing_meta)) =
+            parse_runtime_certs_with_metadata(&cert_path, &key_path, now_unix)
+        {
+            if meta.not_after_unix <= existing_meta.not_after_unix {
+                return Err(format!(
+                    "OTA certificate notAfter ({}) is not newer than installed certificate ({})",
+                    meta.expires_at_rfc3339, existing_meta.expires_at_rfc3339
+                ));
+            }
+        }
+    }
+
+    // 3. Verify Minisign signature over canonical `"{cert_pem}\0{key_pem}"` when
+    //    present or explicitly required.
+    let sig_opt = bundle
+        .minisign_sig
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if require_signature && sig_opt.is_none() {
+        return Err("OTA certificate bundle missing required Minisign signature".to_string());
+    }
+    if let Some(sig_str) = sig_opt {
+        let mut canonical = Vec::with_capacity(bundle.cert_pem.len() + 1 + bundle.key_pem.len());
+        canonical.extend_from_slice(bundle.cert_pem.as_bytes());
+        canonical.push(0u8);
+        canonical.extend_from_slice(bundle.key_pem.as_bytes());
+        verify_minisign_signature(minisign_pubkey, sig_str, &canonical)?;
+    }
+
+    // 4. Atomically write production.key (0600 on Unix) and production.crt via
+    //    temporary files + rename so existing files are never partially overwritten.
+    std::fs::create_dir_all(cert_dir)
+        .map_err(|e| format!("Failed to create certs directory {}: {}", cert_dir.display(), e))?;
+    let key_tmp = cert_dir.join(format!("{}.tmp", RUNTIME_KEY_FILE));
+    let cert_tmp = cert_dir.join(format!("{}.tmp", RUNTIME_CERT_FILE));
+
+    write_file_mode(&key_tmp, bundle.key_pem.as_bytes(), true)?;
+    if let Err(e) = std::fs::write(&cert_tmp, bundle.cert_pem.as_bytes()) {
+        let _ = std::fs::remove_file(&key_tmp);
+        return Err(format!("Failed to stage {}: {}", cert_tmp.display(), e));
+    }
+    if let Err(e) = std::fs::rename(&key_tmp, &key_path) {
+        let _ = std::fs::remove_file(&key_tmp);
+        let _ = std::fs::remove_file(&cert_tmp);
+        return Err(format!("Failed to install {}: {}", key_path.display(), e));
+    }
+    if let Err(e) = std::fs::rename(&cert_tmp, &cert_path) {
+        let _ = std::fs::remove_file(&cert_tmp);
+        return Err(format!("Failed to install {}: {}", cert_path.display(), e));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    clear_ota_warning(cert_dir);
+    Ok(meta)
+}
+
+/// Returns `true` ONLY when `production.crt` already exists on disk and either
+/// it is expired or its remaining validity is less than `OTA_CERT_RENEWAL_THRESHOLD_SECS`
+/// (20 days).
+pub fn needs_ota_production_refresh_in_dir(cert_dir: &Path, now_unix: i64) -> bool {
+    let cert_path = cert_dir.join(RUNTIME_CERT_FILE);
+    if !cert_path.exists() {
+        return false;
+    }
+    let key_path = cert_dir.join(RUNTIME_KEY_FILE);
+    if !key_path.exists() {
+        return true;
+    }
+    match parse_runtime_certs_with_metadata(&cert_path, &key_path, now_unix) {
+        Ok((_certs, _key, meta)) => {
+            let remaining = meta.not_after_unix.saturating_sub(now_unix);
+            remaining < OTA_CERT_RENEWAL_THRESHOLD_SECS as i64
+        }
+        Err(RuntimeCertError::Expired { .. }) => true,
+        Err(RuntimeCertError::Other(_)) => false,
+    }
+}
+
+/// Fetch, verify, atomically install, and hot-reload an OTA TLS certificate bundle.
+/// Network or verification errors fail gracefully, recording a diagnostic warning
+/// in `TlsStatus` without disrupting existing TLS listeners.
+pub async fn refresh_ota_cert_bundle(
+    app: &tauri::AppHandle,
+    force: bool,
+) -> Result<TlsStatus, String> {
+    use tauri::{Emitter, Manager};
+
+    let cert_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Cannot resolve certs directory: {}", e))?
+        .join("certs");
+
+    if !force && !needs_ota_production_refresh_in_dir(&cert_dir, now_unix_secs()) {
+        return Ok(check_tls_status_in_dir(&cert_dir));
+    }
+
+    let prefs = crate::load_preferences(app);
+    let url = prefs
+        .ota_cert_bundle_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_OTA_CERT_BUNDLE_URL)
+        .to_string();
+
+    let is_https = url.starts_with("https://");
+    let is_loopback_http = cfg!(debug_assertions)
+        && (url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost"));
+    if !is_https && !is_loopback_http {
+        let msg = format!("OTA TLS bundle URL must use HTTPS (got '{}')", url);
+        set_ota_warning(&cert_dir, msg.clone());
+        let status = check_tls_status_in_dir(&cert_dir);
+        let _ = app.emit("tls://status-changed", &status);
+        return Err(msg);
+    }
+
+    let fetch_result: Result<OtaCertBundlePayload, String> = async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("OTA TLS HTTP client init failed: {}", e))?;
+        let resp = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .map_err(|e| format!("OTA TLS bundle fetch failed: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "OTA TLS bundle endpoint returned HTTP {}",
+                resp.status().as_u16()
+            ));
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read OTA TLS bundle response: {}", e))?;
+        serde_json::from_str::<OtaCertBundlePayload>(&body)
+            .map_err(|e| format!("Invalid OTA TLS bundle JSON: {}", e))
+    }
+    .await;
+
+    let payload = match fetch_result {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("[WARN] TLS OTA refresh: {}", msg);
+            set_ota_warning(&cert_dir, msg.clone());
+            let status = check_tls_status_in_dir(&cert_dir);
+            let _ = app.emit("tls://status-changed", &status);
+            return Err(msg);
+        }
+    };
+
+    if let Err(msg) = install_verified_cert_bundle_in_dir(&cert_dir, &payload, force, false) {
+        eprintln!("[WARN] TLS OTA verification failed: {}", msg);
+        set_ota_warning(&cert_dir, msg.clone());
+        let status = check_tls_status_in_dir(&cert_dir);
+        let _ = app.emit("tls://status-changed", &status);
+        return Err(msg);
+    }
+
+    reload_live_tls(app)
+}
+
+#[tauri::command]
+pub async fn refresh_tls_cert_bundle(
+    app: tauri::AppHandle,
+    force: Option<bool>,
+) -> Result<TlsStatus, String> {
+    let force_flag = force.unwrap_or(false);
+    if force_flag && crate::enclave_is_locked(&app) {
+        return Err(
+            "ERR_ENCLAVE_LOCKED: Unlock iyou_home before forcing a TLS bundle refresh".to_string(),
+        );
+    }
+    refresh_ota_cert_bundle(&app, force_flag).await
+}
+
+/// Lightweight background OTA renewal loop: runs once on startup and every
+/// 7 days while unlocked, ONLY when `production.crt` already exists on disk
+/// and is expired or has `< 20` days remaining.
+pub async fn start_ota_cert_refresh_loop(app: tauri::AppHandle) {
+    use tauri::Manager;
+    let check_once = |handle: tauri::AppHandle| async move {
+        let cert_dir = match handle.path().app_local_data_dir() {
+            Ok(d) => d.join("certs"),
+            Err(_) => return,
+        };
+        if needs_ota_production_refresh_in_dir(&cert_dir, now_unix_secs()) {
+            let _ = refresh_ota_cert_bundle(&handle, false).await;
+        }
+    };
+
+    // Startup check (graceful no-op unless production.crt exists & needs renewal).
+    check_once(app.clone()).await;
+
+    let mut interval =
+        tokio::time::interval(Duration::from_secs(OTA_CERT_BACKGROUND_CHECK_INTERVAL_SECS));
+    interval.tick().await; // consume immediate initial tick
+    loop {
+        interval.tick().await;
+        if !crate::enclave_is_locked(&app) {
+            check_once(app.clone()).await;
+        }
+    }
 }
 
 enum RuntimeCertError {
@@ -1762,6 +2432,304 @@ mod tests {
             status.cert_path
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_cert_bundle(
+        sans: Vec<String>,
+        not_before: i64,
+        not_after: i64,
+    ) -> (String, String, X509Metadata) {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("Generate ECDSA P-256 key");
+        let mut params = rcgen::CertificateParams::new(sans).expect("Cert params");
+        apply_validity_window(&mut params, not_before, not_after).expect("Validity window");
+        let cert = params.self_signed(&kp).expect("Self-sign test cert");
+        let meta = parse_x509_metadata(cert.der().as_ref()).expect("Parse test cert meta");
+        (cert.pem(), kp.serialize_pem(), meta)
+    }
+
+    fn sign_test_minisign(
+        signing_key: &ed25519_dalek::SigningKey,
+        key_id: [u8; 8],
+        message: &[u8],
+        prehashed: bool,
+    ) -> (String, String) {
+        use ed25519_dalek::Signer as _;
+
+        // Build base64-encoded minisign public key file matching tauri.conf.json format.
+        let mut pub_raw = Vec::with_capacity(42);
+        pub_raw.extend_from_slice(b"Ed");
+        pub_raw.extend_from_slice(&key_id);
+        pub_raw.extend_from_slice(signing_key.verifying_key().as_bytes());
+        let pub_text = format!(
+            "untrusted comment: minisign public key: TEST\n{}\n",
+            base64::engine::general_purpose::STANDARD.encode(&pub_raw)
+        );
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(pub_text.as_bytes());
+
+        // Build base64-encoded 4-line minisign signature.
+        let sig_bytes = if prehashed {
+            let digest = blake2b_512(message);
+            signing_key.sign(&digest).to_bytes()
+        } else {
+            signing_key.sign(message).to_bytes()
+        };
+        let mut sig_raw = Vec::with_capacity(74);
+        sig_raw.extend_from_slice(if prehashed { b"ED" } else { b"Ed" });
+        sig_raw.extend_from_slice(&key_id);
+        sig_raw.extend_from_slice(&sig_bytes);
+
+        let trusted_comment = "timestamp:1760000000\tfile:home.iyou.me.bundle";
+        let mut global_msg = Vec::with_capacity(64 + trusted_comment.len());
+        global_msg.extend_from_slice(&sig_bytes);
+        global_msg.extend_from_slice(trusted_comment.as_bytes());
+        let global_sig = signing_key.sign(&global_msg).to_bytes();
+
+        let sig_text = format!(
+            "untrusted comment: signature from iyou test key\n{}\ntrusted comment: {}\n{}\n",
+            base64::engine::general_purpose::STANDARD.encode(&sig_raw),
+            trusted_comment,
+            base64::engine::general_purpose::STANDARD.encode(&global_sig),
+        );
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig_text.as_bytes());
+        (pub_b64, sig_b64)
+    }
+
+    #[test]
+    fn test_blake2b_512_rfc7693_vector_and_minisign_pubkey_parse() {
+        let digest = blake2b_512(b"abc");
+        assert_eq!(
+            hex::encode(digest),
+            "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+        );
+        // Embedded tauri.conf.json updater public key must parse cleanly with key ID A4A90C6E8E5ED7EA.
+        let (key_id, _vk) = parse_minisign_pubkey(OTA_MINISIGN_PUBKEY_B64)
+            .expect("Embedded updater minisign pubkey must parse");
+        assert_eq!(u64::from_le_bytes(key_id), 0xA4A9_0C6E_8E5E_D7EA);
+    }
+
+    #[test]
+    fn test_ota_cert_bundle_installer_validates_and_fails_closed_without_overwriting() {
+        let dir = temp_cert_dir("ota_bundle_install");
+        let now = now_unix_secs();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x33u8; 32]);
+        let key_id = 0xA4A9_0C6E_8E5E_D7EAu64.to_le_bytes();
+
+        // 1. Valid bundle signed with Minisign ("ED" prehashed) installs cleanly with 0600 key perms.
+        let (cert1_pem, key1_pem, meta1) = make_test_cert_bundle(
+            vec!["home.iyou.me".to_string(), "localhost".to_string()],
+            now - 3600,
+            now + 60 * 24 * 3600,
+        );
+        let canonical1 = format!("{}\0{}", cert1_pem, key1_pem);
+        let (pub_b64, sig1_b64) = sign_test_minisign(&signing_key, key_id, canonical1.as_bytes(), true);
+        let valid_bundle = OtaCertBundlePayload {
+            cert_pem: cert1_pem.clone(),
+            key_pem: key1_pem.clone(),
+            minisign_sig: Some(sig1_b64),
+            expires_at_unix: Some(meta1.not_after_unix as u64),
+        };
+
+        let installed = install_verified_cert_bundle_in_dir_with_pubkey_at(
+            &dir,
+            &valid_bundle,
+            false,
+            true,
+            &pub_b64,
+            now,
+        )
+        .expect("Valid signed OTA bundle must install");
+        assert_eq!(installed.spki_sha256, meta1.spki_sha256);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RUNTIME_CERT_FILE)).unwrap(),
+            cert1_pem
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(RUNTIME_KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "production.key must have 0600 permissions");
+        }
+        // 60 days remaining > 20 day threshold -> no OTA refresh needed yet.
+        assert!(!needs_ota_production_refresh_in_dir(&dir, now));
+        // 15 days remaining < 20 day threshold -> OTA refresh needed.
+        assert!(needs_ota_production_refresh_in_dir(
+            &dir,
+            meta1.not_after_unix - 15 * 24 * 3600
+        ));
+
+        // 2. Expired cert must be rejected without overwriting existing files.
+        let (exp_cert, exp_key, _) = make_test_cert_bundle(
+            vec!["home.iyou.me".to_string()],
+            now - 10 * 24 * 3600,
+            now - 60,
+        );
+        let err = install_verified_cert_bundle_in_dir_with_pubkey_at(
+            &dir,
+            &OtaCertBundlePayload {
+                cert_pem: exp_cert,
+                key_pem: exp_key,
+                minisign_sig: None,
+                expires_at_unix: None,
+            },
+            true,
+            false,
+            &pub_b64,
+            now,
+        )
+        .unwrap_err();
+        assert!(err.contains("expired"), "Unexpected error: {}", err);
+
+        // 3. Missing home.iyou.me SAN must be rejected.
+        let (bad_san_cert, bad_san_key, _) = make_test_cert_bundle(
+            vec!["evil.example.com".to_string()],
+            now - 3600,
+            now + 90 * 24 * 3600,
+        );
+        let err = install_verified_cert_bundle_in_dir_with_pubkey_at(
+            &dir,
+            &OtaCertBundlePayload {
+                cert_pem: bad_san_cert,
+                key_pem: bad_san_key,
+                minisign_sig: None,
+                expires_at_unix: None,
+            },
+            true,
+            false,
+            &pub_b64,
+            now,
+        )
+        .unwrap_err();
+        assert!(err.contains("home.iyou.me"), "Unexpected error: {}", err);
+
+        // 4. Mismatched private key SPKI must be rejected.
+        let (cert2_pem, _key2_pem, _) = make_test_cert_bundle(
+            vec!["home.iyou.me".to_string()],
+            now - 3600,
+            now + 90 * 24 * 3600,
+        );
+        let err = install_verified_cert_bundle_in_dir_with_pubkey_at(
+            &dir,
+            &OtaCertBundlePayload {
+                cert_pem: cert2_pem.clone(),
+                key_pem: key1_pem.clone(),
+                minisign_sig: None,
+                expires_at_unix: None,
+            },
+            true,
+            false,
+            &pub_b64,
+            now,
+        )
+        .unwrap_err();
+        assert!(err.contains("SPKI"), "Unexpected error: {}", err);
+
+        // 5. Invalid Minisign signature must be rejected.
+        let (cert3_pem, key3_pem, _) = make_test_cert_bundle(
+            vec!["home.iyou.me".to_string()],
+            now - 3600,
+            now + 90 * 24 * 3600,
+        );
+        let wrong_key = ed25519_dalek::SigningKey::from_bytes(&[0x99u8; 32]);
+        let canonical3 = format!("{}\0{}", cert3_pem, key3_pem);
+        let (_other_pub, bad_sig) = sign_test_minisign(&wrong_key, key_id, canonical3.as_bytes(), true);
+        let err = install_verified_cert_bundle_in_dir_with_pubkey_at(
+            &dir,
+            &OtaCertBundlePayload {
+                cert_pem: cert3_pem.clone(),
+                key_pem: key3_pem.clone(),
+                minisign_sig: Some(bad_sig),
+                expires_at_unix: None,
+            },
+            false,
+            true,
+            &pub_b64,
+            now,
+        )
+        .unwrap_err();
+        assert!(err.contains("verification failed"), "Unexpected error: {}", err);
+
+        // 6. Existing installed cert1 must remain completely untouched after all failed attempts.
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RUNTIME_CERT_FILE)).unwrap(),
+            cert1_pem,
+            "Failed bundle installations must never overwrite existing production.crt"
+        );
+
+        clear_active_leaf_snapshot(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_live_tls_state_hot_reload_swaps_acceptor_and_updates_spki_snapshot() {
+        let dir = temp_cert_dir("live_tls_hot_reload");
+        let now = now_unix_secs();
+
+        // Install initial production cert 1.
+        let (cert1_pem, key1_pem, meta1) = make_test_cert_bundle(
+            vec!["home.iyou.me".to_string()],
+            now - 3600,
+            now + 30 * 24 * 3600,
+        );
+        install_verified_cert_bundle_in_dir(
+            &dir,
+            &OtaCertBundlePayload {
+                cert_pem: cert1_pem,
+                key_pem: key1_pem,
+                minisign_sig: None,
+                expires_at_unix: None,
+            },
+            true,
+            false,
+        )
+        .expect("Install cert 1");
+
+        let live_tls = LiveTlsState::new();
+        let acceptor1 = live_tls.get_or_init(&dir).expect("Init live acceptor 1");
+        assert_eq!(
+            read_active_leaf_snapshot(&dir).unwrap().spki_sha256,
+            meta1.spki_sha256
+        );
+
+        // Install newer production cert 2 and hot-reload in place.
+        let (cert2_pem, key2_pem, meta2) = make_test_cert_bundle(
+            vec!["home.iyou.me".to_string()],
+            now - 3600,
+            now + 90 * 24 * 3600,
+        );
+        assert_ne!(meta1.spki_sha256, meta2.spki_sha256);
+        install_verified_cert_bundle_in_dir(
+            &dir,
+            &OtaCertBundlePayload {
+                cert_pem: cert2_pem,
+                key_pem: key2_pem,
+                minisign_sig: None,
+                expires_at_unix: None,
+            },
+            false,
+            false,
+        )
+        .expect("Install cert 2");
+
+        let reloaded_status = live_tls.reload_from_dir(&dir).expect("Hot reload must succeed");
+        let acceptor2 = live_tls.current().expect("Live acceptor 2 must exist");
+        assert!(
+            !Arc::ptr_eq(&acceptor1, &acceptor2),
+            "LiveTlsState must swap to a fresh Arc<TlsAcceptor>"
+        );
+        assert_eq!(reloaded_status.cert_mode, "production");
+        assert_eq!(reloaded_status.spki_sha256, meta2.spki_sha256);
+        assert_eq!(
+            read_active_leaf_snapshot(&dir).unwrap().spki_sha256,
+            meta2.spki_sha256
+        );
+
+        clear_active_leaf_snapshot(&dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -192,6 +192,10 @@ pub struct UserPreferences {
     /// and `http://[::1]:*` origins in release builds (SEC-006; defaults to `false`).
     #[serde(default)]
     pub allow_localhost_dev_origins: bool,
+    /// Optional override URL for over-the-air TLS certificate bundle refresh
+    /// (defaults to `certs::DEFAULT_OTA_CERT_BUNDLE_URL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ota_cert_bundle_url: Option<String>,
 }
 
 pub fn default_enclave_lock_mode() -> String {
@@ -242,6 +246,7 @@ impl Default for UserPreferences {
             appearance: default_appearance(),
             custom_origin: None,
             allow_localhost_dev_origins: false,
+            ota_cert_bundle_url: None,
         }
     }
 }
@@ -1006,6 +1011,10 @@ async fn start_service_internal(
             let (listener_v4, listener_v6) = bridge::bind_dual_loopback(5222)
                 .map_err(|e| format!("Failed to bind XMPP: {}", e))?;
             let (tx, rx) = watch::channel(false);
+            let live_tls = app
+                .try_state::<certs::LiveTlsState>()
+                .map(|s| s.inner().clone())
+                .unwrap_or_default();
             tauri::async_runtime::spawn(async move {
                 prosody::start_xmpp_server(
                     listener_v4,
@@ -1015,6 +1024,7 @@ async fn start_service_internal(
                     app_data.join("certs"),
                     custom_origin,
                     allow_localhost_dev,
+                    live_tls,
                 )
                 .await;
             });
@@ -3272,6 +3282,7 @@ pub(crate) fn security_preferences_changed(
             != grace::clamp_grace_minutes(next.signing_grace_period_minutes)
         || current.custom_origin != next.custom_origin
         || current.allow_localhost_dev_origins != next.allow_localhost_dev_origins
+        || current.ota_cert_bundle_url != next.ota_cert_bundle_url
 }
 
 #[tauri::command]
@@ -5804,6 +5815,7 @@ pub fn run() {
     let transit_state = TransitState::default();
     let pairing_state = pairing::PairFrameState::default();
     let pending_update_state = PendingUpdateState(Mutex::new(None));
+    let live_tls_state = certs::LiveTlsState::new();
 
     let builder = tauri::Builder::default()
         .manage(service_state)
@@ -5811,6 +5823,7 @@ pub fn run() {
         .manage(transit_state)
         .manage(pairing_state)
         .manage(pending_update_state)
+        .manage(live_tls_state)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
@@ -5918,6 +5931,14 @@ pub fn run() {
             // Register OS sleep / screen-lock / session-resign observers to
             // clear in-memory GraceSession and zeroize root seed on suspend.
             grace::register_system_sleep_observer(app_handle.clone());
+
+            // Lightweight background OTA TLS certificate bundle check (startup
+            // and every 7 days while unlocked, only when production.crt exists
+            // and is expired or < 20 days remaining).
+            let ota_tls_handle = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                certs::start_ota_cert_refresh_loop(ota_tls_handle).await;
+            });
 
             Ok(())
         })
@@ -6065,6 +6086,7 @@ pub fn run() {
             certs::get_tls_status,
             certs::provision_local_ca,
             certs::revoke_local_ca,
+            certs::refresh_tls_cert_bundle,
             set_enclave_locked,
             get_enclave_lock_status,
             enclave_lock,
@@ -6223,6 +6245,7 @@ mod tests {
             appearance: "obsidian".to_string(),
             custom_origin: Some("https://satellite.example.org".to_string()),
             allow_localhost_dev_origins: false,
+            ota_cert_bundle_url: None,
         };
 
         let json = serde_json::to_string(&prefs).expect("Should serialize");

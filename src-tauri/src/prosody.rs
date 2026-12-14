@@ -22,8 +22,6 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
-use tokio_rustls::rustls::ServerConfig;
-use tokio_rustls::TlsAcceptor;
 use http::header::{HeaderValue, SEC_WEBSOCKET_PROTOCOL};
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::handshake::server::{
@@ -31,7 +29,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::certs::{resolve_tls_assets, ReadBuffered};
+use crate::certs::{LiveTlsState, ReadBuffered};
 
 const XMPP_SERVER: &str = "127.0.0.1";
 const STREAM_NS: &str = "http://etherx.jabber.org/streams";
@@ -324,6 +322,7 @@ pub async fn start_prosody_daemon(
         cert_dir,
         custom_origin,
         allow_localhost_dev,
+        LiveTlsState::new(),
     )
     .await;
 }
@@ -377,30 +376,16 @@ pub async fn start_xmpp_server(
     cert_dir: std::path::PathBuf,
     custom_origin: Option<String>,
     allow_localhost_dev: bool,
+    live_tls: LiveTlsState,
 ) {
     let clients: ClientRoutes = Arc::new(Mutex::new(HashMap::new()));
     let rooms: RoomRegistry = Arc::new(Mutex::new(HashMap::new()));
 
-    // SEC-002: runtime cert resolution with ephemeral fallback (fail-closed).
-    let (certs, key) = match resolve_tls_assets(&cert_dir) {
-        Ok(assets) => assets,
-        Err(e) => {
-            eprintln!("XMPP TLS failure (fail-closed, server NOT started): {}", e);
-            return;
-        }
-    };
-    let config = match ServerConfig::builder_with_provider(Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())
-        .and_then(|b| b.with_no_client_auth().with_single_cert(certs, key).map_err(|e| e.to_string()))
-    {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("XMPP TLS config rejected (fail-closed): {}", e);
-            return;
-        }
-    };
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    // SEC-002 / Live hot-reload: initialize shared TlsAcceptor (fail-closed).
+    if let Err(e) = live_tls.get_or_init(&cert_dir) {
+        eprintln!("XMPP TLS failure (fail-closed, server NOT started): {}", e);
+        return;
+    }
 
     if listener_v6.is_some() {
         println!("XMPP server listening on wss://home.iyou.me:5222 (127.0.0.1:5222 + [::1]:5222)");
@@ -414,7 +399,10 @@ pub async fn start_xmpp_server(
                 match result {
                     Ok((stream, peer)) => {
                         println!("XMPP connection from {:?}", peer);
-                        let acceptor = acceptor.clone();
+                        let Some(acceptor) = live_tls.current() else {
+                            eprintln!("XMPP live TLS acceptor unavailable; dropping {:?}", peer);
+                            continue;
+                        };
                         let pass = xmpp_pass.clone();
                         let clients = clients.clone();
                         let rooms = rooms.clone();
