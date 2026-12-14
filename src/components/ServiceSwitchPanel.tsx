@@ -98,6 +98,16 @@ export default function ServiceSwitchPanel() {
   const [showTechDetails, setShowTechDetails] = useState(false);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [authorMirroring, setAuthorMirroring] = useState(false);
+  const [authorMirrorStatus, setAuthorMirrorStatus] = useState<{
+    events_mirrored: number;
+    blobs_mirrored: number;
+    last_author_mirror_at: number;
+  }>({ events_mirrored: 0, blobs_mirrored: 0, last_author_mirror_at: 0 });
+  const [authorMirrorFeedback, setAuthorMirrorFeedback] = useState<{
+    kind: "success" | "error";
+    message: string;
+  } | null>(null);
   const [tlsStatus, setTlsStatus] = useState<TlsStatus | null>(null);
   const [caBusy, setCaBusy] = useState(false);
   const [tlsRefreshBusy, setTlsRefreshBusy] = useState(false);
@@ -110,13 +120,20 @@ export default function ServiceSwitchPanel() {
   useEffect(() => {
     const loadSettings = async () => {
       try {
-        const [settings, statuses, tls, adminProbe] = await Promise.all([
+        const [settings, statuses, tls, adminProbe, prefs] = await Promise.all([
           invoke<Record<string, boolean>>("get_auto_start_settings"),
           invoke<Record<string, ServiceStatus>>("get_service_statuses"),
           invoke<TlsStatus>("get_tls_status").catch(() => null),
           invoke<{ authorized?: boolean }>("admin_probe", { satelliteId: "" }).catch(() => null),
+          invoke<{ last_author_mirror_at?: number | null }>("get_user_preferences").catch(() => null),
         ]);
         if (tls) setTlsStatus(tls);
+        if (typeof prefs?.last_author_mirror_at === "number" && prefs.last_author_mirror_at > 0) {
+          setAuthorMirrorStatus((prev) => ({
+            ...prev,
+            last_author_mirror_at: Math.max(prev.last_author_mirror_at, prefs.last_author_mirror_at ?? 0),
+          }));
+        }
         setAdminAuthorized(Boolean(adminProbe?.authorized));
         setAutoStart((prev) => {
           const merged = { ...prev };
@@ -142,10 +159,29 @@ export default function ServiceSwitchPanel() {
         setTlsStatus(event.payload);
       }
     });
+    const unlistenMirrorPromise = listen<{
+      events_mirrored?: number;
+      blobs_mirrored?: number;
+      last_author_mirror_at?: number;
+    }>("mirror://author-synced", (event) => {
+      if (!disposed && event.payload) {
+        setAuthorMirrorStatus({
+          events_mirrored: Number(event.payload.events_mirrored ?? 0),
+          blobs_mirrored: Number(event.payload.blobs_mirrored ?? 0),
+          last_author_mirror_at: Number(event.payload.last_author_mirror_at ?? 0),
+        });
+        invoke<SyncStatus>("get_sync_status")
+          .then((s) => {
+            if (!disposed && s) setSyncStatus(s);
+          })
+          .catch(() => {});
+      }
+    });
 
     return () => {
       disposed = true;
       unlistenTlsPromise.then((unlisten) => unlisten()).catch(() => {});
+      unlistenMirrorPromise.then((unlisten) => unlisten()).catch(() => {});
     };
   }, []);
 
@@ -172,6 +208,42 @@ export default function ServiceSwitchPanel() {
       console.error("Sync failed:", error);
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const handleMirrorOwnAuthorNow = async () => {
+    setAuthorMirroring(true);
+    setAuthorMirrorFeedback(null);
+    try {
+      const res = await invoke<{
+        events_mirrored?: number;
+        blobs_mirrored?: number;
+        last_author_mirror_at?: number;
+      }>("sync_own_author_events_now");
+      const eventsCount = Number(res?.events_mirrored ?? 0);
+      const blobsCount = Number(res?.blobs_mirrored ?? 0);
+      const lastTs = Number(res?.last_author_mirror_at ?? 0);
+      setAuthorMirrorStatus({
+        events_mirrored: eventsCount,
+        blobs_mirrored: blobsCount,
+        last_author_mirror_at: lastTs,
+      });
+      const status = await invoke<SyncStatus>("get_sync_status").catch(() => null);
+      if (status) setSyncStatus(status);
+      setAuthorMirrorFeedback({
+        kind: "success",
+        message: `Mirrored ${eventsCount} note${eventsCount === 1 ? "" : "s"} and ${blobsCount} blob${blobsCount === 1 ? "" : "s"} from upstream relay.`,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setAuthorMirrorFeedback({
+        kind: "error",
+        message: msg.includes("ERR_ENCLAVE_LOCKED")
+          ? "Unlock your enclave before mirroring own-author relay posts."
+          : `Relay mirror failed: ${msg}`,
+      });
+    } finally {
+      setAuthorMirroring(false);
     }
   };
 
@@ -794,6 +866,101 @@ export default function ServiceSwitchPanel() {
                   {syncing ? "\u23F3 Syncing\u2026" : "\uD83D\uDD04 Sync Now"}
                 </button>
               </div>
+            </div>
+
+            {/* Own-Author Relay Mirror Status Row */}
+            <div
+              data-testid="own-author-mirror-card"
+              style={{
+                marginTop: "0.85rem",
+                paddingTop: "0.85rem",
+                borderTop: "1px solid rgba(16, 185, 129, 0.25)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "0.5rem",
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  flexWrap: "wrap",
+                  gap: "0.75rem",
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: "0.88rem", color: "var(--text-primary)" }}>
+                    📡 Own-Author Relay Mirror
+                  </div>
+                  <div
+                    data-testid="author-mirror-last-synced"
+                    style={{
+                      fontSize: "0.78rem",
+                      color: "var(--text-muted)",
+                      marginTop: "0.15rem",
+                    }}
+                  >
+                    Last mirrored:{" "}
+                    {authorMirrorStatus.last_author_mirror_at > 0
+                      ? formatSyncTime(authorMirrorStatus.last_author_mirror_at)
+                      : "Never"}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: "0.85rem", flexWrap: "wrap" }}>
+                  <div
+                    data-testid="author-mirror-counters"
+                    style={{
+                      fontSize: "0.78rem",
+                      color: "var(--text-secondary)",
+                      fontFamily: "monospace",
+                    }}
+                  >
+                    Mirrored: {authorMirrorStatus.events_mirrored} notes | {authorMirrorStatus.blobs_mirrored} blobs
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="mirror-own-author-btn"
+                    onClick={handleMirrorOwnAuthorNow}
+                    disabled={authorMirroring}
+                    style={{
+                      fontSize: "0.8rem",
+                      padding: "0.35rem 0.75rem",
+                      borderRadius: "6px",
+                      border: "1px solid var(--border-card)",
+                      background: "var(--surface-card)",
+                      color: "var(--text-primary)",
+                      fontWeight: 600,
+                      cursor: authorMirroring ? "not-allowed" : "pointer",
+                      opacity: authorMirroring ? 0.6 : 1,
+                    }}
+                  >
+                    {authorMirroring ? "⏳ Mirroring…" : "↻ Mirror My Relay Posts"}
+                  </button>
+                </div>
+              </div>
+              {authorMirrorFeedback && (
+                <div
+                  data-testid="author-mirror-feedback"
+                  role="status"
+                  style={{
+                    padding: "0.4rem 0.65rem",
+                    borderRadius: "6px",
+                    fontSize: "0.76rem",
+                    background:
+                      authorMirrorFeedback.kind === "error"
+                        ? "rgba(239, 68, 68, 0.14)"
+                        : "rgba(16, 185, 129, 0.14)",
+                    border:
+                      authorMirrorFeedback.kind === "error"
+                        ? "1px solid rgba(239, 68, 68, 0.35)"
+                        : "1px solid rgba(16, 185, 129, 0.35)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {authorMirrorFeedback.message}
+                </div>
+              )}
             </div>
           </div>
 

@@ -196,6 +196,14 @@ pub struct UserPreferences {
     /// (defaults to `certs::DEFAULT_OTA_CERT_BUNDLE_URL`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ota_cert_bundle_url: Option<String>,
+    /// Optional custom upstream Nostr relay URL for own-author self-healing
+    /// mirror (defaults to `wss://relay.iyou.me`; loopback URLs are ignored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_relay_url: Option<String>,
+    /// High-water mark (Unix timestamp) of the last own-author relay mirror
+    /// catch-up pass (non-security preference; updated automatically).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_author_mirror_at: Option<u64>,
 }
 
 pub fn default_enclave_lock_mode() -> String {
@@ -247,6 +255,8 @@ impl Default for UserPreferences {
             custom_origin: None,
             allow_localhost_dev_origins: false,
             ota_cert_bundle_url: None,
+            custom_relay_url: None,
+            last_author_mirror_at: None,
         }
     }
 }
@@ -767,6 +777,7 @@ fn wipe_and_regenerate_vault_at_dir(
     prefs.app_lock_prf_hash = None;
     prefs.seed_backup_confirmed = false;
     prefs.active_sovereign_did = None;
+    prefs.last_author_mirror_at = None;
     let prefs_json = serde_json::to_string(&prefs)
         .map_err(|e| format!("Failed to serialize reset preferences: {}", e))?;
     std::fs::write(&prefs_path, prefs_json)
@@ -799,6 +810,11 @@ fn wipe_and_regenerate_vault(
     }
     state.clear_biometric_proof();
     grace::clear_grace_session(&state.grace_session);
+    if let Ok(mut signals) = state.shutdown_signals.lock() {
+        if let Some(tx) = signals.remove("AuthorMirror") {
+            let _ = tx.send(true);
+        }
+    }
 
     let data_dir = app
         .path()
@@ -1105,6 +1121,16 @@ async fn start_ready_services(
         let mesh_app = app.clone();
         tauri::async_runtime::spawn(async move {
             pairing_transport::start_persistent_pairing_mesh_listener(mesh_app, rx).await;
+        });
+    }
+
+    // Background own-author relay & Blossom self-healing mirror (L1/L2+ only; L0 excluded)
+    if !state.shutdown_signals.lock().unwrap().contains_key("AuthorMirror") {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        state.shutdown_signals.lock().unwrap().insert("AuthorMirror".to_string(), tx);
+        let mirror_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            nostr_relay::start_own_author_mirror_loop(mirror_app, rx).await;
         });
     }
 
@@ -5260,6 +5286,21 @@ fn get_sync_status(app: AppHandle) -> Result<SyncStatus, String> {
     })
 }
 
+/// One-shot manual trigger for the own-author Nostr relay & Blossom mirror.
+/// Enclave-lock gated (`ERR_ENCLAVE_LOCKED`); queries strictly the user's
+/// non-anchor L1/L2+ pubkeys and returns `{ events_mirrored, blobs_mirrored,
+/// last_author_mirror_at }`.
+#[tauri::command]
+async fn sync_own_author_events_now(app: AppHandle) -> Result<serde_json::Value, String> {
+    if enclave_is_locked(&app) {
+        return Err(
+            "ERR_ENCLAVE_LOCKED: Unlock iyou_home before mirroring own-author relay events"
+                .to_string(),
+        );
+    }
+    nostr_relay::sync_own_author_events_once(&app).await
+}
+
 #[tauri::command]
 async fn trigger_manual_sync(
     app: AppHandle,
@@ -6028,6 +6069,16 @@ pub fn run() {
                         pairing_transport::start_persistent_pairing_mesh_listener(mesh_app, rx).await;
                     });
                 }
+
+                // Spawn background own-author relay & Blossom self-healing mirror (L1/L2+ only)
+                if !state.shutdown_signals.lock().unwrap().contains_key("AuthorMirror") {
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    state.shutdown_signals.lock().unwrap().insert("AuthorMirror".to_string(), tx);
+                    let mirror_app = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        nostr_relay::start_own_author_mirror_loop(mirror_app, rx).await;
+                    });
+                }
             }
 
             // Native System Tray
@@ -6177,6 +6228,7 @@ pub fn run() {
             get_local_blobs_count,
             get_sync_status,
             trigger_manual_sync,
+            sync_own_author_events_now,
             get_ecosystem_footprint,
             dispatch_nostr_event,
             create_ephemeral_burner_cmd,
@@ -6357,6 +6409,8 @@ mod tests {
             custom_origin: Some("https://satellite.example.org".to_string()),
             allow_localhost_dev_origins: false,
             ota_cert_bundle_url: None,
+            custom_relay_url: None,
+            last_author_mirror_at: Some(1760000000),
         };
 
         let json = serde_json::to_string(&prefs).expect("Should serialize");

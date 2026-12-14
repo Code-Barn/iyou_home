@@ -130,6 +130,12 @@ function installDefaultMocks(tlsStatus: TlsStatus) {
           spki_sha256: "f".repeat(64),
           warning: null,
         });
+      case "sync_own_author_events_now":
+        return Promise.resolve({
+          events_mirrored: 4,
+          blobs_mirrored: 2,
+          last_author_mirror_at: Math.floor(Date.now() / 1000),
+        });
       default:
         return Promise.resolve(null);
     }
@@ -286,6 +292,59 @@ describe("ServiceSwitchPanel — SEC-002 Local Enclave CA & X.509 Hygiene UI", (
       expect(mockInvoke).toHaveBeenCalledWith("refresh_tls_cert_bundle", { force: true });
       expect(screen.getByTestId("tls-spki-sha256")).toHaveTextContent("ffffffffffffffff");
       expect(screen.getByTestId("local-ca-feedback")).toHaveTextContent(/hot-reloaded live/i);
+    });
+  });
+
+  it("invokes sync_own_author_events_now on Mirror My Relay Posts and updates counters on mirror://author-synced", async () => {
+    installDefaultMocks({
+      is_production_cert: true,
+      domain: "home.iyou.me",
+      cert_path: "/mock/certs/production.crt",
+      cert_mode: "production",
+      expires_at: "2027-03-15T00:00:00+00:00",
+      expires_at_unix: Math.floor(Date.now() / 1000) + 90 * 24 * 3600,
+      is_expired: false,
+      spki_sha256: "1234567890abcdef".repeat(4),
+      warning: null,
+    });
+
+    render(<ServiceSwitchPanel />);
+
+    const mirrorBtn = await screen.findByTestId("mirror-own-author-btn");
+    expect(mirrorBtn).toHaveTextContent(/Mirror My Relay Posts/i);
+    expect(listenHandlers["mirror://author-synced"]).toBeDefined();
+
+    // 1. Live push event updates Own-Author Relay Mirror counters
+    await act(async () => {
+      listenHandlers["mirror://author-synced"]({
+        payload: {
+          events_mirrored: 3,
+          blobs_mirrored: 1,
+          last_author_mirror_at: Math.floor(Date.now() / 1000),
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("author-mirror-counters")).toHaveTextContent(
+        "Mirrored: 3 notes | 1 blobs",
+      );
+      expect(screen.getByTestId("author-mirror-last-synced")).toHaveTextContent(/Just now/i);
+    });
+
+    // 2. Clicking manual button invokes sync_own_author_events_now and updates counters + feedback
+    await act(async () => {
+      fireEvent.click(mirrorBtn);
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("sync_own_author_events_now");
+      expect(screen.getByTestId("author-mirror-counters")).toHaveTextContent(
+        "Mirrored: 4 notes | 2 blobs",
+      );
+      expect(screen.getByTestId("author-mirror-feedback")).toHaveTextContent(
+        /Mirrored 4 notes and 2 blobs/i,
+      );
     });
   });
 });

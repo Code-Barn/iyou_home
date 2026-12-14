@@ -2278,6 +2278,31 @@ pub fn list_dependents(vault: &VaultStore) -> Vec<DependentProfile> {
     vault.dependents.clone()
 }
 
+/// Collect deduplicated, lowercase 64-character hex Nostr public keys for all
+/// non-anchor personal profiles (`level` in `1..=2`, `derivation_index >= 1`,
+/// `!is_system_reserved`, `!is_anchor()`).
+///
+/// Strictly excludes Level 0 Anchor (`index == 0`), Level 3 roles, Level 4
+/// businesses, and dependents to preserve air-gap isolation.
+pub fn collect_mirrorable_nostr_pubkeys(vault: &VaultStore) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in &vault.profiles {
+        if p.is_system_reserved
+            || p.is_anchor()
+            || p.level < 1
+            || p.level > 2
+            || p.derivation_index < 1
+        {
+            continue;
+        }
+        let pk = p.nostr_pubkey_hex.trim().to_ascii_lowercase();
+        if pk.len() == 64 && pk.bytes().all(|b| b.is_ascii_hexdigit()) && !out.contains(&pk) {
+            out.push(pk);
+        }
+    }
+    out
+}
+
 pub fn revoke_dependent_profile(
     vault: &mut VaultStore,
     dependent_id: &str,
