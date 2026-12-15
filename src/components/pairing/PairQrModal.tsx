@@ -91,9 +91,24 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
   const [soleCustodyConfirmed, setSoleCustodyConfirmed] = useState(false);
   const [reauthBusy, setReauthBusy] = useState(false);
 
+  const [qrEnlarged, setQrEnlarged] = useState(false);
+
   const frameRef = useRef<PairFrame | null>(null);
   const statusRef = useRef<PairStatus>("idle");
   const closeTimer = useRef<number | null>(null);
+  // Refs mirror offline state so the `pair://status` listener (registered
+  // once per open) can guard against auto-closing Step 3 without stale
+  // closure values.
+  const offlineBusyRef = useRef(false);
+  const offlineSealedRef = useRef<OfflineSealedResponse | null>(null);
+
+  useEffect(() => {
+    offlineBusyRef.current = offlineBusy;
+  }, [offlineBusy]);
+
+  useEffect(() => {
+    offlineSealedRef.current = offlineSealed;
+  }, [offlineSealed]);
 
   useEffect(() => {
     frameRef.current = frame;
@@ -129,6 +144,8 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
     setOfflineError(null);
     setOfflineInput("");
     setOfflineSealed(null);
+    offlineSealedRef.current = null;
+    setQrEnlarged(false);
     setReauthPayload(null);
     setSoleCustodyConfirmed(false);
     setRelayStatus("connecting");
@@ -178,7 +195,13 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
     let cancelled = false;
     let unlisten: UnlistenFn | undefined;
     listen<PairedDeviceRecord>("pair://status", (event) => {
-      if (!cancelled) enterVerified(event.payload);
+      if (cancelled) return;
+      // Offline Step 3 guard: while an offline response is being processed
+      // or the sealed Step 3 QR is awaiting a phone scan, do NOT auto-close
+      // on `pair://status` — stay in Step 3 (`offlineSealed` visible) until
+      // the user explicitly clicks Finish Pairing.
+      if (offlineBusyRef.current || offlineSealedRef.current !== null) return;
+      enterVerified(event.payload);
     })
       .then((fn) => {
         if (cancelled) fn();
@@ -253,12 +276,14 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
       return;
     }
     setOfflineBusy(true);
+    offlineBusyRef.current = true;
     setOfflineError(null);
     try {
       const res = await invoke<OfflineSealedResponse>("pair_process_offline_response", {
         responseUriOrJson: offlineInput.trim(),
       });
       setOfflineSealed(res);
+      offlineSealedRef.current = res;
       onPaired();
     } catch (e: any) {
       const msg = typeof e === "string" ? e : e?.message ?? String(e);
@@ -277,6 +302,7 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
       setOfflineError(msg);
     } finally {
       setOfflineBusy(false);
+      offlineBusyRef.current = false;
     }
   };
 
@@ -294,6 +320,7 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
       });
       if (offlineInput.trim()) {
         setOfflineSealed(res);
+        offlineSealedRef.current = res;
       }
       setReauthPayload(null);
       onPaired();
@@ -313,7 +340,7 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
       <div
         className="modal-content"
         onClick={(e) => e.stopPropagation()}
-        style={{ maxWidth: "540px" }}
+        style={{ maxWidth: "620px" }}
       >
         <h3 style={{ marginTop: 0 }}>{"\uD83D\uDCF1"} Pair Mobile Device</h3>
 
@@ -696,24 +723,51 @@ export default function PairQrModal({ open, onClose, onPaired }: Props) {
                       <strong>Step 3:</strong> Scan this sealed seed QR code with <strong>iyou_mobile_swift</strong> to finalize master seed import.
                     </p>
                     <div
+                      data-testid="offline-sealed-qr-container"
                       style={{
                         display: "inline-block",
-                        padding: "8px",
-                        background: "#fff",
+                        padding: "16px",
+                        background: "#ffffff",
                         border: "1px solid #e5e7eb",
                         borderRadius: "8px",
                         marginBottom: "0.75rem",
+                        width: qrEnlarged ? "min(500px, 84vmin)" : undefined,
+                        boxSizing: "border-box",
                       }}
                     >
                       <img
                         src={offlineSealed.sealed_qr_png_b64}
                         alt="Sealed seed QR code"
-                        width={220}
-                        height={220}
-                        style={{ display: "block" }}
+                        data-testid="offline-sealed-qr-img"
+                        style={{
+                          display: "block",
+                          width: qrEnlarged ? "min(500px, 84vmin)" : "min(340px, 76vw)",
+                          height: qrEnlarged ? "min(500px, 84vmin)" : "min(340px, 76vw)",
+                          maxWidth: "100%",
+                          padding: "16px",
+                          background: "#ffffff",
+                          boxSizing: "border-box",
+                          imageRendering: "pixelated",
+                        }}
                       />
                     </div>
                     <div style={{ display: "flex", gap: "0.5rem", justifyContent: "center", alignItems: "center", flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        data-testid="enlarge-qr-btn"
+                        onClick={() => setQrEnlarged((v) => !v)}
+                        style={{
+                          fontSize: "0.76rem",
+                          padding: "0.35rem 0.65rem",
+                          background: "#f1f5f9",
+                          border: "1px solid #cbd5e1",
+                          borderRadius: "6px",
+                          cursor: "pointer",
+                          fontWeight: 600,
+                        }}
+                      >
+                        {qrEnlarged ? "Shrink QR" : "Enlarge QR"}
+                      </button>
                       <button
                         onClick={() => {
                           void navigator.clipboard.writeText(offlineSealed.sealed_uri);

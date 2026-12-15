@@ -246,6 +246,22 @@ pub struct ManifestSyncPayload {
     pub personas: Vec<PairingManifestPersona>,
     #[serde(default)]
     pub removed_profile_ids: Vec<String>,
+    /// Desktop's canonical L1 DID (shared-seed derivation index 1), so a
+    /// reinstalled mobile companion can automatically restore
+    /// `pairedHomeDeviceDid` on `Sync Now` pull. Absent on legacy payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_device_did: Option<String>,
+}
+
+/// Normalize a user/mobiled-supplied verification code: trim whitespace,
+/// strip internal spaces and hyphens, and ASCII-uppercase the remainder.
+/// Accepts e.g. `"geck3b"`, `"gec-k3b"`, and `" GEC K3B "` all as `"GECK3B"`.
+pub fn normalize_verification_code(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect::<String>()
+        .to_ascii_uppercase()
 }
 
 /// Build a manifest-sync payload from the current vault snapshot.
@@ -253,11 +269,21 @@ pub fn build_manifest_sync_payload(
     vault_store: &crate::vault::VaultStore,
     removed_profile_ids: &[String],
 ) -> ManifestSyncPayload {
+    // Canonical home DID: the shared-seed L1 derivation (index 1) — the same
+    // DID mobile companions target for `kind: 30078` manifest sync after a
+    // reinstall. Fall back to the vault's public (Level 1) persona DID when
+    // the root seed cannot be decoded (e.g. synthetic test vaults).
+    let home_device_did = crate::vault::decode_root_seed(vault_store)
+        .ok()
+        .filter(|seed| seed.len() == 32)
+        .map(|seed| crate::vault::derive_deterministic_keypair(&seed, 1).did)
+        .or_else(|| vault_store.public_persona().map(|p| p.did.clone()));
     ManifestSyncPayload {
         ver: 1,
         exported_at: unix_now(),
         personas: personas_from_vault(vault_store),
         removed_profile_ids: removed_profile_ids.to_vec(),
+        home_device_did,
     }
 }
 
@@ -409,9 +435,16 @@ fn generate_verification_code() -> String {
 // ---------- QR / PNG rendering ----------
 
 /// Render an offline deep-link URI as a base64-encoded PNG data URL.
+/// Dense URIs (>256 bytes, e.g. sealed-seed / manifest-sync envelopes) use
+/// `EcLevel::L` to cut module count ~20–25% for camera scannability; short
+/// URIs keep the default `EcLevel::M` robustness.
 pub fn render_qr_png_b64(uri: &str) -> Result<String, String> {
-    let code = qrcode::QrCode::new(uri.as_bytes())
-        .map_err(|e| format!("QR encode failed: {}", e))?;
+    let code = if uri.len() > 256 {
+        qrcode::QrCode::with_error_correction_level(uri.as_bytes(), qrcode::EcLevel::L)
+    } else {
+        qrcode::QrCode::new(uri.as_bytes())
+    }
+    .map_err(|e| format!("QR encode failed: {}", e))?;
     let modules = code.to_colors();
     let n = code.width();
 
@@ -744,7 +777,7 @@ pub fn seal_seed_for_device(
         if now >= frame.expires_at {
             return Err("Pairing frame expired — refresh the QR code".to_string());
         }
-        if frame.verification_code != verification_code.trim().to_uppercase() {
+        if frame.verification_code != normalize_verification_code(verification_code) {
             return Err("Verification code mismatch".to_string());
         }
 
@@ -961,7 +994,7 @@ pub fn reauth_required_for_device(
         guard
             .get(frame_id)
             .map(|f| f.verification_code.clone())
-            .unwrap_or_else(|| verification_code.trim().to_uppercase())
+            .unwrap_or_else(|| normalize_verification_code(verification_code))
     };
 
     Ok(Some(ReauthRequiredPayload {
@@ -1613,6 +1646,7 @@ mod tests {
                 nostr_pubkey_hex: Some("11".repeat(32)),
             }],
             removed_profile_ids: vec!["burner_gone".to_string()],
+            home_device_did: Some("did:key:z6Mkprimary".to_string()),
         }
     }
 
@@ -1752,5 +1786,78 @@ mod tests {
         let json = serde_json::to_string(&payload).unwrap();
         assert!(!json.contains("root_seed"));
         assert!(!json.contains(&hex::encode(root_seed)));
+        // Canonical L1 home DID (shared-seed derivation index 1) is populated.
+        let expected_home = crate::vault::derive_deterministic_keypair(&root_seed, 1).did;
+        assert_eq!(payload.home_device_did.as_deref(), Some(expected_home.as_str()));
+    }
+
+    #[test]
+    fn test_normalize_verification_code_accepts_lowercase_hyphen_and_space() {
+        assert_eq!(normalize_verification_code("geck3b"), "GECK3B");
+        assert_eq!(normalize_verification_code("gec-k3b"), "GECK3B");
+        assert_eq!(normalize_verification_code(" GEC K3B "), "GECK3B");
+        assert_eq!(normalize_verification_code("  gec-k 3b\t"), "GECK3B");
+        assert_eq!(normalize_verification_code("GECK3B"), "GECK3B");
+        assert_eq!(normalize_verification_code(""), "");
+        assert_eq!(normalize_verification_code(" - "), "");
+    }
+
+    #[test]
+    fn test_render_qr_png_b64_dense_uri_uses_eclevel_l() {
+        // Dense (>256-byte) URI: must render cleanly at EcLevel::L (fewer
+        // modules than the EcLevel::M rendering produced by `QrCode::new`).
+        let dense_uri = format!(
+            "iyouhome://manifest-sync?payload={}",
+            "A".repeat(320)
+        );
+        assert!(dense_uri.len() > 256);
+        let rendered = render_qr_png_b64(&dense_uri).expect("dense QR must render");
+        let png = base64
+            .decode(rendered.strip_prefix("data:image/png;base64,").unwrap())
+            .expect("qr_png_b64 must decode");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        // PNG IHDR width (bytes 16..20, big-endian) must match the EcLevel::L
+        // module count (+ 4-module quiet zone each side) at 8px/module.
+        let l_code =
+            qrcode::QrCode::with_error_correction_level(dense_uri.as_bytes(), qrcode::EcLevel::L)
+                .unwrap();
+        let m_code = qrcode::QrCode::new(dense_uri.as_bytes()).unwrap();
+        assert!(l_code.width() <= m_code.width());
+        let png_width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        assert_eq!(png_width, ((l_code.width() + 8) * 8) as u32);
+
+        // Short URIs still render (default EcLevel::M path).
+        let short = render_qr_png_b64("iyouhome://pair?frame_id=abc").unwrap();
+        assert!(short.starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn test_manifest_sync_payload_home_device_did_backward_compat() {
+        // Legacy payloads without `home_device_did` deserialize as `None`.
+        let legacy = r#"{"ver":1,"exported_at":1763720000,"personas":[],"removed_profile_ids":[]}"#;
+        let parsed: ManifestSyncPayload = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.home_device_did, None);
+
+        // `None` is omitted from serialization (skip_serializing_if).
+        let json = serde_json::to_string(&parsed).unwrap();
+        assert!(!json.contains("home_device_did"));
+
+        // `Some(_)` round-trips.
+        let with_home = ManifestSyncPayload {
+            home_device_did: Some("did:key:z6MkHomeL1".to_string()),
+            ..parsed.clone()
+        };
+        let json = serde_json::to_string(&with_home).unwrap();
+        assert!(json.contains("\"home_device_did\":\"did:key:z6MkHomeL1\""));
+        let roundtrip: ManifestSyncPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.home_device_did.as_deref(), Some("did:key:z6MkHomeL1"));
+
+        // Sample payload carries the home DID through a sealed roundtrip.
+        let root_seed = [0x5au8; 32];
+        let envelope =
+            seal_manifest_sync_envelope(&root_seed, "did:key:z6MkMobile", &sample_manifest_sync_payload())
+                .unwrap();
+        let opened = open_manifest_sync_envelope(&root_seed, &envelope).unwrap();
+        assert_eq!(opened.home_device_did.as_deref(), Some("did:key:z6Mkprimary"));
     }
 }

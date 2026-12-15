@@ -729,7 +729,7 @@ pub fn handle_incoming_mobile_handshake(
     let mobile_x25519_pub_hex = mobile_x25519_pub_hex.trim();
     let device_did = device_did.trim();
     let device_name = device_name.trim();
-    let verification_code = verification_code.trim().to_uppercase();
+    let verification_code = pairing::normalize_verification_code(verification_code);
 
     if frame_id.is_empty() {
         return Err("frame_id must not be empty".to_string());
@@ -800,15 +800,22 @@ pub fn verify_nostr_event_signature(event: &serde_json::Value) -> Result<bool, S
 }
 
 /// Helper to publish a sealed envelope to relay on behalf of a frame.
+/// Awaits the relay's matching `["OK", event_id, true]` acknowledgement
+/// (bounded 5s, mirroring `publish_manifest_sync_to_devices`) and sends a
+/// clean WebSocket `Close` before returning — never fire-and-forget.
 pub async fn publish_sealed_envelope_to_relay(
     relay_url: &str,
     frame_id: &str,
     mobile_pubkey: &str,
     envelope: &SealedSeedEnvelope,
 ) -> Result<(), String> {
-    let (mut ws_stream, _) = tokio_tungstenite::connect_async(relay_url)
-        .await
-        .map_err(|e| format!("Failed to connect to relay: {}", e))?;
+    let (mut ws_stream, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(relay_url),
+    )
+    .await
+    .map_err(|_| "Failed to connect to relay: connection timed out".to_string())?
+    .map_err(|e| format!("Failed to connect to relay: {}", e))?;
     let ephemeral_signing_key = SecpSigningKey::random(&mut OsRng);
     let envelope_json = serde_json::to_string(envelope)
         .map_err(|e| format!("Envelope serialization error: {}", e))?;
@@ -822,12 +829,50 @@ pub async fn publish_sealed_envelope_to_relay(
         tags,
         &envelope_json,
     )?;
+    let event_id = signed_event
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let out_msg = serde_json::json!(["EVENT", signed_event]);
     ws_stream
         .send(Message::Text(out_msg.to_string()))
         .await
         .map_err(|e| format!("Failed to send event to relay: {}", e))?;
-    Ok(())
+
+    // Await the relay `OK` for this event id (bounded 5s wait).
+    let mut acked = false;
+    let mut reject_reason: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(deadline, ws_stream.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if val.get(0).and_then(|v| v.as_str()) == Some("OK")
+                        && val.get(1).and_then(|v| v.as_str()) == Some(event_id.as_str())
+                    {
+                        if val.get(2).and_then(|v| v.as_bool()) == Some(true) {
+                            acked = true;
+                        } else {
+                            reject_reason = Some(text.clone());
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(_) => break,
+            Err(_) => break,
+        }
+    }
+    let _ = ws_stream.send(Message::Close(None)).await;
+
+    if acked {
+        Ok(())
+    } else if let Some(reason) = reject_reason {
+        Err(format!("Relay rejected sealed envelope: {}", reason))
+    } else {
+        Err("Relay OK acknowledgement timed out for sealed envelope".to_string())
+    }
 }
 
 fn root_seed_array(vault: &crate::vault::VaultStore) -> Result<[u8; 32], String> {
@@ -1124,13 +1169,12 @@ pub fn parse_offline_response_input(
             .unwrap_or("Mobile Companion")
             .trim()
             .to_string();
-        let code = val
-            .get("verification_code")
-            .or_else(|| val.get("code"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_uppercase();
+        let code = pairing::normalize_verification_code(
+            val.get("verification_code")
+                .or_else(|| val.get("code"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
 
         if frame_id.is_empty() {
             return Err("JSON payload missing 'frame_id'".to_string());
@@ -1171,7 +1215,7 @@ pub fn parse_offline_response_input(
                 }
                 "did" | "device_did" => did = val.trim().to_string(),
                 "name" | "device_name" => name = val.trim().to_string(),
-                "code" | "verification_code" => code = val.trim().to_uppercase(),
+                "code" | "verification_code" => code = pairing::normalize_verification_code(&val),
                 _ => {}
             }
         }
@@ -1257,12 +1301,27 @@ pub async fn start_pairing_relay_listener(
 
     emit_status("connecting", Some("Connecting to relay...".to_string()));
 
-    let ws_stream = match tokio_tungstenite::connect_async(&relay_url).await {
-        Ok((ws, _)) => ws,
-        Err(e) => {
+    let ws_stream = match tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(&relay_url),
+    )
+    .await
+    {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(e)) => {
             eprintln!(
                 "[iyou_home] Pairing relay connection failed ({}) — fallback to offline QR mode",
                 e
+            );
+            emit_status(
+                "offline",
+                Some("Relay unreachable — use Air-Gapped QR Response".to_string()),
+            );
+            return;
+        }
+        Err(_) => {
+            eprintln!(
+                "[iyou_home] Pairing relay connection timed out — fallback to offline QR mode"
             );
             emit_status(
                 "offline",
@@ -1279,8 +1338,12 @@ pub async fn start_pairing_relay_listener(
 
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
 
-    // Subscribe to events: ["REQ", "pair_<frame_id>", {"kinds": [24133], "#d": [frame_id]}, {"kinds": [9113]}]
+    // Subscribe to events: ["REQ", "pair_<frame_id>", {"kinds": [24133], "#d": [frame_id]}, {"kinds": [9113], "since": now-3600}]
+    // The 9113 revocation filter is scoped with `since` (last hour) so the
+    // ephemeral listener does not replay the relay's full revocation history;
+    // `start_persistent_pairing_mesh_listener` handles ongoing revocations.
     let sub_id = format!("pair_{}", frame_id);
+    let now_secs = pairing::unix_now();
     let req_msg = serde_json::json!([
         "REQ",
         sub_id,
@@ -1289,7 +1352,8 @@ pub async fn start_pairing_relay_listener(
             "#d": [frame_id]
         },
         {
-            "kinds": [9113]
+            "kinds": [9113],
+            "since": now_secs.saturating_sub(3600)
         }
     ]);
 
@@ -1322,8 +1386,23 @@ pub async fn start_pairing_relay_listener(
             msg = ws_receiver.next() => {
                 let msg = match msg {
                     Some(Ok(m)) => m,
-                    _ => break,
+                    _ => {
+                        // Stream closed unexpectedly mid-TTL: surface offline
+                        // so the UI falls back to the air-gapped QR flow.
+                        emit_status(
+                            "offline",
+                            Some("Relay connection closed — use Air-Gapped QR Response".to_string()),
+                        );
+                        break;
+                    }
                 };
+                if matches!(msg, Message::Close(_)) {
+                    emit_status(
+                        "offline",
+                        Some("Relay connection closed — use Air-Gapped QR Response".to_string()),
+                    );
+                    break;
+                }
 
                 if let Message::Text(text) = msg {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -1343,6 +1422,13 @@ pub async fn start_pairing_relay_listener(
 
                                 if event.get("kind").and_then(|k| k.as_u64()) == Some(NOSTR_KIND_PAIRING) {
                                     if let Some(content_str) = event.get("content").and_then(|c| c.as_str()) {
+                                        // Ignore self-echoed sealed envelopes: our own
+                                        // outbound kind 24133 event (containing
+                                        // `ciphertext_b64`) echoes back on this
+                                        // subscription and is not a mobile handshake.
+                                        if content_str.contains("ciphertext_b64") {
+                                            continue;
+                                        }
                                         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content_str) {
                                             // 1. Inbound Mobile Sync Delta
                                             if parsed.get("item_id").is_some()
@@ -1399,6 +1485,14 @@ pub async fn start_pairing_relay_listener(
                                                 .unwrap_or("");
                                             let mobile_pubkey = event.get("pubkey").and_then(|p| p.as_str()).unwrap_or("");
 
+                                            // Fail closed unless the outer Nostr
+                                            // Schnorr signature on the handshake verifies.
+                                            if let Err(sig_err) = verify_nostr_event_signature(event) {
+                                                eprintln!("[iyou_home] Mobile handshake signature rejected: {}", sig_err);
+                                                emit_status("error", Some(format!("Handshake signature verification failed: {}", sig_err)));
+                                                continue;
+                                            }
+
                                             let state = app.state::<pairing::PairFrameState>();
                                             match handle_incoming_mobile_handshake(
                                                 &app,
@@ -1420,20 +1514,67 @@ pub async fn start_pairing_relay_listener(
                                                         vec!["p".to_string(), target_pubkey.to_string()],
                                                     ];
 
+                                                    let mut relay_acked = false;
+                                                    let mut relay_reject: Option<String> = None;
                                                     if let Ok(signed_event) = build_signed_nostr_event(
                                                         &ephemeral_signing_key,
                                                         NOSTR_KIND_PAIRING,
                                                         tags,
                                                         &envelope_json,
                                                     ) {
+                                                        let sealed_event_id = signed_event
+                                                            .get("id")
+                                                            .and_then(|v| v.as_str())
+                                                            .unwrap_or("")
+                                                            .to_string();
                                                         let out_msg = serde_json::json!(["EVENT", signed_event]);
-                                                        let _ = ws_sender.send(Message::Text(out_msg.to_string())).await;
+                                                        if ws_sender.send(Message::Text(out_msg.to_string())).await.is_ok() {
+                                                            // Await the relay's matching
+                                                            // ["OK", event_id, true] frame
+                                                            // (bounded 5s, mirroring
+                                                            // publish_manifest_sync_to_devices)
+                                                            // before closing the socket.
+                                                            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                                                            loop {
+                                                                match tokio::time::timeout_at(deadline, ws_receiver.next()).await {
+                                                                    Ok(Some(Ok(Message::Text(text)))) => {
+                                                                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                                                                            if val.get(0).and_then(|v| v.as_str()) == Some("OK")
+                                                                                && val.get(1).and_then(|v| v.as_str()) == Some(sealed_event_id.as_str())
+                                                                            {
+                                                                                if val.get(2).and_then(|v| v.as_bool()) == Some(true) {
+                                                                                    relay_acked = true;
+                                                                                } else {
+                                                                                    relay_reject = Some(text.clone());
+                                                                                }
+                                                                                break;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    Ok(_) => break,
+                                                                    Err(_) => break,
+                                                                }
+                                                            }
+                                                        }
                                                     }
+                                                    let _ = ws_sender.send(Message::Close(None)).await;
 
-                                                    emit_status(
-                                                        "completed",
-                                                        Some("Mobile companion paired successfully via relay".to_string()),
-                                                    );
+                                                    if relay_acked {
+                                                        emit_status(
+                                                            "completed",
+                                                            Some("Mobile companion paired successfully via relay".to_string()),
+                                                        );
+                                                    } else if let Some(reason) = relay_reject {
+                                                        emit_status(
+                                                            "error",
+                                                            Some(format!("Relay rejected sealed envelope: {}", reason)),
+                                                        );
+                                                    } else {
+                                                        emit_status(
+                                                            "error",
+                                                            Some("Relay OK acknowledgement timed out for sealed envelope".to_string()),
+                                                        );
+                                                    }
                                                     break;
                                                 }
                                                 Ok(SealOutcome::ReauthRequired(payload)) => {
@@ -1821,6 +1962,29 @@ mod tests {
         assert_eq!(did, "did:key:z6MkuSmash123");
         assert_eq!(name, "Smashphone Pro");
         assert_eq!(code, "234567");
+    }
+
+    #[test]
+    fn test_normalize_verification_code_and_offline_parsing() {
+        // Lowercase and hyphen/space-padded codes normalize to the canonical form.
+        assert_eq!(pairing::normalize_verification_code("geck3b"), "GECK3B");
+        assert_eq!(pairing::normalize_verification_code("gec-k3b"), "GECK3B");
+        assert_eq!(pairing::normalize_verification_code(" gec k3b "), "GECK3B");
+
+        // URI path normalizes the code parameter.
+        let uri = "iyouhome://pair-ack?frame_id=abc-123&x25519=deadbeef&did=did%3Akey%3Az6Mk&code=gec-k3b";
+        let (_, _, _, _, code) = parse_offline_response_input(uri).expect("URI must parse");
+        assert_eq!(code, "GECK3B");
+
+        // JSON path normalizes the code, including internal spaces.
+        let json = r#"{"frame_id":"f1","x25519":"aabb","did":"did:key:z6Mk","name":"Phone","code":"gec k3b"}"#;
+        let (_, _, _, _, code) = parse_offline_response_input(json).expect("JSON must parse");
+        assert_eq!(code, "GECK3B");
+
+        // Lowercase JSON code also normalizes.
+        let json = r#"{"frame_id":"f1","x25519":"aabb","did":"did:key:z6Mk","verification_code":"geck3b"}"#;
+        let (_, _, _, _, code) = parse_offline_response_input(json).expect("JSON must parse");
+        assert_eq!(code, "GECK3B");
     }
 
     #[test]
@@ -2623,11 +2787,13 @@ mod tests {
             exported_at: 1_763_720_000,
             personas: vec![],
             removed_profile_ids: vec![],
+            home_device_did: Some(l1_did.clone()),
         };
         let envelope = pairing::seal_manifest_sync_envelope(&root_seed, &l1_did, &payload).unwrap();
         assert_eq!(envelope.device_did, l1_did);
         let opened = pairing::open_manifest_sync_envelope(&root_seed, &envelope).unwrap();
         assert_eq!(opened.exported_at, payload.exported_at);
+        assert_eq!(opened.home_device_did.as_deref(), Some(l1_did.as_str()));
 
         // AAD binding: re-targeting the envelope at another DID must fail.
         let mut retargeted = envelope.clone();

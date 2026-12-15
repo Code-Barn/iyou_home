@@ -458,6 +458,19 @@ pub fn enclave_is_locked(app: &AppHandle) -> bool {
         .load(Ordering::SeqCst)
 }
 
+/// Non-blocking fresh `kind: 30078` manifest snapshot publish, only when
+/// `pairing.json` has at least one active (non-revoked) companion — so a
+/// reinstalled mobile can always pull a current snapshot on `Sync Now`.
+/// No-ops silently while locked (see `spawn_manifest_sync`).
+fn spawn_manifest_sync_if_paired(app: &AppHandle) {
+    let has_active = pairing::load_pairing_store(app)
+        .map(|store| store.devices.iter().any(|d| d.revoked_at.is_none()))
+        .unwrap_or(false);
+    if has_active {
+        pairing_transport::spawn_manifest_sync(app.clone());
+    }
+}
+
 /// Fail-closed payload returned to bridge callers while the enclave is
 /// locked. Shape matches the satellite contract `ERR_ENCLAVE_LOCKED`.
 pub fn enclave_locked_error() -> serde_json::Value {
@@ -671,6 +684,8 @@ async fn enclave_unlock(
     let _ = app.emit("enclave-unlocked", ());
     emit_enclave_status_changed(&app);
     bridge::broadcast_enclave_lock_state(&app, false, grace_remaining_secs);
+    // Fresh kind-30078 snapshot for paired companions (no-op if none paired).
+    spawn_manifest_sync_if_paired(&app);
     // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation against iyou_link
     // for non-L0 personas (strictly excludes Level 0 Master Root Anchor).
     let reconcile_app = app.clone();
@@ -731,6 +746,7 @@ fn enclave_unlock_with_seed(
     let _ = app.emit("enclave-unlocked", ());
     emit_enclave_status_changed(&app);
     bridge::broadcast_enclave_lock_state(&app, false, grace_remaining_secs);
+    spawn_manifest_sync_if_paired(&app);
 
     // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation against iyou_link
     // for non-L0 personas (strictly excludes Level 0 Master Root Anchor).
@@ -1141,6 +1157,10 @@ async fn start_ready_services(
     tauri::async_runtime::spawn(async move {
         let _ = reconcile_handles_with_registrar(&reconcile_app).await;
     });
+
+    // Fresh kind-30078 snapshot for paired companions (no-op if none paired
+    // or still locked — the unlock path re-triggers it).
+    spawn_manifest_sync_if_paired(&app);
 
     Ok(())
 }
@@ -5835,6 +5855,16 @@ fn set_update_preferences(app: AppHandle, prefs: updater::UpdatePreferences) -> 
 
 struct PendingUpdateState(Mutex<Option<tauri_plugin_updater::Update>>);
 
+/// Managed desktop webview zoom level for the View-menu Zoom In / Zoom Out /
+/// Actual Size items (`tray.rs`). Clamped to `0.75..=2.0` in `0.1` steps.
+struct WebviewZoomState(Mutex<f64>);
+
+fn clamp_zoom_level(level: f64) -> f64 {
+    // Round to one decimal to avoid binary float drift across repeated steps.
+    let rounded = (level * 10.0).round() / 10.0;
+    rounded.clamp(0.75, 2.0)
+}
+
 fn build_app_updater(
     app: &AppHandle,
     prefs: &updater::UpdatePreferences,
@@ -5996,6 +6026,7 @@ pub fn run() {
     let transit_state = TransitState::default();
     let pairing_state = pairing::PairFrameState::default();
     let pending_update_state = PendingUpdateState(Mutex::new(None));
+    let webview_zoom_state = WebviewZoomState(Mutex::new(1.0));
     let live_tls_state = certs::LiveTlsState::new();
 
     let builder = tauri::Builder::default()
@@ -6004,6 +6035,7 @@ pub fn run() {
         .manage(transit_state)
         .manage(pairing_state)
         .manage(pending_update_state)
+        .manage(webview_zoom_state)
         .manage(live_tls_state)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -6029,6 +6061,23 @@ pub fn run() {
                     let _ = window.show();
                     let _ = window.unminimize();
                     let _ = window.set_focus();
+                }
+            } else if matches!(event.id().as_ref(), "zoom_in" | "zoom_out" | "zoom_actual") {
+                // View-menu zoom (Cmd/Ctrl + +/-/0): managed clamped level
+                // 0.75..=2.0 in 0.1 steps, applied via `window.set_zoom`.
+                let zoom_state = app.state::<WebviewZoomState>();
+                let next_zoom = {
+                    let mut current = zoom_state.0.lock().unwrap();
+                    let next = match event.id().as_ref() {
+                        "zoom_in" => clamp_zoom_level(*current + 0.1),
+                        "zoom_out" => clamp_zoom_level(*current - 0.1),
+                        _ => 1.0, // zoom_actual
+                    };
+                    *current = next;
+                    next
+                };
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_zoom(next_zoom);
                 }
             }
         })
@@ -7288,6 +7337,16 @@ mod tests {
         assert!(reset_prefs.simple_mode);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_clamp_zoom_level_bounds_and_steps() {
+        assert_eq!(clamp_zoom_level(1.0), 1.0);
+        assert_eq!(clamp_zoom_level(1.1), 1.1);
+        assert_eq!(clamp_zoom_level(0.9), 0.9);
+        assert_eq!(clamp_zoom_level(2.5), 2.0);
+        assert_eq!(clamp_zoom_level(0.1), 0.75);
+        assert_eq!(clamp_zoom_level(3.33), 2.0);
     }
 
     #[test]

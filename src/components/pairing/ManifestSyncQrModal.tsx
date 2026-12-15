@@ -41,6 +41,7 @@ export default function ManifestSyncQrModal({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [qrEnlarged, setQrEnlarged] = useState(false);
 
   const load = useCallback(async () => {
     if (!deviceDid) return;
@@ -48,6 +49,7 @@ export default function ManifestSyncQrModal({
     setError(null);
     setData(null);
     setCopied(false);
+    setQrEnlarged(false);
     try {
       const res = await invoke<ManifestSyncQrResponse>("pair_export_manifest_sync_qr", {
         deviceDid,
@@ -91,7 +93,7 @@ export default function ManifestSyncQrModal({
         className="modal-content"
         onClick={(e) => e.stopPropagation()}
         style={{
-          maxWidth: "460px",
+          maxWidth: "540px",
           width: "100%",
           background: "var(--surface-card)",
           border: "1px solid var(--border-card)",
@@ -150,16 +152,52 @@ export default function ManifestSyncQrModal({
         {data && (
           <div style={{ textAlign: "center" }}>
             {data.qr_png_b64 ? (
-              <img
-                src={data.qr_png_b64}
-                alt="Manifest sync QR code"
-                data-testid="manifest-sync-qr-img"
-                style={{ width: 240, height: 240, background: "#fff", padding: 8, borderRadius: 8 }}
-              />
+              <div
+                data-testid="manifest-sync-qr-container"
+                style={{
+                  display: "inline-block",
+                  width: qrEnlarged ? "min(500px, 84vmin)" : undefined,
+                  boxSizing: "border-box",
+                }}
+              >
+                <img
+                  src={data.qr_png_b64}
+                  alt="Manifest sync QR code"
+                  data-testid="manifest-sync-qr-img"
+                  style={{
+                    width: qrEnlarged ? "min(500px, 84vmin)" : "min(340px, 76vw)",
+                    height: qrEnlarged ? "min(500px, 84vmin)" : "min(340px, 76vw)",
+                    maxWidth: "100%",
+                    background: "#ffffff",
+                    padding: "16px",
+                    borderRadius: 8,
+                    boxSizing: "border-box",
+                    imageRendering: "pixelated",
+                    display: "block",
+                  }}
+                />
+              </div>
             ) : (
               <p className="muted">QR rendering unavailable — copy the URI below.</p>
             )}
             <div style={{ display: "flex", gap: "0.5rem", justifyContent: "center", marginTop: "1rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                data-testid="enlarge-qr-btn"
+                onClick={() => setQrEnlarged((v) => !v)}
+                style={{
+                  background: "var(--surface-sunken)",
+                  border: "1px solid var(--border-card)",
+                  color: "var(--text-primary)",
+                  borderRadius: "6px",
+                  cursor: "pointer",
+                  fontWeight: 600,
+                  fontSize: "0.78rem",
+                  padding: "0.45rem 0.8rem",
+                }}
+              >
+                {qrEnlarged ? "Shrink QR" : "Enlarge QR"}
+              </button>
               <button
                 type="button"
                 data-testid="copy-manifest-sync-uri-btn"
