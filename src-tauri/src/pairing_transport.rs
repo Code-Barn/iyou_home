@@ -862,6 +862,74 @@ pub fn parse_mobile_delta_items_uri_or_json(
     Err("Delta parameter is not valid base64 (standard or URL-safe, padded or unpadded)".to_string())
 }
 
+/// Extract the optional `target=<percent_encoded_did>` query parameter
+/// from an `iyouhome://sync?...` URI (mobile companions append it after
+/// `delta=<base64url>`). Returns `None` for raw-JSON inputs, absent
+/// parameters, and empty values. Query parameters are split on `&` first,
+/// so a trailing `&target=...` never corrupts base64url `delta` decoding.
+pub fn extract_sync_delta_target(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return None;
+    }
+    let query_part = trimmed.split_once('?').map(|(_, q)| q)?;
+    for pair in query_part.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("target") {
+                let decoded = pairing::percent_decode(v).unwrap_or_else(|_| v.to_string());
+                let decoded = decoded.trim().to_string();
+                return if decoded.is_empty() { None } else { Some(decoded) };
+            }
+        }
+    }
+    None
+}
+
+/// Pure target gate for offline sync URIs: an absent/empty target is
+/// accepted (legacy mobile exports); a present target must match the
+/// canonical L1 DID or one of the registered (non-revoked) device DIDs.
+pub fn validate_sync_delta_target(
+    target: Option<&str>,
+    l1_did: &str,
+    registered_device_dids: &[String],
+) -> Result<(), String> {
+    let Some(target) = target.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    if target == l1_did.trim()
+        || registered_device_dids
+            .iter()
+            .any(|did| did.trim() == target)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "Mobile sync delta target '{}' does not match this vault (expected canonical L1 DID '{}' or a registered device DID)",
+        target,
+        l1_did.trim()
+    ))
+}
+
+/// App-level target gate used by `pair_import_mobile_delta_uri`: resolves
+/// the URI's optional `target=` against this vault's canonical L1 DID and
+/// its non-revoked registered device DIDs in `pairing.json`.
+pub fn validate_sync_delta_target_for_app(app: &AppHandle, input: &str) -> Result<(), String> {
+    let Some(target) = extract_sync_delta_target(input) else {
+        return Ok(());
+    };
+    let vault = crate::vault::load_vault(app).map_err(|e| e.to_string())?;
+    let vault_seed = crate::vault::decode_root_seed(&vault)?;
+    let l1_did = crate::vault::derive_deterministic_keypair(&vault_seed, 1).did;
+    let store = pairing::load_pairing_store(app)?;
+    let registered: Vec<String> = store
+        .devices
+        .iter()
+        .filter(|d| d.revoked_at.is_none())
+        .map(|d| d.device_did.clone())
+        .collect();
+    validate_sync_delta_target(Some(&target), &l1_did, &registered)
+}
+
 /// Aggregate per-item sync results (multi-item QR import) into one
 /// `SyncDeltaResult`: counts sum, reindex notices concatenate, and the
 /// first failure error (if any) is preserved.
@@ -3288,6 +3356,77 @@ mod tests {
         assert_eq!(aggregated.contacts_imported, 3);
         assert_eq!(aggregated.reindexed.len(), 1);
         assert_eq!(aggregated.item_id, "multi-1,multi-2");
+    }
+
+    #[test]
+    fn test_pair_import_mobile_delta_uri_target_param_parsing_and_validation() {
+        // Mirrors the `pair_import_mobile_delta_uri` ingress contract:
+        // a trailing `&target=<percent_encoded_did>` after the base64url
+        // array delta must not corrupt decoding, and the target must
+        // validate against the canonical L1 DID or a registered device.
+        let seed = [0x42u8; 32];
+        let l1_did = crate::vault::derive_deterministic_keypair(&seed, 1).did;
+        let registered_did = "did:key:z6MkRegisteredCompanion9";
+        let registered = vec![registered_did.to_string()];
+
+        let multi = serde_json::json!([
+            {
+                "item_id": "target-1",
+                "device_did": "did:key:z6MkuTest123",
+                "item_type": "batch",
+                "payload": { "personas": [] },
+                "signature": "sig",
+                "timestamp": 7
+            },
+            {
+                "item_id": "target-2",
+                "device_did": "did:key:z6MkuTest123",
+                "item_type": "batch",
+                "payload": { "personas": [] },
+                "signature": "sig",
+                "timestamp": 7
+            }
+        ]);
+        let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_string(&multi).unwrap().as_bytes());
+
+        // Trailing target (iyou_mobile_swift / iyou_mobile_kotlin shape):
+        // delta still decodes to both items, target extracts percent-decoded.
+        let uri = format!(
+            "iyouhome://sync?delta={}&target={}",
+            encoded,
+            pairing::percent_encode(&l1_did)
+        );
+        let items = parse_mobile_delta_items_uri_or_json(&uri).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].item_id, "target-1");
+        assert_eq!(items[1].item_id, "target-2");
+        assert_eq!(extract_sync_delta_target(&uri).as_deref(), Some(l1_did.as_str()));
+
+        // Target-first ordering parses identically.
+        let uri_reversed = format!(
+            "iyouhome://sync?target={}&delta={}",
+            pairing::percent_encode(&registered_did),
+            encoded
+        );
+        assert_eq!(parse_mobile_delta_items_uri_or_json(&uri_reversed).unwrap().len(), 2);
+        assert_eq!(
+            extract_sync_delta_target(&uri_reversed).as_deref(),
+            Some(registered_did)
+        );
+
+        // Canonical L1 DID and registered device DID both validate;
+        // absent/empty targets remain accepted for legacy exports.
+        assert!(validate_sync_delta_target(Some(&l1_did), &l1_did, &registered).is_ok());
+        assert!(validate_sync_delta_target(Some(registered_did), &l1_did, &registered).is_ok());
+        assert!(validate_sync_delta_target(None, &l1_did, &registered).is_ok());
+        assert!(validate_sync_delta_target(Some(""), &l1_did, &registered).is_ok());
+        assert_eq!(extract_sync_delta_target("iyouhome://sync?delta=abc&target="), None);
+
+        // A target for a different vault is rejected with a clear error.
+        let foreign_did = crate::vault::derive_deterministic_keypair(&[0x99u8; 32], 1).did;
+        let err = validate_sync_delta_target(Some(&foreign_did), &l1_did, &registered).unwrap_err();
+        assert!(err.contains("does not match this vault"), "unexpected: {}", err);
+        assert!(err.contains(&foreign_did), "unexpected: {}", err);
     }
 
     #[test]
