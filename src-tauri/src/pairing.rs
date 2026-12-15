@@ -139,12 +139,14 @@ pub struct SealedSeedEnvelope {
     pub ciphertext_b64: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PairingManifestPersona {
     pub profile_id: String,
+    #[serde(alias = "label", alias = "display_name")]
     pub name: String,
     pub level: u8,
     pub derivation_index: u32,
+    #[serde(default)]
     pub active: bool,
     #[serde(default)]
     pub is_dependent_leaf: bool,
@@ -164,6 +166,99 @@ pub struct PairingManifestPersona {
     pub did_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nostr_pubkey_hex: Option<String>,
+}
+
+/// Manual `Deserialize` for `PairingManifestPersona`.
+/// `name` accepts the wire aliases `label` and `display_name` (first
+/// present wins), while `display_name` remains its own field — a derived
+/// impl cannot express that, because a payload carrying both `name` and
+/// `display_name` would fail as a duplicate `name` field. `active`
+/// defaults to `false` when absent (mobile payloads may omit it).
+impl<'de> Deserialize<'de> for PairingManifestPersona {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PersonaVisitor;
+        impl<'de> serde::de::Visitor<'de> for PersonaVisitor {
+            type Value = PairingManifestPersona;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a pairing manifest persona object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut profile_id: Option<String> = None;
+                let mut name: Option<String> = None;
+                let mut level: Option<u8> = None;
+                let mut derivation_index: Option<u32> = None;
+                let mut active = false;
+                let mut is_dependent_leaf = false;
+                let mut handle: Option<String> = None;
+                let mut nip05: Option<String> = None;
+                let mut display_name: Option<String> = None;
+                let mut avatar_url: Option<String> = None;
+                let mut banner_url: Option<String> = None;
+                let mut bio: Option<String> = None;
+                let mut did_key: Option<String> = None;
+                let mut nostr_pubkey_hex: Option<String> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "profile_id" => profile_id = Some(map.next_value()?),
+                        "name" | "label" | "display_name" => {
+                            let value: Option<String> = map.next_value()?;
+                            if let Some(text) = value {
+                                if name.is_none() {
+                                    name = Some(text.clone());
+                                }
+                                if key == "display_name" && display_name.is_none() {
+                                    display_name = Some(text);
+                                }
+                            }
+                        }
+                        "level" => level = Some(map.next_value()?),
+                        "derivation_index" => derivation_index = Some(map.next_value()?),
+                        "active" => active = map.next_value()?,
+                        "is_dependent_leaf" => is_dependent_leaf = map.next_value()?,
+                        "handle" => handle = map.next_value()?,
+                        "nip05" => nip05 = map.next_value()?,
+                        "avatar_url" => avatar_url = map.next_value()?,
+                        "banner_url" => banner_url = map.next_value()?,
+                        "bio" => bio = map.next_value()?,
+                        "did_key" => did_key = map.next_value()?,
+                        "nostr_pubkey_hex" => nostr_pubkey_hex = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(PairingManifestPersona {
+                    profile_id: profile_id
+                        .ok_or_else(|| serde::de::Error::missing_field("profile_id"))?,
+                    name: name.ok_or_else(|| serde::de::Error::missing_field("name"))?,
+                    level: level.ok_or_else(|| serde::de::Error::missing_field("level"))?,
+                    derivation_index: derivation_index
+                        .ok_or_else(|| serde::de::Error::missing_field("derivation_index"))?,
+                    active,
+                    is_dependent_leaf,
+                    handle,
+                    nip05,
+                    display_name,
+                    avatar_url,
+                    banner_url,
+                    bio,
+                    did_key,
+                    nostr_pubkey_hex,
+                })
+            }
+        }
+        deserializer.deserialize_map(PersonaVisitor)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
