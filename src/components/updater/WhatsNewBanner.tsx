@@ -21,7 +21,7 @@ import { useSimpleMode } from "../../context/SimpleModeContext";
 
 export const LAST_SEEN_VERSION_KEY = "iyou_last_seen_version";
 
-const FALLBACK_VERSION = "0.2.22";
+const FALLBACK_VERSION = "0.2.25";
 
 interface WhatsNewEntry {
   full: string[];
@@ -57,6 +57,20 @@ const WHATS_NEW_BY_VERSION: Record<string, WhatsNewEntry> = {
       "Your phone and this computer now keep mobile profiles in sync both ways.",
       "New mobile burners are added safely — no profile is overwritten when indices collide.",
       "Download checksums are now digitally signed so you can verify your installer before opening it.",
+    ],
+  },
+  // Next release: `scripts/release.sh` (default patch bump) moves the
+  // manifests from 0.2.24 to 0.2.25, landing exactly on this entry.
+  "0.2.25": {
+    full: [
+      "Encrypted file & folder sharing for file.iyou.me, plus more reliable mobile pairing over the relay: sealed-seed delivery is now acknowledged by the relay, offline Step 3 no longer auto-closes, and the pairing/manifest QRs are larger, crisper, and easier to scan.",
+      "Desktop window zoom (Cmd/Ctrl + +/-/0 or the View menu), and reinstalled mobile companions now restore their home device automatically from a fresh manifest snapshot on Sync Now.",
+      "Security hardening carried since v0.2.22: strict loopback Host/Origin guards with BRIDGE_HELLO attestation, per-device Local Root CA with OTA certificate refresh and live hot-reload, and a self-healing own-author relay mirror.",
+    ],
+    simple: [
+      "You can now share encrypted files and folders with file.iyou.me, and pairing your phone is more reliable and easier to scan.",
+      "Zoom this window in or out with Cmd/Ctrl + +/-/0 — and a reinstalled phone reconnects to this home automatically when it syncs.",
+      "Stronger local security checks and automatic certificate updates keep every enclave connection verified.",
     ],
   },
 };
