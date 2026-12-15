@@ -54,6 +54,7 @@ Protocol order, all 28 registered satellites:
 | 27 | dine | iyou_dine | https://dine.iyou.me | ring3 | INCUBATING | amber | RESTAURANT OS | Sovereign Restaurant Operating System, 0% Take-Rate Settlement & Line-to-Floor Telemetry |
 | 28 | peer | iyou_peer | https://peer.iyou.me | ring3 | INCUBATING | emerald | P2P MESH | Autonomous Peer-to-Peer Mesh & Gossip Federation |
 | 29 | noti | iyou_noti | https://noti.iyou.me | ring3 | ACTIVE | blue | NOTIFICATIONS | Cross-Ecosystem Notification Orchestrator & Focus Engine |
+| 30 | file | iyou_file | https://file.iyou.me | ring3 | ACTIVE | cyan | Sovereign File Vault | Zero-Knowledge Sovereign File Vault & Encrypted Transfer |
 
 ## §3 Gatehouse & Native Enclaves Table
 

@@ -1109,3 +1109,36 @@ Across all satellites, viewport edges follow a strict spatial grammar:
   viewport edge exclusively for primary navigation (and never anchoring
   slide-out auxiliary overlays to the left edge) prevents touch-gesture
   collisions with iOS Safari's native left-edge swipe-back gesture.
+
+### 11.5 Layer 1 Notification Bell & Drawer Contract (`iyou_noti`)
+
+`iyou_noti` (`https://noti.iyou.me`, accent `blue` `#3B82F6` / `blue-500`) is the
+sole cross-ecosystem notification orchestrator (`NOTIFICATION_SSOT_SPEC.md`).
+Every satellite opting into Layer 1 notifications (`show_notifications: True`,
+default) receives the canonical bell trigger and flyout drawer from
+`omni_social/scripts/generate_templates.py` inside `_standard_header.html`:
+
+- **Bell Trigger (`#notification-bell-btn`):** Compact `shrink-0` icon button
+  inside `#notification-bell-container` (authenticated sessions only; omitted
+  on `noti.iyou.me` itself via `show_notifications: False`), stamped with:
+  - `data-noti-base-url="{{ noti_base_url|default:'https://noti.iyou.me' }}"`
+  - `data-noti-token="{{ noti_bell_token|default:'' }}"` (HMAC-SHA256 Bell Bearer Token minted by `docs/ecosystem_shared/iyou_notify.py::noti_header_context()`; empty for anonymous or Level 0 sessions)
+  - `data-noti-did="{{ noti_active_did|default:'' }}"` (strictly scopes all SSE frames and feed queries to the active `L1`/`L2+` persona DID)
+  - Badge `#notification-bell-badge`: hidden when `0`; rose (`bg-rose-500`) when `unread_urgent > 0`; blue (`bg-blue-500`, `#3B82F6`) when only `unread_standard > 0`; subtle dot when only `unread_quiet > 0`.
+- **Notification Drawer (`#notification-drawer`):** Renders at `z-50` inside the
+  `relative z-30` Layer 1 header (`fixed inset-x-2 top-[4.25rem]` drop sheet on
+  narrow mobile viewports; `sm:absolute sm:right-0 sm:w-96` right-aligned panel
+  on desktop) with dark-first `#0B0F19` + light-mode paired borders/text, header
+  (`Notifications`, `#noti-live-dot`, `#noti-mark-all-btn`, close button), lane
+  filter pills (`All`, `Urgent`, `Standard`, `Quiet`), scrollable
+  `#noti-drawer-list`, and footer links (`Open Full Inbox ↗` → `<noti_base_url>/`,
+  `Focus & Quiet Hours` → `<noti_base_url>/preferences/`).
+- **Client Controller (`static/js/notification_bell.js`):** Loaded with `defer`
+  alongside `_standard_header.html`. Connects to `GET /api/v1/stream/?token=...`
+  (SSE) when visible, degrades cleanly to 30s visibility-aware polling of
+  `GET /api/v1/summary/` after 3 consecutive errors, syncs read clears across
+  tabs via `BroadcastChannel("iyou_noti_sync")`, renders all text safely via
+  `textContent` (never raw `innerHTML`), and enforces mobile drawer mutual
+  exclusion by emitting `iyou:noti:state` (`{ open: true|false }`) and closing
+  immediately whenever `iyou:chat:state` reports `{ open: true }`.
+

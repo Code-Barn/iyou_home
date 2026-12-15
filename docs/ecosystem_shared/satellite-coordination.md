@@ -10,7 +10,7 @@ Edit tasks here first, then propagate to the satellite repos via their agents.
 
 ## TODO Registry
 
-### Ecosystem Satellites & Enclaves (29-Satellite + 2-Enclave Roster)
+### Ecosystem Satellites & Enclaves (30-Satellite + 2-Enclave Roster)
 
 | App | Repo | TODO.md | Auth Status | Key Items |
 |:---|:---|:---|:---|:---|
@@ -43,6 +43,7 @@ Edit tasks here first, then propagate to the satellite repos via their agents.
 | iyou_link | `~/CODE_BASE/iyou_link/` | [TODO.md](../../../iyou_link/TODO.md) | 🟡 Onboarding (target: PKCE Secretless) | **Global Handle Registrar & Sovereign Link Deck** — global `@handle` uniqueness & `[N]` collision registrar (`alice` → `alice[1]`), public `GET /api/deck/by-did/<did>/` resolver, and sovereign redirect gateway (`iyou-link-satellite-client`, port `8032`, badge `SHORT URL & ROUTING`). |
 | iyou_peer | `~/CODE_BASE/iyou_peer/` | [TODO.md](../../../iyou_peer/TODO.md) | 🟡 Incubating | Peer Advisory (1-on-1 practitioner mentorship, diagnostic audits & blueprint reviews). |
 | iyou_noti | `~/CODE_BASE/iyou_noti/` | [TODO.md](../../../iyou_noti/TODO.md) | ✅ Hardened / Operational | **Cross-Ecosystem Notification Orchestrator & Focus Engine** (Stage 1 prerequisite per `OMNI-MOBILE-STRATEGY-V1`). Color: `blue` (`#3B82F6` / `blue-500`). Domain: `noti.iyou.me`. Dev port: `8032`. Client ID: `iyou-noti-satellite-client`. Cookie namespaces: `noti_sessionid`, `noti_csrftoken`. Badge: `NOTIFICATIONS`. |
+| iyou_file | `~/CODE_BASE/iyou_file/` | [TODO.md](../../../iyou_file/TODO.md) | ✅ Hardened / Operational | **Sovereign File Vault** (Zero-knowledge 4 MiB chunked AES-GCM-256 envelope encryption + Blossom `BUD-01`/`BUD-02` content-addressed storage, asymmetric friction sender-auth / zero-login `#<dek>` recipient downloads). Color: `cyan` (`#0891B2`). Domain: `file.iyou.me`. Dev port: `8033`. Client ID: `iyou-file-satellite-client`. Cookie namespaces: `file_sessionid`, `file_csrftoken`. Badge: `Sovereign File Vault`. |
 
 ### Sovereign Hardware Enclaves & Native Bridges (Outside / Top of Map)
 
@@ -203,6 +204,7 @@ Canonical spec: `docs/specs/BRAND_ASSET_STANDARDIZATION_SPEC.md`. Filename-gramm
 | **Mission-Aligned Monetization & Pre-PPT Charter** | [`strategy/MISSION_MONETIZATION_AND_PPT_BRIDGE.md`](strategy/MISSION_MONETIZATION_AND_PPT_BRIDGE.md) | Canonical Operating Charter (`OMNI-STRAT-MONETIZATION-V1`) | Codified operating charter: The 4 Immutable Mission Invariants (0% protocol take-rate, $0 forever single-operator baseline, zero-surveillance ads, copyleft poison pill), 6 Approved Commercial Engines (Multi-Unit Pro, Municipal Appliances, Infrastructure Leases, Managed Custodial, Physical Hardware, Contextual Sponsorships), and 3-Phase Pre-PPT Bootstrap Bridge. |
 | **Communication Escalation Spec** | [`specs/COMMUNICATION_ESCALATION_SPEC.md`](specs/COMMUNICATION_ESCALATION_SPEC.md) | Canonical Living Spec (`OMNI-COMM-ESCALATION-V1`) | Progressive Consensual Presence & 3-Tier Escalation Ladder: Tier 3 (Text/Async `wun`/`chat`), Tier 2 (Live WebRTC Video `meet`), Tier 1 (In-Person Rendezvous `meet`); Sanctuary Exception safeguarding `iyou_talk` exclusively for mental health / peer therapy. |
 | **Mobile & PWA Ecosystem Strategy & Expansive Roadmap** | [`specs/MOBILE_STRATEGY_AND_EXPANSIVE_ROADMAP.md`](specs/MOBILE_STRATEGY_AND_EXPANSIVE_ROADMAP.md) | Active Strategy / Future Roadmap (`OMNI-MOBILE-STRATEGY-V1`, Deferred Implementation) | Two-tier mobile strategy (Tier 1 Pocket Enclave + Modular PWA default with permanent non-deprecation & external ecosystem portability), deferred collapsible tabbed Sovereign Browser (`window.__IYOU_NATIVE_BRIDGE__`, Layer 0/Map), unified Layer 1 notification radar, always-on `iyou_chat` / `iyou_meet` comms, and Stages 0–3 roadmap. |
+| **Cross-Ecosystem Notification SSOT Spec** | [`specs/NOTIFICATION_SSOT_SPEC.md`](specs/NOTIFICATION_SSOT_SPEC.md) | Canonical Living Spec (`OMNI-NOTI-SSOT-V1`) | Authoritative notification orchestrator & Focus Engine (`iyou_noti`, `noti.iyou.me`, `:8032`, `blue` `#3B82F6`): Path A Nostr relay worker (`[1, 6, 7, 1112, 9735, 30023]`), Path B `iyou_notify.py` HTTP ingest (`X-Iyou-Service-Token`), Dual Egress Auth (OIDC + HMAC Bell Bearer Token), Focus Engine lanes (`urgent`/`standard`/`quiet`), L0 fail-closed, L1/L2+ persona partitioning, and Layer 1 drawer mutual exclusion (`iyou:noti:state` ↔ `iyou:chat:state`). |
 
 ### Canonical Copy & Template SSOT Invariant
 

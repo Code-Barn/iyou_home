@@ -134,6 +134,9 @@ Before marking any satellite app as operational, verify:
   - Sends back-channel `POST` to `OIDC_OP_TOKEN_ENDPOINT` formatted as `data=...` (`application/x-www-form-urlencoded`, never `json=...`).
   - Logs exact HTTP status and response body on non-200 token/userinfo responses before raising or returning an error.
   - Auto-creates the user (`set_unusable_password()`) and establishes the Django session via `django.contrib.auth.login(request, user, backend=...)`.
+- [ ] **Cross-Ecosystem Notifications (`iyou_noti`) Wired:**
+  - Copy `docs/ecosystem_shared/iyou_notify.py` into `apps/core/` (or import from shared package), register `noti_header_context` in `TEMPLATES[0]["OPTIONS"]["context_processors"]`, and configure `NOTI_BELL_TOKEN_SECRET`, `NOTI_SERVICE_TOKEN`, `NOTI_PUBLIC_URL`, and `NOTI_INTERNAL_URL`.
+  - Verify `static/js/notification_bell.js` is present (propagated by `scripts/sync_ecosystem_specs.py`) and emit domain alerts via non-blocking `iyou_notify(...)` (strictly skipping `derivation_level == 0`).
 - [ ] **Automated Satellite Validator passes with 0 issues:**
   ```bash
   python scripts/audit_satellite_auth.py ../iyou_<slug>
@@ -149,13 +152,13 @@ Every app joining the `iyou_` ecosystem must also satisfy the two shared UI laye
 
 | Layer | Component | Owner | Purpose |
 |:---|:---|:---|:---|
-| **Layer 0** | Ecosystem bar (`_ecosystem_bar.html`) | `omni_social` | Mesh-wide navigation — fixed top bar linking all 22 ecosystem apps |
-| **Layer 1** | Standard header (`_standard_header.html`) | `omni_social` | App identity — name, accent color, auth state, sign in/out |
+| **Layer 0** | Ecosystem bar (`_ecosystem_bar.html`) | `omni_social` | Mesh-wide navigation — fixed top bar linking all 30 ecosystem apps |
+| **Layer 1** | Standard header (`_standard_header.html`) | `omni_social` | App identity — name, accent color, auth state, Layer 1 Notification Bell (`iyou_noti`), sign in/out |
 
-### 22-App Ecosystem Roster (Protocol Order)
+### 30-App Ecosystem Roster (Protocol Order)
 
 ```
-idp / wun / poly / name / hive / ride / dctech / safe / talk / clar / play / blog / help / draw / life / walk / stay / dev / spot / baba / chat / dine
+idp / link / wun / chat / meet / poly / name / hive / show / hear / clar / muse / ride / dctech / safe / talk / play / blog / help / draw / life / walk / stay / dev / spot / baba / dine / peer / noti / file
 ```
 
 ### Automated Integration Script
@@ -168,7 +171,7 @@ python scripts/ecosystem_integration.py <slug> <color> --repo-dir ~/CODE_BASE/iy
 ### Generating Header Templates
 
 ```bash
-# Flat layout (play, wun, poly, name, safe, talk, help, draw, life, walk, stay, dev, spot, baba, chat, dine)
+# Flat layout (play, wun, poly, name, safe, talk, help, draw, life, walk, stay, dev, spot, baba, link, chat, dine, show, muse, hear, meet, noti, file)
 python scripts/generate_templates.py <slug> <color> --output-dir ~/CODE_BASE/iyou_<app>/templates/includes/
 
 # Django project layout (ride)

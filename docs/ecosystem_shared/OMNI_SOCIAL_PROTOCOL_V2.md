@@ -15,6 +15,7 @@
 | **Real-time** | **XMPP (Prosody)** + **OMEMO** | End-to-end encrypted instant messaging, group rooms, tactical comms. |
 | **Storage** | **Blossom (BUD-01)** + **IPFS** | Content-addressed blob storage. Blossom for hot storage, IPFS for long-term redundancy. |
 | **Governance** | **Poly** | Cryptographically verifiable polling, audit trails, Merkle-anchored vote ledgers. |
+| **Notifications** | **`iyou_noti` (`noti.iyou.me`)** | Cross-ecosystem Notification SSOT & Focus Engine (Nostr relay worker + HTTP ingest, SSE stream, L0 fail-closed, L1/L2+ persona partitioning). |
 | **Enclave** | **`iyou_home` (Tauri/Rust)** | Local secure enclave: key management, signing bridge, Blossom, Nostr relay, XMPP server. |
 | **Infrastructure** | **K3s + Traefik + Vault** | Containerized micro-cluster deployment with automated TLS, secret injection, and mesh networking. |
 
@@ -405,6 +406,17 @@ We recognize that "Total Sovereignty" is a high bar. We offer three modes of par
 
 ---
 
+## 9. Cross-Ecosystem Notification SSOT (`iyou_noti`)
+
+`iyou_noti` (`https://noti.iyou.me`, dev port `8032`, OIDC client `iyou-noti-satellite-client`, `blue` `#3B82F6`) is the authoritative notification orchestrator and Focus Engine for the federation (full contract in `NOTIFICATION_SSOT_SPEC.md`):
+
+- **Path A — Nostr Relay Ingress (`run_relay_worker`):** Tails `#p`-tagged NIP-01 events across kinds `[1, 6, 7, 1112, 9735, 30023]` and resolves recipients strictly via explicit `PersonaIdentityIndex` mappings (never deriving Nostr pubkeys from Ed25519 `did:key` bytes).
+- **Path B — Satellite HTTP Ingest (`POST /api/v1/ingest/`):** Satellites emit structured notifications via `docs/ecosystem_shared/iyou_notify.py::iyou_notify()` authenticated with `X-Iyou-Service-Token`, idempotent on `event_id`.
+- **Dual Egress Auth:** Egress APIs (`/api/v1/summary/`, `/api/v1/feed/`, `/api/v1/read/`, `/api/v1/preferences/`, `/api/v1/stream/`) accept either an authenticated `noti_sessionid` Django OIDC session or a cross-origin HMAC-SHA256 Bell Bearer Token (`<b64url_payload>.<b64url_sig>`) minted by `mint_noti_bell_token()`.
+- **Focus Engine & Strict Persona Partitioning:** Evaluates incoming items into `urgent`, `standard`, and `quiet` lanes per persona (`recipient_did`), enforces strict `L1` / `L2+` isolation, and **fails closed (`HTTP 403`)** on any `derivation_level == 0` / `is_root_anchor` operation.
+
+---
+
 ## Appendix A: Port Map
 
 | Service | Port | Protocol | Purpose |
@@ -422,6 +434,8 @@ We recognize that "Total Sovereignty" is a high bar. We offer three modes of par
 | iyou_show | 8029 | HTTP | Zero-Custody Video Channel Indexer |
 | iyou_muse | 8030 | HTTP | Attribution-First Public Exhibition Gallery |
 | iyou_hear | 8031 | HTTP | Sovereign Audio & V4V Stream Router |
+| iyou_noti | 8032 | HTTP/SSE | Cross-Ecosystem Notification Orchestrator & Focus Engine |
+| iyou_file | 8033 | HTTP | Sovereign File Vault (Zero-Knowledge 4 MiB AES-GCM + Blossom) |
 
 ## Appendix B: Nostr Event Kind Registry
 
@@ -436,7 +450,7 @@ We recognize that "Total Sovereignty" is a high bar. We offer three modes of par
 | 30023 | Long-form / Poll | `iyou_wun` + Poly | Articles + poll definitions |
 | 9112 | Trust attestation | `iyou_safe` | Web-of-Trust graph sync |
 
-## Appendix C: Ecosystem App Links (26-App Absolute Roster)
+## Appendix C: Ecosystem App Links (30-App Absolute Roster)
 
 | Label | URL |
 |-------|-----|
@@ -466,3 +480,7 @@ We recognize that "Total Sovereignty" is a high bar. We offer three modes of par
 | muse | https://muse.iyou.me |
 | hear | https://hear.iyou.me |
 | meet | https://meet.iyou.me |
+| link | https://link.iyou.me |
+| peer | https://peer.iyou.me |
+| noti | https://noti.iyou.me |
+| file | https://file.iyou.me |
