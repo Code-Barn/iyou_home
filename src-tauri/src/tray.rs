@@ -184,7 +184,15 @@ pub fn build_app_menu(app: &tauri::App) -> Result<Menu<tauri::Wry>, Box<dyn std:
         .select_all()
         .build()?;
 
+    let zoom_in_item = MenuItem::with_id(app, "zoom_in", "Zoom In", true, Some("CmdOrCtrl+="))?;
+    let zoom_out_item = MenuItem::with_id(app, "zoom_out", "Zoom Out", true, Some("CmdOrCtrl+-"))?;
+    let zoom_actual_item = MenuItem::with_id(app, "zoom_actual", "Actual Size", true, Some("CmdOrCtrl+0"))?;
+
     let view_menu = SubmenuBuilder::new(app, "View")
+        .item(&zoom_in_item)
+        .item(&zoom_out_item)
+        .item(&zoom_actual_item)
+        .separator()
         .fullscreen()
         .build()?;
 

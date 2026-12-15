@@ -15,7 +15,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import PairQrModal from "../components/pairing/PairQrModal";
 
@@ -197,5 +197,90 @@ describe("PairQrModal (Dual-Mode Mobile Device Pairing)", () => {
       });
       expect(onPaired).toHaveBeenCalled();
     });
+  });
+
+  it("keeps Step 3 offlineSealed visible when pair://status fires during offline pairing until Finish Pairing", async () => {
+    const onClose = vi.fn();
+    const captured: Record<string, (event: { payload: unknown }) => void> = {};
+    mockListen.mockImplementation((eventName: string, cb: (event: { payload: unknown }) => void) => {
+      captured[eventName] = cb;
+      return Promise.resolve(vi.fn());
+    });
+
+    render(<PairQrModal open={true} onClose={onClose} onPaired={() => {}} />);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("pair_begin");
+    });
+    await waitFor(() => expect(captured["pair://status"]).toBeDefined());
+
+    const summary = screen.getByText(/Complete Offline \/ Air-Gapped Pairing/i);
+    fireEvent.click(summary);
+    const textarea = screen.getByPlaceholderText(/iyouhome:\/\/pair-ack/i);
+    fireEvent.change(textarea, {
+      target: {
+        value: "iyouhome://pair-ack?frame_id=test-frame-uuid-999&x25519=deadbeef&did=did:key:z6MkuSmashiPhone&name=iPhone&code=4K7X2M",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Process Response & Seal Seed/i }));
+
+    expect(await screen.findByText(/Seed Envelope Sealed Successfully/i)).toBeInTheDocument();
+    expect(screen.getByText(/Step 3:/i)).toBeInTheDocument();
+
+    // Backend emits pair://status from confirm_pairing inside the offline
+    // seal — this must NOT auto-close / enterVerified in Step 3.
+    act(() => {
+      captured["pair://status"]({
+        payload: {
+          device_id: "dev-1",
+          device_did: "did:key:z6MkuSmashiPhone",
+          device_name: "Paired Companion",
+          paired_at: 1763720000,
+          last_seen_at: 1763720000,
+          revoked_at: null,
+        },
+      });
+    });
+
+    expect(screen.getByText(/Seed Envelope Sealed Successfully/i)).toBeInTheDocument();
+    expect(screen.getByText(/Step 3:/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Paired Paired Companion/i)).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Explicit Finish Pairing is the only path out of Step 3.
+    fireEvent.click(screen.getByRole("button", { name: /Finish Pairing/i }));
+    expect(await screen.findByText(/Paired Paired Companion/i)).toBeInTheDocument();
+  });
+
+  it("supports the Enlarge QR toggle on the Step 3 sealed QR", async () => {
+    render(<PairQrModal open={true} onClose={() => {}} onPaired={() => {}} />);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("pair_begin");
+    });
+
+    const summary = screen.getByText(/Complete Offline \/ Air-Gapped Pairing/i);
+    fireEvent.click(summary);
+    const textarea = screen.getByPlaceholderText(/iyouhome:\/\/pair-ack/i);
+    fireEvent.change(textarea, {
+      target: {
+        value: "iyouhome://pair-ack?frame_id=test-frame-uuid-999&x25519=deadbeef&did=did:key:z6MkuSmashiPhone&name=iPhone&code=4K7X2M",
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Process Response & Seal Seed/i }));
+
+    const qrImg = await screen.findByTestId("offline-sealed-qr-img");
+    expect(screen.getByTestId("offline-sealed-qr-img")).toBeInTheDocument();
+    // Default dense-QR size.
+    expect(qrImg.style.width).toContain("340px");
+
+    fireEvent.click(screen.getByTestId("enlarge-qr-btn"));
+    expect(screen.getByRole("button", { name: /Shrink QR/i })).toBeInTheDocument();
+    expect(screen.getByTestId("offline-sealed-qr-img").style.width).toContain("500px");
+    expect(screen.getByTestId("offline-sealed-qr-img").style.width).toContain("84vmin");
+
+    fireEvent.click(screen.getByTestId("enlarge-qr-btn"));
+    expect(screen.getByRole("button", { name: /Enlarge QR/i })).toBeInTheDocument();
+    expect(screen.getByTestId("offline-sealed-qr-img").style.width).toContain("340px");
   });
 });
