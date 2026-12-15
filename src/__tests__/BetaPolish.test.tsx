@@ -169,6 +169,34 @@ describe("WhatsNewBanner", () => {
     expect(banner).not.toHaveTextContent("LAContext failover");
   });
 
+  it("shows current v0.2.25 highlights after updating from v0.2.24", async () => {
+    mockGetVersion.mockResolvedValue("0.2.25");
+    localStorage.setItem(LAST_SEEN_VERSION_KEY, "0.2.24");
+
+    render(<WhatsNewBanner />);
+
+    const banner = await screen.findByTestId("whats-new-banner");
+    expect(banner).toHaveTextContent("✨ Updated to v0.2.25");
+    expect(banner).toHaveTextContent("from v0.2.24");
+    expect(banner).toHaveTextContent("file.iyou.me");
+    expect(banner).toHaveTextContent("offline Step 3 no longer auto-closes");
+    expect(banner).toHaveTextContent("BRIDGE_HELLO attestation");
+    // Stale v0.2.22 highlights must not leak into the v0.2.25 banner.
+    expect(banner).not.toHaveTextContent("SHA256SUMS.txt.minisig");
+    expect(banner).not.toHaveTextContent("Bidirectional mobile companion sync");
+  });
+
+  it("falls back to v0.2.25 highlights when the Tauri version lookup fails", async () => {
+    mockGetVersion.mockRejectedValue(new Error("not a tauri runtime"));
+    localStorage.setItem(LAST_SEEN_VERSION_KEY, "0.2.24");
+
+    render(<WhatsNewBanner />);
+
+    const banner = await screen.findByTestId("whats-new-banner");
+    expect(banner).toHaveTextContent("✨ Updated to v0.2.25");
+    expect(banner).toHaveTextContent("file.iyou.me");
+  });
+
   it("stays hidden when localStorage already matches the running version", async () => {
     localStorage.setItem(LAST_SEEN_VERSION_KEY, "0.2.19");
 
