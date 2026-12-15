@@ -32,6 +32,7 @@ use k256::schnorr::{Signature as SecpSignature, SigningKey as SecpSigningKey, Ve
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter as _, Manager};
@@ -106,6 +107,125 @@ pub enum AuthorizedSyncSource {
     /// (index-1 Ed25519 DID + L1 Nostr pubkey derived from the shared root
     /// seed). Accepted only while at least one companion is non-revoked.
     SharedSeedL1,
+}
+
+/// Live snapshot of the persistent pairing mesh listener, surfaced to the
+/// desktop UI via `pair://mesh-status` and `get_pairing_mesh_status`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PairingMeshStatus {
+    pub state: String, // "connecting" | "subscribed" | "reconnecting" | "offline"
+    pub relay: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Default for PairingMeshStatus {
+    fn default() -> Self {
+        Self {
+            state: "offline".to_string(),
+            relay: "wss://relay.iyou.me".to_string(),
+            error: None,
+        }
+    }
+}
+
+fn pairing_mesh_status_slot() -> &'static std::sync::Mutex<PairingMeshStatus> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<PairingMeshStatus>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(PairingMeshStatus::default()))
+}
+
+/// Current persistent mesh listener status snapshot (for the
+/// `get_pairing_mesh_status` command and tests).
+pub fn pairing_mesh_status_snapshot() -> PairingMeshStatus {
+    pairing_mesh_status_slot()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
+
+/// Record and broadcast a mesh listener state transition.
+pub fn emit_pairing_mesh_status(app: &AppHandle, state: &str, error: Option<String>) {
+    let status = PairingMeshStatus {
+        state: state.to_string(),
+        relay: "wss://relay.iyou.me".to_string(),
+        error,
+    };
+    if let Ok(mut slot) = pairing_mesh_status_slot().lock() {
+        *slot = status.clone();
+    }
+    let _ = app.emit("pair://mesh-status", &status);
+}
+
+/// Maximum number of recently processed relay event ids remembered by the
+/// persistent mesh listener for reconnect deduplication.
+pub const MAX_SEEN_SYNC_EVENT_IDS: usize = 256;
+
+/// Bounded FIFO set of recently processed event ids. Returns `true` when
+/// `event_id` was already seen (duplicate frame to skip). Empty ids are
+/// never considered duplicates.
+pub fn remember_event_id(
+    seen_order: &mut VecDeque<String>,
+    seen_set: &mut HashSet<String>,
+    event_id: &str,
+) -> bool {
+    let event_id = event_id.trim();
+    if event_id.is_empty() {
+        return false;
+    }
+    if seen_set.contains(event_id) {
+        return true;
+    }
+    seen_order.push_back(event_id.to_string());
+    seen_set.insert(event_id.to_string());
+    while seen_order.len() > MAX_SEEN_SYNC_EVENT_IDS {
+        if let Some(oldest) = seen_order.pop_front() {
+            seen_set.remove(&oldest);
+        }
+    }
+    false
+}
+
+/// Enclave lock posture for sync-delta gating. Fails closed (`true`) when
+/// no `ServiceState` is managed (e.g. detached contexts).
+pub(crate) fn enclave_locked_for_sync_delta(app: &AppHandle) -> bool {
+    app.try_state::<crate::ServiceState>()
+        .map(|state| state.enclave_locked.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(true)
+}
+
+/// The exact fail-closed result emitted when a relay sync delta arrives
+/// while the enclave is locked. Mobile retains its outbox item until an
+/// unlocked ack arrives; the desktop UI prompts for unlock.
+pub(crate) fn sync_delta_locked_result(item_id: &str) -> SyncDeltaResult {
+    SyncDeltaResult {
+        item_id: item_id.to_string(),
+        personas_imported: 0,
+        contacts_imported: 0,
+        success: false,
+        reindexed: Vec::new(),
+        error: Some("ERR_ENCLAVE_LOCKED".to_string()),
+    }
+}
+
+/// Pure lock-gate decision for `handle_sync_delta_event` (unit-tested
+/// without an `AppHandle`).
+pub(crate) fn sync_delta_lock_rejection(locked: bool, item_id: &str) -> Option<SyncDeltaResult> {
+    if locked {
+        Some(sync_delta_locked_result(item_id))
+    } else {
+        None
+    }
+}
+
+/// Best-effort `item_id` peek from a relay event's JSON content, used only
+/// to label locked/rejected sync-delta feedback without touching the vault.
+fn sync_delta_item_id_hint(event: &serde_json::Value) -> String {
+    let content = event.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .and_then(|v| v.get("item_id").and_then(|i| i.as_str()).map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// Serializes vault mutation for mobile delta imports so concurrent relay
@@ -189,26 +309,60 @@ pub fn verify_sync_item_signature(item: &PendingSyncItem) -> Result<(), String> 
     ))
 }
 
-fn extract_personas_from_payload(payload: &serde_json::Value) -> Vec<PairingManifestPersona> {
+/// Deserialize one persona wire value, tolerating the `display_name` alias
+/// collision on `name`: payloads carrying both `name` and `display_name`
+/// would otherwise fail as a duplicate `name` field, so `display_name` is
+/// held aside during parsing and restored afterwards.
+fn persona_from_value(item: serde_json::Value) -> Option<PairingManifestPersona> {
+    let mut value = item;
+    let saved_display_name = value
+        .get("display_name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let has_name_or_label = value.get("name").is_some() || value.get("label").is_some();
+    if has_name_or_label {
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("display_name");
+        }
+    }
+    let mut persona = serde_json::from_value::<PairingManifestPersona>(value).ok()?;
+    if persona.display_name.is_none() {
+        persona.display_name = saved_display_name;
+    }
+    Some(persona)
+}
+
+fn extract_personas_from_payload(
+    payload: &serde_json::Value,
+) -> Result<Vec<PairingManifestPersona>, String> {
     let mut result = Vec::new();
 
     if let Some(arr) = payload.get("personas").and_then(|v| v.as_array()) {
         for item in arr {
-            if let Ok(p) = serde_json::from_value::<PairingManifestPersona>(item.clone()) {
+            if let Some(p) = persona_from_value(item.clone()) {
                 result.push(p);
             }
+        }
+        // Fail closed: a non-empty personas array that parses to zero valid
+        // personas means the mobile payload shape was not understood —
+        // silently dropping every burner would report a false success.
+        if !arr.is_empty() && result.is_empty() {
+            return Err(
+                "Mobile sync delta personas array contained entries but none parsed as valid personas"
+                    .to_string(),
+            );
         }
     } else if let Some(arr) = payload.as_array() {
         for item in arr {
-            if let Ok(p) = serde_json::from_value::<PairingManifestPersona>(item.clone()) {
+            if let Some(p) = persona_from_value(item.clone()) {
                 result.push(p);
             }
         }
-    } else if let Ok(p) = serde_json::from_value::<PairingManifestPersona>(payload.clone()) {
+    } else if let Some(p) = persona_from_value(payload.clone()) {
         result.push(p);
     }
 
-    result
+    Ok(result)
 }
 
 fn extract_contacts_from_payload(payload: &serde_json::Value) -> Vec<crate::contacts::PeerContact> {
@@ -557,7 +711,7 @@ pub fn import_mobile_delta(
     let mut reindexed: Vec<ReindexedPersona> = Vec::new();
 
     // 1. Ingest new or updated L2+ Personas (with RFC-006 handle/nip05 validation)
-    let incoming_personas = extract_personas_from_payload(&item.payload);
+    let incoming_personas = extract_personas_from_payload(&item.payload)?;
     if !incoming_personas.is_empty() {
         let mut vault = crate::vault::load_vault(app).map_err(|e| e.to_string())?;
         let (imported_count, synced_profiles, remaps) =
@@ -616,19 +770,50 @@ pub fn import_mobile_delta(
     Ok(result)
 }
 
-/// Parse an offline mobile sync delta from either raw `PendingSyncItem` JSON
-/// or an `iyouhome://sync?delta=<base64>` URI (standard or URL-safe base64,
-/// padded or unpadded, percent-encoded or raw).
+/// Parse delta JSON text as either a single `PendingSyncItem` object or a
+/// `Vec<PendingSyncItem>` array (mobile's multi-item QR export).
+fn parse_pending_items_text(text: &str) -> Option<Vec<PendingSyncItem>> {
+    let trimmed = text.trim();
+    if let Ok(item) = serde_json::from_str::<PendingSyncItem>(trimmed) {
+        return Some(vec![item]);
+    }
+    if let Ok(items) = serde_json::from_str::<Vec<PendingSyncItem>>(trimmed) {
+        if items.is_empty() {
+            return None;
+        }
+        return Some(items);
+    }
+    None
+}
+
+/// Parse an offline mobile sync delta from either a single
+/// `PendingSyncItem` (raw JSON object or `iyouhome://sync?delta=` URI).
 pub fn parse_mobile_delta_uri_or_json(input: &str) -> Result<PendingSyncItem, String> {
+    let mut items = parse_mobile_delta_items_uri_or_json(input)?;
+    if items.is_empty() {
+        return Err("Mobile sync delta input contained no items".to_string());
+    }
+    Ok(items.remove(0))
+}
+
+/// Parse an offline mobile sync payload accepting a single
+/// `PendingSyncItem` JSON object, a `Vec<PendingSyncItem>` JSON array, or
+/// an `iyouhome://sync?delta=<base64>` URI encoding either form (standard
+/// or URL-safe base64, padded or unpadded, percent-encoded or raw).
+pub fn parse_mobile_delta_items_uri_or_json(
+    input: &str,
+) -> Result<Vec<PendingSyncItem>, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("Mobile sync delta input must not be empty".to_string());
     }
 
-    // Raw JSON form.
-    if trimmed.starts_with('{') {
-        return serde_json::from_str::<PendingSyncItem>(trimmed)
-            .map_err(|e| format!("Invalid PendingSyncItem JSON: {}", e));
+    // Raw JSON forms (single object or array of items).
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return parse_pending_items_text(trimmed).ok_or_else(|| {
+            "Invalid PendingSyncItem JSON (expected a sync item object or array of sync items)"
+                .to_string()
+        });
     }
 
     // URI form: extract the `delta=` query parameter.
@@ -651,9 +836,9 @@ pub fn parse_mobile_delta_uri_or_json(input: &str) -> Result<PendingSyncItem, St
         "URI query missing 'delta' parameter (expected iyouhome://sync?delta=...)".to_string()
     })?;
 
-    // The decoded bytes are JSON text.
-    if let Ok(item) = serde_json::from_str::<PendingSyncItem>(&encoded) {
-        return Ok(item);
+    // The decoded bytes are JSON text (single object or item array).
+    if let Some(items) = parse_pending_items_text(&encoded) {
+        return Ok(items);
     }
 
     for (label, bytes) in [
@@ -666,13 +851,35 @@ pub fn parse_mobile_delta_uri_or_json(input: &str) -> Result<PendingSyncItem, St
             Ok(raw) => {
                 let text = String::from_utf8(raw)
                     .map_err(|_| format!("Decoded delta ({}) is not UTF-8", label))?;
-                return serde_json::from_str::<PendingSyncItem>(&text)
-                    .map_err(|e| format!("Invalid PendingSyncItem JSON in delta: {}", e));
+                return parse_pending_items_text(&text).ok_or_else(|| {
+                    "Invalid PendingSyncItem JSON in delta (expected a sync item object or array of sync items)"
+                        .to_string()
+                });
             }
             Err(_) => continue,
         }
     }
     Err("Delta parameter is not valid base64 (standard or URL-safe, padded or unpadded)".to_string())
+}
+
+/// Aggregate per-item sync results (multi-item QR import) into one
+/// `SyncDeltaResult`: counts sum, reindex notices concatenate, and the
+/// first failure error (if any) is preserved.
+pub fn aggregate_sync_delta_results(results: &[SyncDeltaResult]) -> SyncDeltaResult {
+    let item_id = results
+        .iter()
+        .map(|r| r.item_id.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let first_error = results.iter().find_map(|r| r.error.clone());
+    SyncDeltaResult {
+        item_id,
+        personas_imported: results.iter().map(|r| r.personas_imported).sum(),
+        contacts_imported: results.iter().map(|r| r.contacts_imported).sum(),
+        success: first_error.is_none() && results.iter().all(|r| r.success),
+        reindexed: results.iter().flat_map(|r| r.reindexed.clone()).collect(),
+        error: first_error,
+    }
 }
 
 /// True when `event` is a kind-24133 frame tagged `["t", "iyou-sync-delta"]`.
@@ -747,7 +954,7 @@ pub fn handle_incoming_mobile_handshake(
         return Err("verification_code must not be empty".to_string());
     }
 
-    pairing::seal_seed_for_device(
+    let outcome = pairing::seal_seed_for_device(
         app,
         state,
         frame_id,
@@ -757,7 +964,13 @@ pub fn handle_incoming_mobile_handshake(
         &verification_code,
         mobile_pubkey,
         reauthorize_confirmed,
-    )
+    )?;
+    // `seal_seed_for_device` internally confirmed the pairing; guarantee
+    // the persistent mesh listener is running for post-pairing sync deltas.
+    if let Some(service_state) = app.try_state::<crate::ServiceState>() {
+        crate::ensure_pairing_mesh_listener(app, &service_state);
+    }
+    Ok(outcome)
 }
 
 /// Verify BIP-340 Schnorr signature on a Nostr event.
@@ -1435,6 +1648,12 @@ pub async fn start_pairing_relay_listener(
                                                 || parsed.get("type").and_then(|t| t.as_str()) == Some("sync_delta")
                                             {
                                                 if let Ok(sync_item) = serde_json::from_value::<PendingSyncItem>(parsed.clone()) {
+                                                    // Fail-closed lock parity with the persistent mesh path.
+                                                    if enclave_locked_for_sync_delta(&app) {
+                                                        let rejection = sync_delta_locked_result(&sync_item.item_id);
+                                                        let _ = app.emit("pair://sync-delta", &rejection);
+                                                        continue;
+                                                    }
                                                     let ev_pk = event.get("pubkey").and_then(|p| p.as_str());
                                                     match import_mobile_delta(&app, &sync_item, ev_pk) {
                                                         Ok(res) => {
@@ -1460,6 +1679,15 @@ pub async fn start_pairing_relay_listener(
                                                         }
                                                         Err(e) => {
                                                             eprintln!("[iyou_home] Inbound mobile delta rejected: {}", e);
+                                                            let failure = SyncDeltaResult {
+                                                                item_id: sync_item.item_id.clone(),
+                                                                personas_imported: 0,
+                                                                contacts_imported: 0,
+                                                                success: false,
+                                                                reindexed: Vec::new(),
+                                                                error: Some(e),
+                                                            };
+                                                            let _ = app.emit("pair://sync-delta", &failure);
                                                         }
                                                     }
                                                 }
@@ -1708,67 +1936,164 @@ pub fn ingest_unpair_event_at_path(
     Ok(Some(target_did.to_string()))
 }
 
-/// Publish a signed kind-24133 sync-delta acknowledgment back to the mobile
-/// author (`["t","iyou-sync-delta-ack"]`, `["e", event.id]`, `["p", pubkey]`).
+/// Publish the canonical signed kind-24133 sync-delta acknowledgment back
+/// to the mobile author: signed by the desktop L1 secp256k1 key, tagged
+/// `[["t","iyou-sync-delta-ack"],["e",event.id],["p",event.pubkey]]`, with
+/// JSON content `{type,item_id,success,personas_imported,reindexed[,error]}`.
+/// Awaits the relay `["OK", ack_id, true]` (bounded 5s) before closing.
+/// No-ops while locked or when the source event id/pubkey are invalid —
+/// never falls back to an ephemeral signer.
 async fn publish_sync_delta_ack(
     app: &AppHandle,
     source_event: &serde_json::Value,
     result: &SyncDeltaResult,
 ) {
-    let signer = match crate::vault::load_vault(app).ok().and_then(|vault| {
-        root_seed_array(&vault).ok().map(|seed| {
-            SecpSigningKey::from_bytes(&crate::vault::derive_secp256k1_secret_key(&seed, 1))
-                .map_err(|_| "Invalid L1 secp256k1 signing key".to_string())
-        })
-    }) {
-        Some(Ok(key)) => key,
-        _ => SecpSigningKey::random(&mut OsRng),
-    };
+    if enclave_locked_for_sync_delta(app) {
+        return;
+    }
     let event_id = source_event
         .get("id")
         .and_then(|v| v.as_str())
         .unwrap_or("")
+        .trim()
         .to_string();
     let pubkey = source_event
         .get("pubkey")
         .and_then(|v| v.as_str())
         .unwrap_or("")
+        .trim()
         .to_string();
+    if event_id.is_empty() || pubkey.is_empty() {
+        return;
+    }
+    let vault = match crate::vault::load_vault(app) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let seed = match root_seed_array(&vault) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let signer = match SecpSigningKey::from_bytes(&crate::vault::derive_secp256k1_secret_key(&seed, 1)) {
+        Ok(k) => k,
+        Err(_) => return,
+    };
+    debug_assert_eq!(
+        hex::encode(signer.verifying_key().to_bytes()),
+        crate::vault::derive_secp256k1_pubkey_hex(&seed, 1)
+    );
     let tags = vec![
         vec!["t".to_string(), "iyou-sync-delta-ack".to_string()],
         vec!["e".to_string(), event_id],
         vec!["p".to_string(), pubkey],
     ];
-    let content = match serde_json::to_string(result) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
+    let mut content_obj = serde_json::json!({
+        "type": "iyou-sync-delta-ack",
+        "item_id": result.item_id,
+        "success": result.success,
+        "personas_imported": result.personas_imported,
+        "contacts_imported": result.contacts_imported,
+        "reindexed": result.reindexed,
+    });
+    if let Some(error) = &result.error {
+        content_obj["error"] = serde_json::Value::String(error.clone());
+    }
+    let content = content_obj.to_string();
     let signed = match build_signed_nostr_event(&signer, NOSTR_KIND_PAIRING, tags, &content) {
         Ok(s) => s,
         Err(_) => return,
     };
-    if let Ok((mut ws_stream, _)) = tokio_tungstenite::connect_async("wss://relay.iyou.me").await {
-        let out_msg = serde_json::json!(["EVENT", signed]);
-        let _ = ws_stream.send(Message::Text(out_msg.to_string())).await;
+    let ack_id = signed
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let ws_stream = match tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async("wss://relay.iyou.me"),
+    )
+    .await
+    {
+        Ok(Ok((ws, _))) => ws,
+        _ => return,
+    };
+    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+    let out_msg = serde_json::json!(["EVENT", signed]);
+    if ws_sender
+        .send(Message::Text(out_msg.to_string()))
+        .await
+        .is_err()
+    {
+        return;
     }
+    // Await the relay OK for this ack event id (bounded 5s wait).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(deadline, ws_receiver.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if val.get(0).and_then(|v| v.as_str()) == Some("OK")
+                        && val.get(1).and_then(|v| v.as_str()) == Some(ack_id.as_str())
+                    {
+                        break;
+                    }
+                }
+            }
+            Ok(_) => break,
+            Err(_) => break,
+        }
+    }
+    let _ = ws_sender.send(Message::Close(None)).await;
 }
 
 /// Handle one authenticated `iyou-sync-delta` relay event: BIP-340 verified
 /// extraction, registered-author check, serialized vault import, signed ack,
 /// and manifest pushback when personas changed or were re-indexed.
 pub fn handle_sync_delta_event(app: &AppHandle, event: &serde_json::Value) {
+    // Fail-closed lock gate (SEC-005 parity with the IPC import commands):
+    // while locked, do not read/write `vault.json`, do not sign with disk
+    // keys, and do not ack — mobile retains its outbox item until an
+    // unlocked ack arrives. The desktop UI is notified to unlock.
+    let locked = app
+        .try_state::<crate::ServiceState>()
+        .map(|state| state.enclave_locked.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(true);
+    if let Some(rejection) =
+        sync_delta_lock_rejection(locked, &sync_delta_item_id_hint(event))
+    {
+        eprintln!("[iyou_home] Sync delta event rejected while enclave locked (ERR_ENCLAVE_LOCKED)");
+        let _ = app.emit("pair://sync-delta", &rejection);
+        return;
+    }
+
     let item = match extract_sync_delta_item(event) {
         Ok(Some(item)) => item,
         Ok(None) => return,
         Err(e) => {
             eprintln!("[iyou_home] Sync delta event rejected: {}", e);
+            let failure = SyncDeltaResult {
+                item_id: sync_delta_item_id_hint(event),
+                personas_imported: 0,
+                contacts_imported: 0,
+                success: false,
+                reindexed: Vec::new(),
+                error: Some(e),
+            };
+            let _ = app.emit("pair://sync-delta", &failure);
+            let ack_app = app.clone();
+            let ack_event = event.clone();
+            tauri::async_runtime::spawn(async move {
+                publish_sync_delta_ack(&ack_app, &ack_event, &failure).await;
+            });
             return;
         }
     };
 
     // Single unified authorization gate inside `import_mobile_delta`
     // (Path R registered device / Path S shared-seed L1), keyed by the
-    // outer Nostr author of this relay event.
+    // outer Nostr author of this relay event. On success,
+    // `import_mobile_delta` already emits the full typed
+    // `pair://sync-delta` result for the desktop UI.
     let event_pubkey = event.get("pubkey").and_then(|v| v.as_str());
     match import_mobile_delta(app, &item, event_pubkey) {
         Ok(result) => {
@@ -1786,8 +2111,8 @@ pub fn handle_sync_delta_event(app: &AppHandle, event: &serde_json::Value) {
         }
         Err(e) => {
             eprintln!("[iyou_home] Persistent mesh sync delta rejected: {}", e);
-            // Observable failure ack so mobile can surface the exact reason
-            // instead of timing out waiting for a sync confirmation.
+            // Observable failure: typed UI event + signed failure ack so
+            // mobile can surface the exact reason instead of timing out.
             let failure = SyncDeltaResult {
                 item_id: item.item_id.clone(),
                 personas_imported: 0,
@@ -1796,6 +2121,7 @@ pub fn handle_sync_delta_event(app: &AppHandle, event: &serde_json::Value) {
                 reindexed: Vec::new(),
                 error: Some(e),
             };
+            let _ = app.emit("pair://sync-delta", &failure);
             let ack_app = app.clone();
             let ack_event = event.clone();
             tauri::async_runtime::spawn(async move {
@@ -1854,24 +2180,50 @@ pub async fn start_persistent_pairing_mesh_listener(
     let relay_url = "wss://relay.iyou.me";
     eprintln!("[iyou_home] Starting persistent pairing mesh listener on {}", relay_url);
 
+    // Bounded cross-reconnect dedup of processed relay event ids.
+    let mut seen_order: VecDeque<String> = VecDeque::new();
+    let mut seen_set: HashSet<String> = HashSet::new();
+    let mut ever_connected = false;
+
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
 
-        let ws_stream = match tokio_tungstenite::connect_async(relay_url).await {
-            Ok((ws, _)) => ws,
-            Err(e) => {
+        emit_pairing_mesh_status(
+            &app,
+            if ever_connected { "reconnecting" } else { "connecting" },
+            None,
+        );
+        let ws_stream = match tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(relay_url),
+        )
+        .await
+        {
+            Ok(Ok((ws, _))) => ws,
+            Ok(Err(e)) => {
                 eprintln!("[iyou_home] Persistent mesh connect error: {} — retrying in 10s", e);
+                emit_pairing_mesh_status(&app, "offline", Some(e.to_string()));
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
+                    _ = shutdown_rx.changed() => break,
+                }
+            }
+            Err(_) => {
+                eprintln!("[iyou_home] Persistent mesh connect timed out — retrying in 10s");
+                emit_pairing_mesh_status(&app, "offline", Some("connect timed out".to_string()));
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(10)) => continue,
                     _ = shutdown_rx.changed() => break,
                 }
             }
         };
+        ever_connected = true;
 
         let (mut ws_sender, mut ws_receiver) = ws_stream.split();
         let sub_id = "iyou_mesh_pairing";
+        let now_secs = pairing::unix_now();
         let req_msg = serde_json::json!([
             "REQ",
             sub_id,
@@ -1884,22 +2236,27 @@ pub async fn start_persistent_pairing_mesh_listener(
                 "#t": ["iyou-sync-delta"]
             },
             {
-                "kinds": [9113]
+                "kinds": [9113],
+                "since": now_secs.saturating_sub(3600)
             }
         ]);
 
         if let Err(e) = ws_sender.send(Message::Text(req_msg.to_string())).await {
             eprintln!("[iyou_home] Failed to subscribe to persistent mesh: {}", e);
+            emit_pairing_mesh_status(&app, "offline", Some(e.to_string()));
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
                 _ = shutdown_rx.changed() => break,
             }
         }
+        // Subscription issued; EOSE (below) re-confirms this state.
+        emit_pairing_mesh_status(&app, "subscribed", None);
 
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     let _ = ws_sender.send(Message::Text(serde_json::json!(["CLOSE", sub_id]).to_string())).await;
+                    emit_pairing_mesh_status(&app, "offline", None);
                     return;
                 }
                 msg = ws_receiver.next() => {
@@ -1910,10 +2267,22 @@ pub async fn start_persistent_pairing_mesh_listener(
 
                     if let Message::Text(text) = msg {
                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                            if val.get(0).and_then(|v| v.as_str()) == Some("EVENT")
+                            let frame_type = val.get(0).and_then(|v| v.as_str()).unwrap_or("");
+                            if frame_type == "EOSE"
+                                && val.get(1).and_then(|v| v.as_str()) == Some(sub_id)
+                            {
+                                emit_pairing_mesh_status(&app, "subscribed", None);
+                            } else if frame_type == "EVENT"
                                 && val.get(1).and_then(|v| v.as_str()) == Some(sub_id)
                             {
                                 if let Some(event) = val.get(2) {
+                                    let event_id = event
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    if remember_event_id(&mut seen_order, &mut seen_set, event_id) {
+                                        continue;
+                                    }
                                     process_persistent_mesh_event(&app, event);
                                 }
                             }
@@ -1923,11 +2292,14 @@ pub async fn start_persistent_pairing_mesh_listener(
             }
         }
 
+        // The receive loop only exits via break on disconnect (shutdown returns above).
+        emit_pairing_mesh_status(&app, "offline", Some("connection closed".to_string()));
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(3)) => {},
             _ = shutdown_rx.changed() => break,
         }
     }
+    emit_pairing_mesh_status(&app, "offline", None);
 }
 
 // ---------- tests ----------
@@ -2047,7 +2419,7 @@ mod tests {
             ]
         });
 
-        let personas = extract_personas_from_payload(&payload);
+        let personas = extract_personas_from_payload(&payload).unwrap();
         assert_eq!(personas.len(), 1);
         assert_eq!(personas[0].profile_id, "burner_l2_mobile");
         assert_eq!(personas[0].derivation_index, 7);
@@ -2294,7 +2666,7 @@ mod tests {
             ]
         });
 
-        let incoming = extract_personas_from_payload(&payload);
+        let incoming = extract_personas_from_payload(&payload).unwrap();
         let (count, synced, reindexed) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
         assert!(reindexed.is_empty());
 
@@ -2321,7 +2693,7 @@ mod tests {
                 "handle": "@field_ops_v2"
             }]
         });
-        let update_incoming = extract_personas_from_payload(&update_payload);
+        let update_incoming = extract_personas_from_payload(&update_payload).unwrap();
         let (upd_count, upd_synced, upd_reindexed) =
             apply_mobile_persona_delta(&mut vault, &update_incoming).unwrap();
         assert!(upd_reindexed.is_empty());
@@ -2341,7 +2713,7 @@ mod tests {
                 "handle": "bad handle!"
             }]
         });
-        let bad_incoming = extract_personas_from_payload(&bad_payload);
+        let bad_incoming = extract_personas_from_payload(&bad_payload).unwrap();
         assert!(apply_mobile_persona_delta(&mut vault, &bad_incoming).is_err());
         assert!(vault.profiles.iter().all(|p| p.profile_id != "mobile_burner_8"));
     }
@@ -2409,7 +2781,7 @@ mod tests {
                 "display_name": "Mobile Field Display"
             }]
         });
-        let incoming = extract_personas_from_payload(&payload);
+        let incoming = extract_personas_from_payload(&payload).unwrap();
         let (count, synced, reindexed) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
 
         assert_eq!(count, 1);
@@ -2481,7 +2853,7 @@ mod tests {
                 "handle": "newhandle"
             }]
         });
-        let incoming = extract_personas_from_payload(&payload);
+        let incoming = extract_personas_from_payload(&payload).unwrap();
         let (count, _synced, reindexed) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
         assert_eq!(count, 1);
         assert!(reindexed.is_empty());
@@ -2519,7 +2891,7 @@ mod tests {
                 "handle": "taken_handle"
             }]
         });
-        let incoming = extract_personas_from_payload(&payload);
+        let incoming = extract_personas_from_payload(&payload).unwrap();
         let (count, _synced, reindexed) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
         assert_eq!(count, 1);
         assert!(reindexed.is_empty());
@@ -2697,7 +3069,7 @@ mod tests {
             businesses: vec![],
             child_pods: vec![],
         };
-        let incoming = extract_personas_from_payload(&item.payload);
+        let incoming = extract_personas_from_payload(&item.payload).unwrap();
         let (count, _synced, reindexed) = apply_mobile_persona_delta(&mut vault, &incoming).unwrap();
         assert_eq!(count, 1);
         assert_eq!(reindexed, vec![ReindexedPersona {
@@ -2818,5 +3190,175 @@ mod tests {
         let ok = SyncDeltaResult { error: None, success: true, ..failure };
         let ok_json = serde_json::to_string(&ok).unwrap();
         assert!(!ok_json.contains("\"error\""), "ok results must omit the error field");
+    }
+
+    #[test]
+    fn test_handle_sync_delta_event_locked_gate_fails_closed() {
+        // The lock gate decision used at the entry of
+        // `handle_sync_delta_event`: locked => ERR_ENCLAVE_LOCKED result
+        // with zero imports and no vault access; unlocked => proceed.
+        let rejection = sync_delta_lock_rejection(true, "locked-item-1")
+            .expect("locked enclave must reject relay sync deltas");
+        assert!(!rejection.success);
+        assert_eq!(rejection.item_id, "locked-item-1");
+        assert_eq!(rejection.personas_imported, 0);
+        assert_eq!(rejection.contacts_imported, 0);
+        assert!(rejection.reindexed.is_empty());
+        assert_eq!(rejection.error.as_deref(), Some("ERR_ENCLAVE_LOCKED"));
+
+        assert!(sync_delta_lock_rejection(false, "locked-item-1").is_none());
+
+        // Serialized UI payload carries the exact locked reason.
+        let json = serde_json::to_string(&rejection).unwrap();
+        assert!(json.contains("\"error\":\"ERR_ENCLAVE_LOCKED\""));
+        assert!(json.contains("\"success\":false"));
+    }
+
+    #[test]
+    fn test_parse_mobile_delta_items_single_and_multi() {
+        let make_item = |item_id: &str| {
+            serde_json::json!({
+                "item_id": item_id,
+                "device_did": "did:key:z6MkuTest123",
+                "item_type": "batch",
+                "payload": { "personas": [] },
+                "signature": "sig",
+                "timestamp": 7
+            })
+        };
+
+        // Single object: raw JSON and URI forms yield one item.
+        let single = make_item("single-1");
+        let single_json = serde_json::to_string(&single).unwrap();
+        let raw_single = parse_mobile_delta_items_uri_or_json(&single_json).unwrap();
+        assert_eq!(raw_single.len(), 1);
+        assert_eq!(raw_single[0].item_id, "single-1");
+        let single_uri = format!(
+            "iyouhome://sync?delta={}",
+            URL_SAFE_NO_PAD.encode(single_json.as_bytes())
+        );
+        assert_eq!(parse_mobile_delta_items_uri_or_json(&single_uri).unwrap().len(), 1);
+        assert_eq!(parse_mobile_delta_uri_or_json(&single_uri).unwrap().item_id, "single-1");
+
+        // Multi-item array: raw JSON array and URI forms yield all items
+        // in order (mobile's iyouhome://sync?delta=... QR export).
+        let multi = serde_json::json!([make_item("multi-1"), make_item("multi-2")]);
+        let multi_json = serde_json::to_string(&multi).unwrap();
+        let raw_multi = parse_mobile_delta_items_uri_or_json(&multi_json).unwrap();
+        assert_eq!(raw_multi.len(), 2);
+        assert_eq!(raw_multi[0].item_id, "multi-1");
+        assert_eq!(raw_multi[1].item_id, "multi-2");
+
+        let multi_uri = format!(
+            "iyouhome://sync?delta={}",
+            URL_SAFE_NO_PAD.encode(multi_json.as_bytes())
+        );
+        let uri_multi = parse_mobile_delta_items_uri_or_json(&multi_uri).unwrap();
+        assert_eq!(uri_multi.len(), 2);
+        assert_eq!(uri_multi[1].item_id, "multi-2");
+
+        // Empty array is rejected rather than treated as a no-op success.
+        assert!(parse_mobile_delta_items_uri_or_json("[]").is_err());
+
+        // Aggregation across items sums counts and concatenates reindexes.
+        let aggregated = aggregate_sync_delta_results(&[
+            SyncDeltaResult {
+                item_id: "multi-1".to_string(),
+                personas_imported: 1,
+                contacts_imported: 0,
+                success: true,
+                reindexed: vec![ReindexedPersona {
+                    profile_id: "burner_a".to_string(),
+                    from_index: 2,
+                    to_index: 4,
+                }],
+                error: None,
+            },
+            SyncDeltaResult {
+                item_id: "multi-2".to_string(),
+                personas_imported: 2,
+                contacts_imported: 3,
+                success: true,
+                reindexed: vec![],
+                error: None,
+            },
+        ]);
+        assert!(aggregated.success);
+        assert_eq!(aggregated.personas_imported, 3);
+        assert_eq!(aggregated.contacts_imported, 3);
+        assert_eq!(aggregated.reindexed.len(), 1);
+        assert_eq!(aggregated.item_id, "multi-1,multi-2");
+    }
+
+    #[test]
+    fn test_extract_personas_label_alias_default_active_and_fail_closed() {
+        // `label` alias for `name` + `active` defaulting to false.
+        let payload = serde_json::json!({
+            "personas": [{
+                "profile_id": "burner_label",
+                "label": "Label Burner",
+                "level": 2,
+                "derivation_index": 5
+            }]
+        });
+        let personas = extract_personas_from_payload(&payload).unwrap();
+        assert_eq!(personas.len(), 1);
+        assert_eq!(personas[0].name, "Label Burner");
+        assert!(!personas[0].active);
+
+        // `display_name` alias for `name` when `name` is absent.
+        let payload = serde_json::json!({
+            "personas": [{
+                "profile_id": "burner_display",
+                "display_name": "Display Burner",
+                "level": 2,
+                "derivation_index": 6,
+                "active": true
+            }]
+        });
+        let personas = extract_personas_from_payload(&payload).unwrap();
+        assert_eq!(personas[0].name, "Display Burner");
+        assert!(personas[0].active);
+
+        // Both `name` and `display_name` present (desktop wire shape):
+        // neither is lost to the alias collision.
+        let payload = serde_json::json!({
+            "personas": [{
+                "profile_id": "burner_both",
+                "name": "Wire Name",
+                "display_name": "Pretty Name",
+                "level": 2,
+                "derivation_index": 7,
+                "active": false
+            }]
+        });
+        let personas = extract_personas_from_payload(&payload).unwrap();
+        assert_eq!(personas[0].name, "Wire Name");
+        assert_eq!(personas[0].display_name.as_deref(), Some("Pretty Name"));
+
+        // Non-empty personas array yielding zero valid personas fails closed.
+        let bad = serde_json::json!({ "personas": [{ "profile_id": "broken" }] });
+        let err = extract_personas_from_payload(&bad).unwrap_err();
+        assert!(err.contains("none parsed"), "unexpected: {}", err);
+    }
+
+    #[test]
+    fn test_remember_event_id_dedupes_and_bounds() {
+        let mut order: VecDeque<String> = VecDeque::new();
+        let mut set: HashSet<String> = HashSet::new();
+        assert!(!remember_event_id(&mut order, &mut set, "evt-1"));
+        assert!(remember_event_id(&mut order, &mut set, "evt-1"));
+        assert!(!remember_event_id(&mut order, &mut set, ""));
+        assert!(!remember_event_id(&mut order, &mut set, "evt-2"));
+
+        // Ring stays bounded at MAX_SEEN_SYNC_EVENT_IDS; evicted ids are
+        // forgotten while recent ones still dedupe.
+        for i in 0..(MAX_SEEN_SYNC_EVENT_IDS + 4) {
+            assert!(!remember_event_id(&mut order, &mut set, &format!("evt-fill-{}", i)));
+        }
+        assert_eq!(order.len(), MAX_SEEN_SYNC_EVENT_IDS);
+        assert!(!remember_event_id(&mut order, &mut set, "evt-1"), "evicted id must be forgotten");
+        let recent = format!("evt-fill-{}", MAX_SEEN_SYNC_EVENT_IDS + 3);
+        assert!(remember_event_id(&mut order, &mut set, &recent), "recent id must dedupe");
     }
 }

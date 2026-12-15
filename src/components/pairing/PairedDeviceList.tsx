@@ -38,6 +38,11 @@ export function formatPairedDate(ts: number): string {
   return new Date(ts * 1000).toLocaleString();
 }
 
+export function formatLastSeen(ts: number): string {
+  if (!ts) return "Never";
+  return new Date(ts * 1000).toLocaleString();
+}
+
 function truncateDid(did: string, head = 16, tail = 8): string {
   if (did.length <= head + tail) return did;
   return `${did.slice(0, head)}…${did.slice(-tail)}`;
@@ -155,6 +160,7 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
             <th style={thStyle}>Device Name</th>
             <th style={thStyle}>{simpleMode ? "Connection ID" : "Device DID"}</th>
             <th style={thStyle}>Paired</th>
+            <th style={thStyle}>Last Seen</th>
             <th style={thStyle}>Status</th>
             <th style={{ ...thStyle, textAlign: "right" }}>Action</th>
           </tr>
@@ -191,6 +197,11 @@ export default function PairedDeviceList({ devices, onChanged }: Props) {
                   )}
                 </td>
                 <td style={{ ...tdStyle, color: "var(--text-secondary)" }}>{formatPairedDate(d.paired_at)}</td>
+                <td style={{ ...tdStyle, color: "var(--text-secondary)" }}>
+                  <span data-testid="device-last-seen" title={d.last_seen_at ? formatLastSeen(d.last_seen_at) : "Never seen"}>
+                    {formatLastSeen(d.last_seen_at)}
+                  </span>
+                </td>
                 <td style={tdStyle}>
                   <div style={{ display: "flex", flexDirection: "column", gap: "0.2rem" }}>
                     <span

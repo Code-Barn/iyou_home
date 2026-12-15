@@ -24,6 +24,35 @@ import PairQrModal from "./pairing/PairQrModal";
 import RootCustodyWarningGate from "./pairing/RootCustodyWarningGate";
 import { useSimpleMode } from "../context/SimpleModeContext";
 
+export interface SyncDeltaPayload {
+  item_id: string;
+  personas_imported: number;
+  contacts_imported: number;
+  success: boolean;
+  reindexed?: { profile_id: string; from_index: number; to_index: number }[];
+  error?: string | null;
+}
+
+export interface PairingMeshStatus {
+  state: string; // "connecting" | "subscribed" | "reconnecting" | "offline"
+  relay: string;
+  error?: string | null;
+}
+
+function formatMeshStatus(status: PairingMeshStatus): string {
+  const relayHost = status.relay.replace(/^wss?:\/\//, "").replace(/\/$/, "");
+  switch (status.state) {
+    case "subscribed":
+      return `Subscribed · ${relayHost}`;
+    case "connecting":
+      return "Connecting...";
+    case "reconnecting":
+      return "Reconnecting...";
+    default:
+      return "Offline";
+  }
+}
+
 export default function DevicePairing() {
   const { simpleMode } = useSimpleMode();
   const [devices, setDevices] = useState<PairedDeviceRecord[]>([]);
@@ -37,6 +66,11 @@ export default function DevicePairing() {
   const [offlineDeltaBusy, setOfflineDeltaBusy] = useState(false);
   const [offlineDeltaError, setOfflineDeltaError] = useState<string | null>(null);
   const [offlineDeltaNotice, setOfflineDeltaNotice] = useState<string | null>(null);
+  const [meshStatus, setMeshStatus] = useState<PairingMeshStatus>({
+    state: "connecting",
+    relay: "wss://relay.iyou.me",
+  });
+  const [syncDeltaBanner, setSyncDeltaBanner] = useState<{ kind: "success" | "error"; text: string } | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -72,12 +106,70 @@ export default function DevicePairing() {
     };
   }, [refresh]);
 
-  // Reflect inbound mobile sync deltas (relay or offline) into the list.
+  // Live persistent mesh listener status (Sync Relay pill).
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve()
+      .then(() => invoke<PairingMeshStatus>("get_pairing_mesh_status"))
+      .then((status) => {
+        if (!cancelled && status && typeof status.state === "string") setMeshStatus(status);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
     let cancelled = false;
-    listen("pair://sync-delta", () => {
-      if (!cancelled) void refresh();
+    listen<PairingMeshStatus>("pair://mesh-status", (event) => {
+      if (!cancelled && event.payload && typeof event.payload.state === "string") {
+        setMeshStatus(event.payload);
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // Reflect inbound mobile sync deltas (relay or offline) into the list,
+  // surfacing typed success / rejection feedback (incl. ERR_ENCLAVE_LOCKED
+  // and derivation-index collisions like "index 2 -> 4").
+  useEffect(() => {
+    let unlisten: UnlistenFn | undefined;
+    let cancelled = false;
+    listen<SyncDeltaPayload>("pair://sync-delta", (event) => {
+      if (cancelled) return;
+      const payload = event.payload;
+      if (payload && payload.success) {
+        const reindexNotes = (payload.reindexed ?? []).map(
+          (r) => `index ${r.from_index} -> ${r.to_index}`,
+        );
+        setSyncDeltaBanner({
+          kind: "success",
+          text:
+            `Mobile sync imported: ${payload.personas_imported} persona(s), ${payload.contacts_imported} contact(s)` +
+            (reindexNotes.length > 0 ? `; re-indexed ${reindexNotes.join(", ")}` : "") +
+            ".",
+        });
+      } else if (payload) {
+        const reason = payload.error ?? "rejected";
+        setSyncDeltaBanner({
+          kind: "error",
+          text:
+            reason === "ERR_ENCLAVE_LOCKED"
+              ? "Mobile sync rejected: ERR_ENCLAVE_LOCKED — unlock iyou_home and the mobile will retry."
+              : `Mobile sync rejected: ${reason}`,
+        });
+      }
+      void refresh();
     })
       .then((fn) => {
         if (cancelled) fn();
@@ -174,6 +266,23 @@ export default function DevicePairing() {
           >
             {activeCount} active
           </span>
+          <span
+            data-testid="sync-relay-pill"
+            title={`Sync Relay listener: ${meshStatus.state}${meshStatus.error ? ` — ${meshStatus.error}` : ""}`}
+            style={{
+              display: "inline-block",
+              padding: "2px 10px",
+              borderRadius: "999px",
+              fontSize: "0.75rem",
+              fontWeight: 700,
+              color: meshStatus.state === "subscribed" ? "var(--status-unlocked)" : "var(--text-muted)",
+              background: meshStatus.state === "subscribed" ? "rgba(16, 185, 129, 0.15)" : "var(--surface-sunken)",
+              border: "1px solid var(--border-card)",
+              verticalAlign: "middle",
+            }}
+          >
+            Sync Relay: {formatMeshStatus(meshStatus)}
+          </span>
         </h3>
         <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
           <button
@@ -234,6 +343,28 @@ export default function DevicePairing() {
         </p>
       )}
 
+      {syncDeltaBanner && (
+        <p
+          data-testid="sync-delta-banner"
+          role={syncDeltaBanner.kind === "error" ? "alert" : "status"}
+          style={{
+            color: syncDeltaBanner.kind === "error" ? "var(--status-danger)" : "var(--status-unlocked)",
+            fontSize: "0.82rem",
+            margin: "0 0 0.5rem 0",
+            fontWeight: 600,
+          }}
+        >
+          {syncDeltaBanner.text}
+        </p>
+      )}
+
+      <p style={{ fontSize: "0.76rem", color: "var(--text-muted)", margin: "0 0 0.6rem 0", lineHeight: 1.45 }}>
+        <strong>Inbound (Mobile → Desktop):</strong> relay sync deltas arrive automatically while the
+        Sync Relay is subscribed; offline QR/URI import below.{" "}
+        <strong>Outbound (Desktop → Mobile):</strong> Sync All Devices / Sync Update publish the
+        latest persona snapshot to paired phones.
+      </p>
+
       {loading ? (
         <p className="muted" style={{ fontSize: "0.83rem" }}>
           Loading paired devices…
@@ -242,7 +373,9 @@ export default function DevicePairing() {
         <PairedDeviceList devices={devices} onChanged={refresh} />
       )}
 
-      <details
+      <section
+        data-testid="receive-mobile-sync-panel"
+        aria-label="Receive Mobile Sync (Offline QR / URI)"
         style={{
           marginTop: "0.85rem",
           border: "1px dashed var(--border-card)",
@@ -250,21 +383,15 @@ export default function DevicePairing() {
           padding: "0.6rem 0.85rem",
         }}
       >
-        <summary
-          style={{
-            cursor: "pointer",
-            fontSize: "0.82rem",
-            color: "var(--text-secondary)",
-            fontWeight: 600,
-          }}
-        >
-          Import Offline Mobile Sync (QR / URI)
-        </summary>
-        <div style={{ marginTop: "0.6rem" }}>
+        <h4 style={{ margin: "0 0 0.4rem 0", fontSize: "0.82rem", color: "var(--text-secondary)", fontWeight: 600 }}>
+          Receive Mobile Sync (Offline QR / URI)
+        </h4>
+        <div>
           <p style={{ fontSize: "0.76rem", color: "var(--text-muted)", marginTop: 0, lineHeight: 1.45 }}>
-            If your mobile companion cannot reach the relay, paste its
-            iyouhome://sync?delta=... URI or sync JSON here. New burners that
-            collide with desktop derivation indices are re-indexed automatically.
+            <strong>Inbound (Mobile → Desktop).</strong> If your mobile companion cannot reach the
+            relay, paste its iyouhome://sync?delta=... URI or sync JSON (single item or
+            multi-item array) here. New burners that collide with desktop derivation indices
+            are re-indexed automatically.
           </p>
           <textarea
             rows={3}
@@ -305,7 +432,7 @@ export default function DevicePairing() {
             {offlineDeltaBusy ? "Importing…" : "Import Mobile Sync"}
           </button>
         </div>
-      </details>
+      </section>
 
       {showCustodyGate && (
         <RootCustodyWarningGate

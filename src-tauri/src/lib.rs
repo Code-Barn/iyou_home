@@ -71,6 +71,10 @@ pub struct ServiceState {
     /// screen. When `true`, the external signature bridge fails closed on
     /// every gated signing frame so key material is never touched.
     pub enclave_locked: Arc<AtomicBool>,
+    /// Liveness flag for the persistent pairing mesh listener task, so a
+    /// stale `shutdown_signals` entry after task exit/panic cannot block
+    /// respawn via `ensure_pairing_mesh_listener`.
+    pub pairing_mesh_alive: Arc<AtomicBool>,
     /// Secure in-memory buffer holding the root master seed while unlocked.
     /// Zeroized immediately upon enclave_lock().
     pub secure_seed_buffer: Arc<Mutex<Option<Zeroizing<[u8; 32]>>>>,
@@ -458,6 +462,61 @@ pub fn enclave_is_locked(app: &AppHandle) -> bool {
         .load(Ordering::SeqCst)
 }
 
+/// Guarantee the persistent pairing mesh listener (`wss://relay.iyou.me`,
+/// kind 24133 sync-delta/unpair + kind 9113) is running. Idempotent while
+/// the task is alive; a Drop guard on the spawned task clears the liveness
+/// flag and stale map entries on exit/panic so the next call respawns it.
+pub fn ensure_pairing_mesh_listener(app: &AppHandle, state: &ServiceState) {
+    let (tx, rx) = watch::channel(false);
+    {
+        // Check-and-insert under one lock acquisition (and set the
+        // liveness flag while holding it) so concurrent ensures cannot
+        // spawn two listeners.
+        let mut signals = match state.shutdown_signals.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if state.pairing_mesh_alive.load(Ordering::SeqCst)
+            && signals.contains_key("PairingMesh")
+        {
+            return;
+        }
+        signals.insert("PairingMesh".to_string(), tx);
+        state.pairing_mesh_alive.store(true, Ordering::SeqCst);
+    }
+    if let Ok(mut services) = state.services.lock() {
+        services.insert("PairingMesh".to_string(), ServiceStatus::Running);
+    }
+    pairing_transport::emit_pairing_mesh_status(app, "connecting", None);
+    let mesh_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        struct MeshListenerGuard(AppHandle);
+        impl Drop for MeshListenerGuard {
+            fn drop(&mut self) {
+                if let Some(state) = self.0.try_state::<ServiceState>() {
+                    state.pairing_mesh_alive.store(false, Ordering::SeqCst);
+                    if let Ok(mut signals) = state.shutdown_signals.lock() {
+                        signals.remove("PairingMesh");
+                    }
+                    if let Ok(mut services) = state.services.lock() {
+                        services.insert("PairingMesh".to_string(), ServiceStatus::Stopped);
+                    }
+                }
+                pairing_transport::emit_pairing_mesh_status(&self.0, "offline", None);
+            }
+        }
+        let _guard = MeshListenerGuard(mesh_app.clone());
+        pairing_transport::start_persistent_pairing_mesh_listener(mesh_app, rx).await;
+    });
+}
+
+/// Current persistent pairing mesh listener status snapshot for the
+/// desktop "Sync Relay" pill (`get_pairing_mesh_status` command).
+#[tauri::command]
+fn get_pairing_mesh_status() -> pairing_transport::PairingMeshStatus {
+    pairing_transport::pairing_mesh_status_snapshot()
+}
+
 /// Non-blocking fresh `kind: 30078` manifest snapshot publish, only when
 /// `pairing.json` has at least one active (non-revoked) companion — so a
 /// reinstalled mobile can always pull a current snapshot on `Sync Now`.
@@ -684,6 +743,8 @@ async fn enclave_unlock(
     let _ = app.emit("enclave-unlocked", ());
     emit_enclave_status_changed(&app);
     bridge::broadcast_enclave_lock_state(&app, false, grace_remaining_secs);
+    // Guarantee the persistent sync mesh listener is running post-unlock.
+    ensure_pairing_mesh_listener(&app, &state);
     // Fresh kind-30078 snapshot for paired companions (no-op if none paired).
     spawn_manifest_sync_if_paired(&app);
     // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation against iyou_link
@@ -746,6 +807,7 @@ fn enclave_unlock_with_seed(
     let _ = app.emit("enclave-unlocked", ());
     emit_enclave_status_changed(&app);
     bridge::broadcast_enclave_lock_state(&app, false, grace_remaining_secs);
+    ensure_pairing_mesh_listener(&app, &state);
     spawn_manifest_sync_if_paired(&app);
 
     // RFC-006 v1.2.0 §6.5.2: Non-blocking pull reconciliation against iyou_link
@@ -1132,14 +1194,7 @@ async fn start_ready_services(
     }
 
     // Pairing mesh listener connects to relay.iyou.me to handle continuous mobile unpair
-    if !state.shutdown_signals.lock().unwrap().contains_key("PairingMesh") {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        state.shutdown_signals.lock().unwrap().insert("PairingMesh".to_string(), tx);
-        let mesh_app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            pairing_transport::start_persistent_pairing_mesh_listener(mesh_app, rx).await;
-        });
-    }
+    ensure_pairing_mesh_listener(&app, &state);
 
     // Background own-author relay & Blossom self-healing mirror (L1/L2+ only; L0 excluded)
     if !state.shutdown_signals.lock().unwrap().contains_key("AuthorMirror") {
@@ -4796,8 +4851,11 @@ fn pair_export_manifest_sync_qr(
 }
 
 /// Ingest an offline mobile sync delta from an `iyouhome://sync?delta=...`
-/// URI or raw `PendingSyncItem` JSON, then push an updated manifest back to
-/// paired devices when personas changed (including collision re-indexing).
+/// URI or raw `PendingSyncItem` JSON — either a single item object or a
+/// multi-item `Vec<PendingSyncItem>` array as generated by mobile's QR
+/// export — importing all items in order and aggregating the result, then
+/// push an updated manifest back to paired devices when personas changed
+/// (including collision re-indexing).
 #[tauri::command]
 fn pair_import_mobile_delta_uri(
     app: AppHandle,
@@ -4806,8 +4864,12 @@ fn pair_import_mobile_delta_uri(
     if enclave_is_locked(&app) {
         return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
     }
-    let item = pairing_transport::parse_mobile_delta_uri_or_json(&uri_or_json)?;
-    let result = pairing_transport::import_mobile_delta(&app, &item, None)?;
+    let items = pairing_transport::parse_mobile_delta_items_uri_or_json(&uri_or_json)?;
+    let mut results = Vec::with_capacity(items.len());
+    for item in &items {
+        results.push(pairing_transport::import_mobile_delta(&app, item, None)?);
+    }
+    let result = pairing_transport::aggregate_sync_delta_results(&results);
     if result.personas_imported > 0 || !result.reindexed.is_empty() {
         pairing_transport::spawn_manifest_sync(app.clone());
     }
@@ -4900,6 +4962,7 @@ fn pair_reauthorize_device(
 fn pair_confirm(
     app: AppHandle,
     state: State<'_, pairing::PairFrameState>,
+    service_state: State<'_, ServiceState>,
     frame_id: String,
     device_did: String,
     device_name: String,
@@ -4907,7 +4970,10 @@ fn pair_confirm(
     if enclave_is_locked(&app) {
         return Err("ERR_ENCLAVE_LOCKED: Enclave is locked".to_string());
     }
-    pairing::confirm_pairing(&app, &state, &frame_id, &device_did, &device_name, None, false)
+    let record = pairing::confirm_pairing(&app, &state, &frame_id, &device_did, &device_name, None, false)?;
+    // Guarantee the persistent mesh listener is running for post-pairing sync deltas.
+    ensure_pairing_mesh_listener(&app, &service_state);
+    Ok(record)
 }
 
 #[tauri::command]
@@ -6016,6 +6082,7 @@ pub fn run() {
         shutdown_signals: Mutex::new(HashMap::new()),
         auto_start_settings: Mutex::new(HashMap::new()),
         enclave_locked: Arc::new(AtomicBool::new(true)),
+        pairing_mesh_alive: Arc::new(AtomicBool::new(false)),
         secure_seed_buffer: Arc::new(Mutex::new(None)),
         last_unlocked_at: Arc::new(Mutex::new(None)),
         grace_session: Arc::new(Mutex::new(None)),
@@ -6141,14 +6208,7 @@ pub fn run() {
                 }
 
                 // Spawn persistent pairing mesh listener on relay.iyou.me
-                if !state.shutdown_signals.lock().unwrap().contains_key("PairingMesh") {
-                    let (tx, rx) = tokio::sync::watch::channel(false);
-                    state.shutdown_signals.lock().unwrap().insert("PairingMesh".to_string(), tx);
-                    let mesh_app = app_handle.clone();
-                    tauri::async_runtime::spawn(async move {
-                        pairing_transport::start_persistent_pairing_mesh_listener(mesh_app, rx).await;
-                    });
-                }
+                ensure_pairing_mesh_listener(&app_handle, &state);
 
                 // Spawn background own-author relay & Blossom self-healing mirror (L1/L2+ only)
                 if !state.shutdown_signals.lock().unwrap().contains_key("AuthorMirror") {
@@ -6283,6 +6343,7 @@ pub fn run() {
             pair_cancel,
             pair_process_offline_response,
             pair_import_mobile_delta,
+            get_pairing_mesh_status,
             pair_publish_manifest_sync,
             pair_export_manifest_sync_qr,
             pair_import_mobile_delta_uri,
@@ -6400,6 +6461,7 @@ mod tests {
             shutdown_signals: Mutex::new(HashMap::new()),
             auto_start_settings: Mutex::new(HashMap::new()),
             enclave_locked: Arc::new(AtomicBool::new(false)),
+            pairing_mesh_alive: Arc::new(AtomicBool::new(false)),
             secure_seed_buffer: Arc::new(Mutex::new(None)),
             last_unlocked_at: Arc::new(Mutex::new(None)),
             grace_session: Arc::new(Mutex::new(None)),
