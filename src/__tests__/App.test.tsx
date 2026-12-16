@@ -276,6 +276,18 @@ describe("App", () => {
     expect(stickyShell?.contains(overlay)).toBe(false);
   });
 
+  it("opens QuickDispatchModal directly on the Encrypted Share tab from enclave://open-encrypted-share", async () => {
+    await renderReadyApp();
+
+    const handlers = eventListeners["enclave://open-encrypted-share"] ?? [];
+    expect(handlers.length).toBeGreaterThan(0);
+    await act(async () => {
+      handlers.forEach((h) => h({ payload: undefined }));
+    });
+
+    expect(await screen.findByTestId("encrypted-file-share-panel")).toBeInTheDocument();
+  });
+
   it("navigates to Services tab and renders service list", async () => {
     await renderReadyApp();
 

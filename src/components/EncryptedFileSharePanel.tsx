@@ -20,7 +20,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { listen } from "@tauri-apps/api/event";
 import { Profile } from "../lib/types";
+
+export interface ShareProgressPayload {
+  chunk: number;
+  total_chunks: number;
+  bytes_processed: number;
+  total_bytes: number;
+}
 
 export interface EnclaveShareResult {
   share_url: string;
@@ -68,6 +76,7 @@ export default function EncryptedFileSharePanel({
   const [burnAfterOne, setBurnAfterOne] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [shareProgress, setShareProgress] = useState<ShareProgressPayload | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [result, setResult] = useState<EnclaveShareResult | null>(null);
   const [copied, setCopied] = useState(false);
@@ -77,6 +86,33 @@ export default function EncryptedFileSharePanel({
     (activeProfile.level === 0 ||
       activeProfile.derivation_index === 0 ||
       activeProfile.is_system_reserved === true);
+
+  // Subscribe to backend multi-chunk share progress telemetry.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    try {
+      const p = listen<ShareProgressPayload>("enclave://share-progress", (event) => {
+        if (!cancelled && event.payload && typeof event.payload.chunk === "number") {
+          setShareProgress(event.payload);
+        }
+      });
+      Promise.resolve(p as unknown)
+        .then((fn) => {
+          if (typeof fn === "function") {
+            if (cancelled) fn();
+            else unlisten = fn as () => void;
+          }
+        })
+        .catch(() => {});
+    } catch {
+      // Non-Tauri browser or test runtime — progress simply stays hidden.
+    }
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // Subscribe to native Tauri OS file/folder drag-and-drop events.
   useEffect(() => {
@@ -149,6 +185,7 @@ export default function EncryptedFileSharePanel({
   const handleCreateShare = async () => {
     if (!sourcePath.trim() || isLevel0AirGapped) return;
     setBusy(true);
+    setShareProgress(null);
     setErrorMessage(null);
     setCopied(false);
 
@@ -248,7 +285,8 @@ export default function EncryptedFileSharePanel({
           Drop any local file or folder here
         </div>
         <div style={{ fontSize: "0.76rem", color: "var(--text-muted)", marginTop: "0.2rem" }}>
-          Encrypted locally in Rust (<code>IYOUFILE v1</code> 4 MiB AES-GCM-256). The decryption key
+          Encrypted locally in Rust (<code>IYOUFILE v1</code> for payloads up to 8 MiB;{" "}
+          <code>IYOUFILE_CHUNKED_V2</code> streaming 4 MiB chunks beyond that). The decryption key
           stays strictly in the local <code>#</code> URL fragment.
         </div>
 
@@ -457,6 +495,53 @@ export default function EncryptedFileSharePanel({
           }}
         >
           {errorMessage}
+        </div>
+      )}
+
+      {/* Multi-Chunk Progress Telemetry */}
+      {shareProgress && (
+        <div
+          data-testid="share-progress"
+          role="status"
+          style={{
+            padding: "0.65rem 0.85rem",
+            borderRadius: "8px",
+            background: "rgba(124, 58, 237, 0.10)",
+            border: "1px solid rgba(124, 58, 237, 0.35)",
+            display: "flex",
+            flexDirection: "column",
+            gap: "0.4rem",
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.8rem", color: "var(--text-primary)" }}>
+            <span>
+              Chunk {shareProgress.chunk} / {shareProgress.total_chunks}
+            </span>
+            <span style={{ color: "var(--text-muted)" }}>
+              {formatBytes(shareProgress.bytes_processed)} / {formatBytes(shareProgress.total_bytes)}
+            </span>
+          </div>
+          <div
+            style={{
+              height: "6px",
+              borderRadius: "999px",
+              background: "var(--surface-sunken)",
+              overflow: "hidden",
+            }}
+          >
+            <div
+              style={{
+                height: "100%",
+                width: `${
+                  shareProgress.total_bytes > 0
+                    ? Math.min(100, Math.max(0, (shareProgress.bytes_processed / shareProgress.total_bytes) * 100))
+                    : 0
+                }%`,
+                background: "var(--accent-violet)",
+                transition: "width 0.2s ease",
+              }}
+            />
+          </div>
         </div>
       )}
 

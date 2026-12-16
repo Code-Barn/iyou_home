@@ -5440,6 +5440,7 @@ async fn create_encrypted_file_share(
     remote_blossom_upload_url: Option<String>,
     file_gateway_url: Option<String>,
     profile_id: Option<String>,
+    force_chunked: Option<bool>,
 ) -> Result<file_share::EnclaveShareResult, String> {
     file_share::create_encrypted_file_share_inner(
         &app,
@@ -5452,6 +5453,7 @@ async fn create_encrypted_file_share(
             remote_blossom_upload_url,
             file_gateway_url,
             profile_id,
+            force_chunked,
         },
     )
     .await
@@ -6182,6 +6184,17 @@ pub fn run() {
                     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
                 }
                 let _ = app.emit("app://check-updates", ());
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            } else if event.id().as_ref() == "encrypted_share" {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+                }
+                let _ = app.emit("enclave://open-encrypted-share", ());
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.show();
                     let _ = window.unminimize();

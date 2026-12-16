@@ -144,6 +144,9 @@ function App() {
   // mid-ceremony. Cleared by `handleInitialized` after services start.
   const [gatewayActive, setGatewayActive] = useState(false);
   const [isAppLocked, setIsAppLocked] = useState(false);
+  const [pendingEncryptedShareOpen, setPendingEncryptedShareOpen] = useState(false);
+  const [shareOpenNonce, setShareOpenNonce] = useState(0);
+  const isAppLockedRef = useRef(isAppLocked);
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const lastActivityRef = useRef<number>(Date.now());
   const inactivityTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -432,6 +435,39 @@ function App() {
     };
   }, []);
 
+  // System-tray "Encrypted Share" quick action: open QuickDispatchModal
+  // directly on the Encrypted Share tab when unlocked; when locked, keep
+  // the unlock overlay up and remember the pending open intent.
+  useEffect(() => {
+    isAppLockedRef.current = isAppLocked;
+  }, [isAppLocked]);
+
+  useEffect(() => {
+    let unlistenShare: (() => void) | undefined;
+    listen("enclave://open-encrypted-share", () => {
+      if (isAppLockedRef.current) {
+        setPendingEncryptedShareOpen(true);
+        setIsAppLocked(true);
+      } else {
+        setShareOpenNonce((n) => n + 1);
+      }
+    })
+      .then((fn) => {
+        unlistenShare = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlistenShare?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isAppLocked && pendingEncryptedShareOpen) {
+      setPendingEncryptedShareOpen(false);
+      setShareOpenNonce((n) => n + 1);
+    }
+  }, [isAppLocked, pendingEncryptedShareOpen]);
+
   // Prevent default browser right-click context menu in production.
   useEffect(() => {
     const handleContextMenu = (e: MouseEvent) => {
@@ -645,6 +681,7 @@ function App() {
           isLocked={isAppLocked}
           onLock={handleLockEnclave}
           onUnlockRequest={() => setIsAppLocked(true)}
+          shareOpenNonce={shareOpenNonce}
         />
 
         <nav className="tabs-nav-bar" aria-label="Main Navigation">

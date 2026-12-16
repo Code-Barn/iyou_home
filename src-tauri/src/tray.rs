@@ -34,6 +34,13 @@ pub fn build_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let show = MenuItem::with_id(app, "show", "Show Dashboard", true, None::<&str>)?;
     let lock = MenuItem::with_id(app, "lock", "🔒 Lock Enclave", true, None::<&str>)?;
     let check_updates = MenuItem::with_id(app, "check_updates", "Check for Updates…", true, None::<&str>)?;
+    let encrypted_share = MenuItem::with_id(
+        app,
+        "encrypted_share",
+        "Encrypted Share (file.iyou.me)...",
+        true,
+        None::<&str>,
+    )?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let bridge_status = MenuItem::with_id(
         app,
@@ -60,6 +67,7 @@ pub fn build_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             &show,
             &lock,
             &check_updates,
+            &encrypted_share,
             &sep2,
             &bridge_status,
             &nostr_status,
@@ -113,6 +121,18 @@ pub fn build_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = window.set_focus();
                 }
             }
+            "encrypted_share" => {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+                }
+                let _ = app.emit("enclave://open-encrypted-share", ());
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
             "quit" => {
                 app.exit(0);
             }
@@ -148,6 +168,15 @@ pub fn build_app_menu(app: &tauri::App) -> Result<Menu<tauri::Wry>, Box<dyn std:
     #[cfg(target_os = "macos")]
     let check_updates_item = MenuItem::with_id(app, "check_updates", "Check for Updates…", true, None::<&str>)?;
 
+    #[cfg(target_os = "macos")]
+    let encrypted_share_item = MenuItem::with_id(
+        app,
+        "encrypted_share",
+        "Encrypted Share (file.iyou.me)...",
+        true,
+        None::<&str>,
+    )?;
+
     // Custom hide action: unlike the predefined hide item (which keeps the app
     // in the Dock), this mirrors the window-close transition to Accessory so
     // the Dock / Cmd+Tab entry disappears while daemons keep running.
@@ -164,6 +193,7 @@ pub fn build_app_menu(app: &tauri::App) -> Result<Menu<tauri::Wry>, Box<dyn std:
         }))
         .separator()
         .item(&check_updates_item)
+        .item(&encrypted_share_item)
         .separator()
         .services()
         .separator()

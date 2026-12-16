@@ -25,6 +25,8 @@ interface QuickDispatchModalProps {
   isOpen: boolean;
   onClose: () => void;
   activeProfile?: Profile | null;
+  /** Tab to activate when the modal opens (tray quick-share deep-open). */
+  initialTab?: "note" | "media" | "poll" | "file_share" | "share";
 }
 
 type DispatchTab = "note" | "media" | "poll" | "file_share";
@@ -184,10 +186,19 @@ export default function QuickDispatchModal({
   isOpen,
   onClose,
   activeProfile: propActiveProfile,
+  initialTab,
 }: QuickDispatchModalProps) {
   const [localActiveProfile, setLocalActiveProfile] = useState<Profile | null>(null);
   const activeProfile = propActiveProfile !== undefined ? propActiveProfile : localActiveProfile;
   const [tab, setTab] = useState<DispatchTab>("note");
+
+  // Deep-open requests (e.g. system tray "Encrypted Share") land directly
+  // on the requested tab; "share" aliases the Encrypted Share tab.
+  useEffect(() => {
+    if (isOpen && initialTab) {
+      setTab(initialTab === "share" ? "file_share" : initialTab);
+    }
+  }, [isOpen, initialTab]);
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);

@@ -37,6 +37,8 @@ interface GlobalStatusBarProps {
   isLocked?: boolean;
   onLock?: () => void;
   onUnlockRequest?: () => void;
+  /** Incrementing nonce requesting QuickDispatchModal open on the Encrypted Share tab. */
+  shareOpenNonce?: number;
 }
 
 function truncateDid(did: string, lead = 16): string {
@@ -55,11 +57,13 @@ export default function GlobalStatusBar({
   isLocked: propIsLocked,
   onLock,
   onUnlockRequest,
+  shareOpenNonce = 0,
 }: GlobalStatusBarProps) {
   const [localActiveProfile, setLocalActiveProfile] = useState<Profile | null>(null);
   const activeProfile = propActiveProfile !== undefined ? propActiveProfile : localActiveProfile;
   const [copiedDid, setCopiedDid] = useState(false);
   const [isDispatchOpen, setIsDispatchOpen] = useState(false);
+  const [dispatchInitialTab, setDispatchInitialTab] = useState<"file_share" | undefined>(undefined);
   const [appVersion, setAppVersion] = useState<string>(pkg.version);
 
   // Update check states
@@ -106,6 +110,15 @@ export default function GlobalStatusBar({
       setIsDispatchOpen(false);
     }
   }, [isEffectiveLocked, isDispatchOpen]);
+
+  // System-tray quick-share deep-open: open dispatch directly on the
+  // Encrypted Share tab (App suppresses the nonce while locked).
+  useEffect(() => {
+    if (shareOpenNonce > 0) {
+      setDispatchInitialTab("file_share");
+      setIsDispatchOpen(true);
+    }
+  }, [shareOpenNonce]);
 
   useEffect(() => {
     let mounted = true;
@@ -631,7 +644,11 @@ export default function GlobalStatusBar({
       {/* Quick Dispatch Modal */}
       <QuickDispatchModal
         isOpen={isDispatchOpen}
-        onClose={() => setIsDispatchOpen(false)}
+        initialTab={dispatchInitialTab}
+        onClose={() => {
+          setIsDispatchOpen(false);
+          setDispatchInitialTab(undefined);
+        }}
         activeProfile={activeProfile}
       />
 
