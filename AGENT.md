@@ -44,6 +44,9 @@ This document serves as the canonical system reference, architecture specificati
    - Invites are L1-signed `InviteCapabilityToken` records evaluated fail-closed (schema → expiry → signature → revocation → budget → replay), returning canonical denial codes (`INVALID`, `EXPIRED`, `USED`, `REVOKED`). Genesis/Operator and `Admin` issuers bypass the anti-Sybil mutual-contact gate and rolling 30-day quota; revoking an unredeemed token (`uses_count == 0`) refunds its quota slot.
 10. **Operator Moderation & Live Severing (`RFC-003`)**:
     - Operator actions persist to an append-only `moderation.db` ledger. Ban enforcement severs live connections, blocks event ingestion at `:9003`, and cascades tombstones (T1 events, T2 media blobs, T3 `kind: 1605` broadcasts).
+11. **SOCKS5 / Tor Outbound Federation Proxy & Encrypted Share Streaming (`network.rs`, `file_share.rs`)**:
+    - `src-tauri/src/network.rs` is the single outbound federation dispatcher: `tor_mode` (`disabled` | `auto` | `custom`), `custom_socks_endpoint` (`host:port`, no embedded credentials), and `route_all_outbound` decide SOCKS5 routing for relay WebSockets and federated HTTP, always with `socks5h://` remote DNS resolution. The loopback exemption is unconditional: `127.0.0.1`, `localhost`, `[::1]` / `::1`, and `home.iyou.me` never traverse the proxy, so `:9001`, `:9002`, `:9003`, `:5222`, and browser PNA handshakes stay local. The proxy fields are security-sensitive preferences (fresh credential re-auth on change).
+    - `src-tauri/src/file_share.rs` implements encrypted file/folder sharing parity with `iyou_file` (`file.iyou.me`): compact `IYOUFILE v1` framing for payloads `<= 8 MiB` and `IYOUFILE_CHUNKED_V2` streaming (independent 4 MiB AES-256-GCM chunks with the deterministic 25-byte `IYOUFILE_CHUNK_V2 || index_be32 || total_be32` AAD, a shared-DEK-sealed JSON chunk manifest, and per-chunk Blossom pinning) for payloads `> 8 MiB`; optional passphrase wrapping uses PBKDF2-HMAC-SHA256 (600,000 iterations) + RFC 3394 AES-256-KW. DEKs, passphrases, and `#fragment` material are never logged, persisted in SQLite, or transmitted.
 
 ---
 
@@ -136,6 +139,10 @@ Derivation Index #0         Derivation Index #1           Derivation Index #2+
    - `📨 Invites & Admin`: `InviteManager` (`RFC-002`) + collapsible `AdminPanel` (`RFC-003`).
 4. **`🛠️ Developer Tools` (`DeveloperTools.tsx`, Developer Mode Only)**:
    - `SovereignSigner` ad-hoc challenge signer and Local XMPP Loopback Harness (`:5222`).
+
+### 4.3 System Tray / App Menu Quick Actions & Native Webview Zoom (`tray.rs`, `lib.rs`, `App.tsx`)
+- The system tray menu and the macOS/desktop app menu both expose **Encrypted Share (file.iyou.me)...** (`id: "encrypted_share"`). Triggering it shows/focuses the main window and emits `enclave://open-encrypted-share`; `App.tsx` opens `QuickDispatchModal` directly on the `🔒 Encrypted Share` tab when unlocked, or keeps the unlock overlay up and remembers the pending open intent until unlock.
+- Native webview zoom is driven from the View menu (`zoom_in` / `zoom_out` / `zoom_actual`, `CmdOrCtrl + +`, `CmdOrCtrl + -`, `CmdOrCtrl + 0`) through a clamped `0.75..=2.0` zoom level applied via `window.set_zoom`.
 
 ---
 
@@ -253,6 +260,11 @@ All commands below match `tauri::generate_handler!` in `src-tauri/src/lib.rs`.
 - `pair_publish_manifest_sync`: Publishes encrypted addressable `kind: 30078` manifests (`d = iyou-home-manifest-sync:<l1_did>` canonical target first, plus legacy device DIDs).
 - `pair_export_manifest_sync_qr`: Seals offline `iyouhome://manifest-sync` QR code for a registered `device_did`, `"l1"`, `"canonical"`, or `l1_did`.
 
+### Network, Encrypted Share & Sync Mesh (`network.rs`, `file_share.rs`, `pairing_transport.rs`)
+- `probe_socks5_proxy`: Probes SOCKS5 reachability for the Network & Tor card (`127.0.0.1:9050` then `127.0.0.1:9150` when `endpoint` is `None`, or a supplied `host:port`) with a `500ms` connect timeout, returning `{ reachable, endpoint, latency_ms }`.
+- `create_encrypted_file_share`: Encrypts a local file or folder (`IYOUFILE v1` `<= 8 MiB`, streaming `IYOUFILE_CHUNKED_V2` beyond), pins to local Blossom `:9002`, optionally uploads via `BUD-02` to `cdn.iyou.me`, registers with `file.iyou.me`, and returns the share URL with the zero-knowledge `#fragment` DEK. Enclave-lock gated; `ERR_ANCHOR_AIRGAPPED` on Level 0.
+- `get_pairing_mesh_status`: Returns the live persistent pairing mesh listener snapshot (`{ state: "connecting" | "subscribed" | "reconnecting" | "offline", relay, error? }`), also pushed as `pair://mesh-status`.
+
 ### Messaging & OMEMO
 - `get_chat_session_credentials`: Resolves local XMPP `:5222` credentials bound to Level 1 persona.
 - `omemo_publish_bundle` / `omemo_fetch_peer_bundle` / `omemo_list_devices`: Manages OMEMO Double Ratchet bundles in `omemo_store.json`.
@@ -298,13 +310,13 @@ All commands below match `tauri::generate_handler!` in `src-tauri/src/lib.rs`.
 ## 7. Verification & Test Commands
 
 ```bash
-# Rust Backend Unit & Integration Tests (300 tests)
+# Rust Backend Unit & Integration Tests (323 tests)
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # Frontend TypeScript Typecheck & Production Build
 npx tsc --noEmit && npm run build
 
-# Vitest Suite (341 unit tests across 37 test files)
+# Vitest Suite (359 unit tests across 39 test files)
 npx vitest run --testTimeout=15000
 ```
 

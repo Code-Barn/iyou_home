@@ -1,7 +1,7 @@
 # TODO — iyou_home (Tauri/Rust Local Enclave)
 
 **Codified from:** `docs/RELEASE_SPEC_V2.md`  
-**Last updated:** 2026-12-13 (SEC-002/005/006 hardening, OTA TLS hot-reload, bidirectional mobile sync, Stage 3 dependent graduation, own-author relay mirror)
+**Last updated:** 2026-12-16 (SOCKS5 / Tor outbound federation proxy with loopback exemption, tray quick-share, `IYOUFILE_CHUNKED_V2` streaming, inbound sync mesh observability)
 
 ---
 
@@ -237,6 +237,14 @@ All execution phases are complete and verified across both backend and frontend.
 
 ---
 
+### Phase 18: Outbound Federation Privacy & Encrypted Share Streaming
+> Optional SOCKS5 / Tor routing for outbound federation with unconditional loopback exemption, plus tray quick-share and `IYOUFILE_CHUNKED_V2` multi-GB streaming parity.
+
+- [x] **18.1** SOCKS5 / Tor Outbound Federation Proxy (`network.rs`, `lib.rs`, `ServiceSwitchPanel.tsx`) (`455537e`): Added `tor_mode` (`disabled` | `auto` | `custom`), `custom_socks_endpoint` (`host:port`, no embedded credentials), and `route_all_outbound` security-sensitive preferences (fresh credential re-auth on change); `is_loopback_exempt` unconditionally bypasses `127.0.0.1` / `localhost` / `[::1]` / `home.iyou.me`; `resolve_active_socks5_endpoint` probes `9050` then `9150` (400ms); `connect_outbound_ws` (SOCKS5 remote DNS + TLS) and `build_outbound_http_client` (`socks5h://` / `.no_proxy()`) now serve the pairing mesh, manifest sync, sync-delta acks, compromise broadcast, own-author mirror, Blossom mirror, OTA refresh, and file-share traffic; `probe_socks5_proxy` IPC backs the **Network & Tor SOCKS5 Proxy** card.
+- [x] **18.2** Enclave Share Tray & `IYOUFILE_CHUNKED_V2` Streaming (`tray.rs`, `App.tsx`, `QuickDispatchModal.tsx`, `EncryptedFileSharePanel.tsx`, `file_share.rs`) (`7c6c762`): Added **Encrypted Share (file.iyou.me)...** (`encrypted_share`) to the tray and app menu emitting `enclave://open-encrypted-share` (deep-opens the Encrypted Share tab when unlocked; remembers intent while locked); payloads `> 8 MiB` (or `force_chunked`) now stream as independent 4 MiB AES-256-GCM chunks with deterministic 25-byte `IYOUFILE_CHUNK_V2` AAD, per-chunk Blossom pinning, and a shared-DEK `IYOUFILE v1`-sealed JSON chunk manifest used as the `blossom_sha256` for `file.iyou.me` `/d/` URLs and registration; `enclave://share-progress` drives live `Chunk X / Y` telemetry.
+
+---
+
 ## Completed Security Hardening Items
 
 - [x] **SEC-002** — Zero bundled TLS private keys, per-device Local Root CA (`local_ca.{crt,key}`), 24h in-memory ephemeral leaf signing, ASN.1 X.509 expiry/SPKI validation, `LiveTlsState` hot-reload, and Minisign-verified OTA `production.{crt,key}` bundle refresh.
@@ -249,14 +257,13 @@ All execution phases are complete and verified across both backend and frontend.
 
 ## Future Backlog (Unbuilt)
 
-- [ ] **SOCKS5 / Tor Outbound Federation Proxy** — Optional onion/SOCKS5 routing toggle for upstream Nostr relay, Blossom mirror, OTA certificate bundle, and session revocation HTTP/WSS traffic.
-- [ ] **Enclave Share Tray** — Native desktop quick-share drop target / tray drawer for one-step local Blossom (`:9002`) blob hashing, selective-disclosure signing, and satellite dispatch.
+- [ ] **Enclave Share Tray Drop Target** — Drag a file/folder directly onto the tray icon (beyond the current tray quick-share menu action) for one-step local Blossom (`:9002`) blob hashing, selective-disclosure signing, and satellite dispatch.
 
 ---
 
 ## Test & Build Verification
 
-- **Rust Backend Suite (`cargo test --manifest-path src-tauri/Cargo.toml`)**: **300 passed, 0 failed**
-- **Frontend Test Suite (`npx vitest run --testTimeout=15000`)**: **341 passed across 37 test files, 0 failed**
+- **Rust Backend Suite (`cargo test --manifest-path src-tauri/Cargo.toml`)**: **323 passed, 0 failed**
+- **Frontend Test Suite (`npx vitest run --testTimeout=15000`)**: **359 passed across 39 test files, 0 failed**
 - **TypeScript Typecheck (`npx tsc --noEmit`)**: **Clean compilation, 0 errors**
 - **Production Bundle (`npm run build`)**: **Vite build complete, 0 errors**

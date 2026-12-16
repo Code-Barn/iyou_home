@@ -27,13 +27,13 @@ npm run tauri dev
 
 ### 1.3 Verification Commands
 ```bash
-# 1. Rust backend unit & integration tests (300 tests)
+# 1. Rust backend unit & integration tests (323 tests)
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # 2. TypeScript type checking
 npx tsc --noEmit
 
-# 3. Frontend unit & integration tests (341 tests across 37 files)
+# 3. Frontend unit & integration tests (359 tests across 39 files)
 npx vitest run --testTimeout=15000
 
 # 4. Production frontend bundle
@@ -62,6 +62,9 @@ iyou_home/
 │       ├── nostr_relay.rs       # Local SQLite NIP-01 relay (:9003) & own-author self-healing mirror
 │       ├── prosody.rs           # Local XMPP-over-WS daemon (:5222) with OMEMO signaling
 │       ├── certs.rs             # SEC-002 LocalCaManager, LiveTlsState hot-reload, OTA bundle verifier
+│       ├── network.rs           # SOCKS5 / Tor outbound federation dispatcher (loopback always exempt)
+│       ├── file_share.rs        # Encrypted file/folder share: IYOUFILE v1 + IYOUFILE_CHUNKED_V2 streaming
+│       ├── tray.rs              # System tray + native app menu (incl. Encrypted Share quick action)
 │       ├── pairing.rs           # X25519 pairing frames, PairingManifestV2, ManifestSyncEnvelope
 │       ├── pairing_transport.rs # Dual-path (Path R / Path S) delta sync & kind:30078 manifest publisher
 │       ├── contacts.rs          # Peer contact petname SSOT & trust tiers
@@ -217,7 +220,31 @@ All standard keys derive deterministically from a 32-byte master root seed store
 
 ---
 
-## 8. Design System (`OMNI-ENCLAVE-UI-V1`) & Multi-Platform Release Pipeline
+## 8. SOCKS5 / Tor Outbound Federation Proxy (`network.rs`)
+
+- **Preference Schema (`UserPreferences`, security-sensitive):** `tor_mode` (`"disabled"` default | `"auto"` | `"custom"`), `custom_socks_endpoint` (default `127.0.0.1:9050`; validated `host:port` with **no embedded credentials**, IPv6 literals bracketed), and `route_all_outbound` (default `false`). Changing any of the three requires fresh credential re-authentication via `verify_fresh_credentials`.
+- **Non-Negotiable Loopback Exemption (`network::is_loopback_exempt`):** `127.0.0.1`, `localhost`, `[::1]` / `::1`, and `home.iyou.me` (case-insensitive, parsed from `ws://` / `wss://` / `http://` / `https://` URLs or bare `host:port`) **always** bypass SOCKS5 — local daemons `:9001`, `:9002`, `:9003`, `:5222`, and browser PNA handshakes never route through Tor.
+- **Routing Decision (`network::should_use_socks5`):** `false` for exempt hosts or `"disabled"`; otherwise `true` for `.onion` destinations, and for clearnet only when `route_all_outbound == true`.
+- **Endpoint Resolution (`network::resolve_active_socks5_endpoint`):** `"custom"` returns the validated configured endpoint (fallback `127.0.0.1:9050`); `"auto"` probes `127.0.0.1:9050` (system Tor) then `127.0.0.1:9150` (Tor Browser) with a `400ms` TCP connect timeout each, returning the first reachable endpoint or a clear error.
+- **Unified Outbound Helpers:** `connect_outbound_ws` dials direct `TcpStream` or `tokio_socks::tcp::Socks5Stream` (remote DNS resolution, `socks5h` semantics) then upgrades via `client_async_tls`; `build_outbound_http_client` attaches `reqwest::Proxy::all("socks5h://<endpoint>")` when routed and forces `.no_proxy()` for exempt/direct targets. Consumers include the persistent/ephemeral pairing listeners, manifest sync and sync-delta acks, compromise broadcasts, the own-author mirror, Blossom mirroring, OTA certificate refresh, and the encrypted share pipeline.
+- **Live Probe:** `probe_socks5_proxy` (`{ reachable, endpoint, latency_ms }`, `500ms` timeout) backs the **Network & Tor SOCKS5 Proxy** card in `ServiceSwitchPanel.tsx` (mode pill, custom endpoint input with `9050`/`9150` helper, route-all checkbox).
+
+---
+
+## 9. Encrypted File & Folder Share Pipeline (`file_share.rs`)
+
+- **Entry Point:** `create_encrypted_file_share` → `create_encrypted_file_share_inner`, enclave-lock gated, resolving the signing persona via `resolve_authorized_share_profile` (Level 0 Anchor fails closed with `ERR_ANCHOR_AIRGAPPED`; dependents/roles/businesses are rejected from personal shares).
+- **Format Selection (`should_use_chunked_v2`):** payloads `<= 8 MiB` (`8_388_608` bytes) use compact single-blob `IYOUFILE v1` (`format_version: "v1"`, 32-byte binary header, 4 MiB AES-256-GCM chunks with 14-byte per-chunk AAD). Payloads `> 8 MiB` (or `force_chunked == Some(true)`) use `IYOUFILE_CHUNKED_V2`.
+- **`IYOUFILE_CHUNKED_V2` Streaming:** source files are read in `4_194_304`-byte segments (directory STORE ZIPs via cursor) and each chunk is independently AES-256-GCM sealed with the transfer DEK, a fresh `OsRng` 12-byte IV, and the exact 25-byte deterministic AAD `b"IYOUFILE_CHUNK_V2" || chunk_index_be32 || total_chunks_be32`. Each chunk's lowercase hex `SHA-256(iv || ciphertext_with_tag)` is pinned atomically to local Blossom (`{app_local_data_dir}/blobs/<chunk_sha256>`), so the full ciphertext is never held in one buffer.
+- **Chunk Manifest:** plaintext JSON `{ format, payload_type, filename, mime, plaintext_size, chunk_size, chunks: [{ index, sha256, iv_b64u, cipher_size }] }`, itself encrypted as an `IYOUFILE v1` blob **under the same DEK** (`encrypt_iyoufile_v1_with_dek`); its SHA-256 becomes `blossom_sha256` for `https://file.iyou.me/d/<manifest_sha256>#<fragment>` and `POST /api/v1/enclave/shares/register/` with `chunk_count = chunks.len()`.
+- **Upload Authorization (`BUD-02`):** every remote Blossom `PUT` (data chunks, manifest blob, or the v1 single blob) is authorized by a signed Nostr `kind: 24242` event (`["t","upload"]`, `["x", sha256]`, `["expiration", ...]`) from the active non-anchor persona, sent as `Authorization: Nostr <base64>`.
+- **Registration (`iyou-file-enclave-v1`):** the gateway `POST` is signed over the canonical `iyou-file-enclave-v1\nregister\n<sender_did>\n<blossom_sha256>\n<timestamp>` message with the persona's Ed25519 `did:key`; the gateway receives only metadata (never the DEK, fragment, passphrase, or filename).
+- **Zero-Knowledge DEK Boundary:** the decryption key lives strictly in the local URL `#fragment` (`#<base64url_dek>` or `#pw.<salt>.<wrapped_dek>`). Optional passphrase wrapping is PBKDF2-HMAC-SHA256 (600,000 iterations, 16-byte salt) + RFC 3394 AES-256-KW. Plaintext DEKs, passphrases, and fragments are never logged, persisted in SQLite, or transmitted.
+- **Progress Telemetry:** `enclave://share-progress` (`{ chunk, total_chunks, bytes_processed, total_bytes }`) is emitted during chunked encryption and upload; `EncryptedFileSharePanel.tsx` renders it as `Chunk X / Y` with a progress bar. Native OS file/folder drag-and-drop is supported alongside the picker.
+
+---
+
+## 10. Design System (`OMNI-ENCLAVE-UI-V1`) & Multi-Platform Release Pipeline
 
 - **Dual-Theme Token Parity (`src/App.css`):** Full CSS custom property parity across **Obsidian Slate** (`[data-theme="obsidian"]`) and **Daylight Workstation** (`[data-theme="daylight"]`), synchronized with `SimpleModeContext`.
 - **Full-Viewport Modal Portals:** High-stakes modals (`QuickDispatchModal`, `UpdateVettingModal`, `GraduationCeremonyModal`, Factory Wipe modal, Leaf Import modal) render via `createPortal(..., document.body)` with zero `window.confirm` calls.
