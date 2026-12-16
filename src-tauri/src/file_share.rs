@@ -52,9 +52,10 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use zeroize::Zeroizing;
 
 use crate::vault::{self, Profile, VaultStore};
@@ -71,6 +72,16 @@ pub const FLAG_DIRECTORY: u8 = 0x01;
 pub const HEADER_LEN: usize = 32;
 /// Plaintext chunk size: 4 MiB (`4,194,304` bytes).
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+/// Payloads larger than 8 MiB use the `IYOUFILE_CHUNKED_V2` streaming format.
+pub const CHUNKED_V2_THRESHOLD_BYTES: u64 = 8_388_608;
+/// Per-chunk plaintext segment size for `IYOUFILE_CHUNKED_V2`.
+pub const CHUNKED_V2_CHUNK_SIZE: usize = 4_194_304;
+/// Canonical chunked format identifier carried in the JSON chunk manifest.
+pub const CHUNKED_V2_FORMAT: &str = "IYOUFILE_CHUNKED_V2";
+/// Compact single-blob format version emitted for payloads <= 8 MiB.
+pub const IYOUFILE_V1_FORMAT_VERSION: &str = "v1";
+/// 17-byte AAD prefix for chunked-V2 chunks (plus 4B index + 4B total = 25B).
+pub const CHUNKED_V2_AAD_PREFIX: &[u8; 17] = b"IYOUFILE_CHUNK_V2";
 /// AES-GCM 96-bit nonce length (bytes).
 pub const IV_LEN: usize = 12;
 /// AES-GCM 128-bit authentication tag length (bytes).
@@ -128,6 +139,7 @@ pub struct EncryptedFileMeta {
 
 /// Output of in-memory `IYOUFILE` v1 encryption.
 pub struct EncryptedPayload {
+    pub format_version: String,
     pub ciphertext: Vec<u8>,
     pub dek: Zeroizing<[u8; 32]>,
     pub fragment: Zeroizing<String>,
@@ -157,6 +169,9 @@ pub struct CreateEncryptedShareOptions {
     pub file_gateway_url: Option<String>,
     #[serde(default)]
     pub profile_id: Option<String>,
+    /// Force `IYOUFILE_CHUNKED_V2` streaming even for payloads <= 8 MiB.
+    #[serde(default)]
+    pub force_chunked: Option<bool>,
 }
 
 /// Result returned to the `iyou_home` frontend (never logged or persisted with DEK).
@@ -310,6 +325,21 @@ pub fn encrypt_iyoufile_v1(
 ) -> Result<EncryptedPayload, String> {
     let mut dek = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *dek);
+    encrypt_iyoufile_v1_with_dek(plaintext, meta, &dek, passphrase)
+}
+
+/// Encrypt raw bytes as `IYOUFILE` v1 using a caller-supplied DEK (used to
+/// seal the `IYOUFILE_CHUNKED_V2` JSON chunk manifest under the transfer's
+/// shared DEK). The returned fragment derives from `dek` exactly as in
+/// `encrypt_iyoufile_v1`.
+pub fn encrypt_iyoufile_v1_with_dek(
+    plaintext: &[u8],
+    meta: &EncryptedFileMeta,
+    dek_input: &[u8; 32],
+    passphrase: Option<&str>,
+) -> Result<EncryptedPayload, String> {
+    let mut dek = Zeroizing::new([0u8; 32]);
+    dek.copy_from_slice(dek_input);
 
     let payload_type = if meta.payload_type == "DIRECTORY" {
         "DIRECTORY".to_string()
@@ -412,6 +442,7 @@ pub fn encrypt_iyoufile_v1(
     };
 
     Ok(EncryptedPayload {
+        format_version: IYOUFILE_V1_FORMAT_VERSION.to_string(),
         ciphertext: output,
         dek,
         fragment,
@@ -514,6 +545,258 @@ pub fn decrypt_iyoufile_v1(
     }
 
     Ok((plaintext, meta))
+}
+
+/// Mode selection for share payloads: payloads `> 8 MiB` (or
+/// `force_chunked == Some(true)`) use `IYOUFILE_CHUNKED_V2`; everything
+/// else keeps the compact single-blob `IYOUFILE` v1 format.
+pub fn should_use_chunked_v2(plaintext_size: u64, force_chunked: Option<bool>) -> bool {
+    force_chunked == Some(true) || plaintext_size > CHUNKED_V2_THRESHOLD_BYTES
+}
+
+/// Deterministic 25-byte chunked-V2 AAD:
+/// `b"IYOUFILE_CHUNK_V2" (17B) || index_be32 (4B) || total_be32 (4B)`.
+pub fn build_chunked_v2_aad(chunk_index: u32, total_chunks: u32) -> [u8; 25] {
+    let mut aad = [0u8; 25];
+    aad[0..17].copy_from_slice(CHUNKED_V2_AAD_PREFIX);
+    aad[17..21].copy_from_slice(&chunk_index.to_be_bytes());
+    aad[21..25].copy_from_slice(&total_chunks.to_be_bytes());
+    aad
+}
+
+/// One entry of the plaintext JSON chunk manifest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChunkManifestEntry {
+    pub index: u32,
+    pub sha256: String,
+    pub iv_b64u: String,
+    pub cipher_size: u64,
+}
+
+/// Plaintext JSON chunk manifest for `IYOUFILE_CHUNKED_V2` transfers
+/// (itself sealed as an `IYOUFILE` v1 blob under the shared DEK).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChunkManifest {
+    pub format: String,
+    pub payload_type: String,
+    pub filename: String,
+    pub mime: String,
+    pub plaintext_size: u64,
+    pub chunk_size: u64,
+    pub chunks: Vec<ChunkManifestEntry>,
+}
+
+/// A single encrypted chunk produced by `encrypt_chunked_v2_streaming`.
+/// `blob` is `ciphertext || tag`; the Blossom digest covers `iv || blob`.
+#[derive(Debug, Clone)]
+pub struct ChunkedV2ChunkRecord {
+    pub index: u32,
+    pub iv: [u8; IV_LEN],
+    pub blob: Vec<u8>,
+    pub sha256: String,
+    pub cipher_size: u64,
+}
+
+impl ChunkedV2ChunkRecord {
+    pub fn manifest_entry(&self) -> ChunkManifestEntry {
+        ChunkManifestEntry {
+            index: self.index,
+            sha256: self.sha256.clone(),
+            iv_b64u: BASE64_URL.encode(self.iv),
+            cipher_size: self.cipher_size,
+        }
+    }
+}
+
+/// Fill `buf` from `reader` until full or EOF; returns bytes read.
+fn read_chunk_segment<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, String> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Failed to read plaintext chunk: {}", e)),
+        }
+    }
+    Ok(filled)
+}
+
+/// Stream-encrypt a plaintext source into independent 4 MiB
+/// `IYOUFILE_CHUNKED_V2` chunks. Each chunk is AES-256-GCM-sealed under
+/// `dek` with a fresh random IV and the deterministic 25-byte AAD, then
+/// handed to `on_chunk` (which pins/uploads it and may drop the bytes —
+/// the full ciphertext is never held in one buffer). Returns the
+/// plaintext chunk manifest. `on_progress(completed, total, bytes)`
+/// fires after each chunk.
+pub fn encrypt_chunked_v2_streaming<R: Read>(
+    reader: &mut R,
+    plaintext_size: u64,
+    meta: &EncryptedFileMeta,
+    dek: &[u8; 32],
+    on_chunk: &mut dyn FnMut(&ChunkedV2ChunkRecord) -> Result<(), String>,
+    on_progress: &mut dyn FnMut(u32, u32, u64),
+) -> Result<ChunkManifest, String> {
+    let total_chunks = if plaintext_size == 0 {
+        1
+    } else {
+        plaintext_size.div_ceil(CHUNKED_V2_CHUNK_SIZE as u64)
+    };
+    let total_chunks_u32 = u32::try_from(total_chunks)
+        .map_err(|_| "Payload exceeds maximum supported chunk count".to_string())?;
+
+    let cipher = Aes256Gcm::new(AesKey::<Aes256Gcm>::from_slice(dek));
+    let mut entries: Vec<ChunkManifestEntry> = Vec::with_capacity(total_chunks as usize);
+    let mut buf = vec![0u8; CHUNKED_V2_CHUNK_SIZE];
+    let mut bytes_processed: u64 = 0;
+
+    for index in 0..total_chunks {
+        let read_len = read_chunk_segment(reader, &mut buf)?;
+        let index_u32 =
+            u32::try_from(index).map_err(|_| "Chunk index exceeds u32 range".to_string())?;
+        let mut iv = [0u8; IV_LEN];
+        OsRng.fill_bytes(&mut iv);
+        let aad = build_chunked_v2_aad(index_u32, total_chunks_u32);
+        let blob = cipher
+            .encrypt(
+                AesNonce::from_slice(&iv),
+                Payload {
+                    msg: &buf[..read_len],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| format!("AES-GCM encryption failed on chunked-v2 chunk {}", index_u32))?;
+
+        let mut digest_input = Vec::with_capacity(IV_LEN + blob.len());
+        digest_input.extend_from_slice(&iv);
+        digest_input.extend_from_slice(&blob);
+        let sha256 = hex::encode(Sha256::digest(&digest_input));
+
+        let record = ChunkedV2ChunkRecord {
+            index: index_u32,
+            iv,
+            cipher_size: blob.len() as u64,
+            blob,
+            sha256,
+        };
+        entries.push(record.manifest_entry());
+        on_chunk(&record)?;
+        bytes_processed += read_len as u64;
+        on_progress(index_u32 + 1, total_chunks_u32, bytes_processed);
+
+        if read_len < buf.len() {
+            break;
+        }
+    }
+
+    if bytes_processed != plaintext_size {
+        return Err(format!(
+            "Plaintext size mismatch while chunking: declared {}, read {}",
+            plaintext_size, bytes_processed
+        ));
+    }
+
+    let payload_type = if meta.payload_type == "DIRECTORY" {
+        "DIRECTORY".to_string()
+    } else {
+        "FILE".to_string()
+    };
+    Ok(ChunkManifest {
+        format: CHUNKED_V2_FORMAT.to_string(),
+        payload_type,
+        filename: meta.name.clone(),
+        mime: meta.mime.clone(),
+        plaintext_size,
+        chunk_size: CHUNKED_V2_CHUNK_SIZE as u64,
+        chunks: entries,
+    })
+}
+
+/// Decrypt one chunked-V2 chunk blob (`ciphertext || tag`) using the
+/// manifest-bound index/total deterministic AAD.
+pub fn decrypt_chunked_v2_chunk(
+    dek: &[u8; 32],
+    chunk_index: u32,
+    total_chunks: u32,
+    iv: &[u8; IV_LEN],
+    blob: &[u8],
+) -> Result<Vec<u8>, String> {
+    let cipher = Aes256Gcm::new(AesKey::<Aes256Gcm>::from_slice(dek));
+    let aad = build_chunked_v2_aad(chunk_index, total_chunks);
+    cipher
+        .decrypt(
+            AesNonce::from_slice(iv),
+            Payload {
+                msg: blob,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| {
+            format!(
+                "AES-GCM authentication failed on chunked-v2 chunk {}",
+                chunk_index
+            )
+        })
+}
+
+/// Reassemble and verify a chunked-V2 plaintext from its manifest:
+/// verifies each chunk's `SHA-256(iv || ciphertext_with_tag)` digest
+/// against the manifest, decrypts with the deterministic AAD, and
+/// checks the total plaintext size. Chunk blobs are supplied by
+/// `fetch_chunk(sha256)`.
+pub fn reassemble_chunked_v2<F>(
+    manifest: &ChunkManifest,
+    dek: &[u8; 32],
+    mut fetch_chunk: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(&str) -> Result<Vec<u8>, String>,
+{
+    if manifest.format != CHUNKED_V2_FORMAT {
+        return Err(format!(
+            "Unsupported chunk manifest format: '{}'",
+            manifest.format
+        ));
+    }
+    let total = manifest.chunks.len() as u32;
+    let mut plaintext = Vec::with_capacity(manifest.plaintext_size.min(64 * 1024 * 1024) as usize);
+    for entry in &manifest.chunks {
+        let blob = fetch_chunk(&entry.sha256)?;
+        if blob.len() as u64 != entry.cipher_size {
+            return Err(format!(
+                "Chunk {} cipher size mismatch: manifest {}, fetched {}",
+                entry.index,
+                entry.cipher_size,
+                blob.len()
+            ));
+        }
+        let iv_bytes = BASE64_URL
+            .decode(entry.iv_b64u.trim())
+            .map_err(|_| format!("Chunk {} has malformed IV encoding", entry.index))?;
+        let iv: [u8; IV_LEN] = iv_bytes
+            .try_into()
+            .map_err(|_| format!("Chunk {} IV has invalid length", entry.index))?;
+        let mut digest_input = Vec::with_capacity(IV_LEN + blob.len());
+        digest_input.extend_from_slice(&iv);
+        digest_input.extend_from_slice(&blob);
+        let digest = hex::encode(Sha256::digest(&digest_input));
+        if digest != entry.sha256 {
+            return Err(format!(
+                "Chunk {} SHA-256 mismatch (expected {}, computed {})",
+                entry.index, entry.sha256, digest
+            ));
+        }
+        let chunk_plain = decrypt_chunked_v2_chunk(dek, entry.index, total, &iv, &blob)?;
+        plaintext.extend_from_slice(&chunk_plain);
+    }
+    if plaintext.len() as u64 != manifest.plaintext_size {
+        return Err(format!(
+            "Chunked plaintext size mismatch: manifest {}, reassembled {}",
+            manifest.plaintext_size,
+            plaintext.len()
+        ));
+    }
+    Ok(plaintext)
 }
 
 /// Sanitize a relative POSIX archive path (stripping leading slashes and `.` / `..` segments).
@@ -1044,6 +1327,37 @@ async fn register_share_with_gateway(
     Ok((share_id, download_path))
 }
 
+/// Mode-normalized output of the blocking encryption worker. For v1 the
+/// primary ciphertext is pinned/uploaded after the worker returns; for
+/// chunked-V2 the data chunks were already pinned per-chunk inside the
+/// worker (streaming) and only the sealed manifest blob remains.
+struct PreparedShare {
+    #[allow(dead_code)]
+    format_version: String,
+    fragment: Zeroizing<String>,
+    passphrase_protected: bool,
+    payload_type: String,
+    blossom_sha256: String,
+    encrypted_size_bytes: u64,
+    plaintext_size_bytes: u64,
+    chunk_count: u32,
+    primary_ciphertext: Option<Vec<u8>>,
+    manifest_ciphertext: Option<Vec<u8>>,
+    chunk_entries: Vec<ChunkManifestEntry>,
+}
+
+fn emit_share_progress(app: &AppHandle, chunk: u32, total_chunks: u32, bytes_processed: u64, total_bytes: u64) {
+    let _ = app.emit(
+        "enclave://share-progress",
+        serde_json::json!({
+            "chunk": chunk,
+            "total_chunks": total_chunks,
+            "bytes_processed": bytes_processed,
+            "total_bytes": total_bytes,
+        }),
+    );
+}
+
 /// End-to-end Tauri command: encrypt a local file or directory, pin to local Blossom (`:9002`),
 /// optionally upload via `BUD-02` to `cdn.iyou.me/upload`, register with `file.iyou.me`, and
 /// return the ready-to-share URL containing the local `#dek` / `#pw.<salt>.<wrapped_dek>` fragment.
@@ -1081,26 +1395,110 @@ pub async fn create_encrypted_file_share_inner(
         .map(|pw| Zeroizing::new(pw.trim().to_string()))
         .filter(|pw| !pw.is_empty());
 
-    // Run CPU-bound packaging, PBKDF2 KEK derivation, and chunked AES-GCM off the async executor.
-    let source_path_buf = PathBuf::from(source_trimmed);
-    let encrypted = tokio::task::spawn_blocking(move || {
-        let packaged = package_source_path(&source_path_buf)?;
-        encrypt_iyoufile_v1(
-            &packaged.bytes,
-            &packaged.meta,
-            passphrase_opt.as_deref().map(|s| s.as_str()),
-        )
-    })
-    .await
-    .map_err(|e| format!("Encryption worker failed: {}", e))??;
-
-    // 1. Pin ciphertext to local Blossom PDS (`{app_local_data_dir}/blobs/<sha256>`).
     let app_data = app
         .path()
         .app_local_data_dir()
         .map_err(|e| format!("Failed to resolve local data directory: {}", e))?;
     let blobs_dir = app_data.join("blobs");
-    pin_blob_to_local_blossom(&blobs_dir, &encrypted.blossom_sha256, &encrypted.ciphertext)?;
+
+    // Run CPU-bound packaging, PBKDF2 KEK derivation, and chunked AES-GCM off the async executor.
+    // Payloads > 8 MiB (or force_chunked) stream as IYOUFILE_CHUNKED_V2:
+    // each 4 MiB chunk is pinned to local Blossom inside the worker as it
+    // is encrypted, then sealed into a v1-encrypted JSON chunk manifest.
+    let source_path_buf = PathBuf::from(source_trimmed);
+    let force_chunked = options.force_chunked;
+    let worker_blobs_dir = blobs_dir.clone();
+    let worker_app = app.clone();
+    let mut prepared = tokio::task::spawn_blocking(move || -> Result<PreparedShare, String> {
+        let packaged = package_source_path(&source_path_buf)?;
+        let passphrase = passphrase_opt.as_deref().map(|s| s.as_str());
+        if !should_use_chunked_v2(packaged.bytes.len() as u64, force_chunked) {
+            let encrypted = encrypt_iyoufile_v1(&packaged.bytes, &packaged.meta, passphrase)?;
+            return Ok(PreparedShare {
+                format_version: encrypted.format_version,
+                fragment: encrypted.fragment,
+                passphrase_protected: encrypted.passphrase_protected,
+                payload_type: encrypted.payload_type,
+                blossom_sha256: encrypted.blossom_sha256,
+                encrypted_size_bytes: encrypted.encrypted_size_bytes,
+                plaintext_size_bytes: encrypted.plaintext_size_bytes,
+                chunk_count: encrypted.chunk_count,
+                primary_ciphertext: Some(encrypted.ciphertext),
+                manifest_ciphertext: None,
+                chunk_entries: Vec::new(),
+            });
+        }
+
+        let mut dek = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *dek);
+        let source_is_file = fs::metadata(&source_path_buf)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        let mut reader: Box<dyn Read> = if source_is_file {
+            Box::new(
+                fs::File::open(&source_path_buf)
+                    .map_err(|e| format!("Failed to open source file for chunked streaming: {}", e))?,
+            )
+        } else {
+            Box::new(Cursor::new(packaged.bytes))
+        };
+
+        let mut chunk_entries: Vec<ChunkManifestEntry> = Vec::new();
+        let pin_blobs_dir = worker_blobs_dir.clone();
+        let progress_app = worker_app.clone();
+        let plaintext_size = packaged.meta.size;
+        let manifest = encrypt_chunked_v2_streaming(
+            &mut reader,
+            plaintext_size,
+            &packaged.meta,
+            &dek,
+            &mut |record| {
+                pin_blob_to_local_blossom(&pin_blobs_dir, &record.sha256, &record.blob)?;
+                chunk_entries.push(record.manifest_entry());
+                Ok(())
+            },
+            &mut |chunk, total_chunks, bytes_processed| {
+                emit_share_progress(&progress_app, chunk, total_chunks, bytes_processed, plaintext_size);
+            },
+        )?;
+
+        let manifest_json = serde_json::to_vec(&manifest)
+            .map_err(|e| format!("Failed to serialize chunk manifest: {}", e))?;
+        let manifest_meta = EncryptedFileMeta {
+            name: "iyoufile-chunk-manifest.json".to_string(),
+            mime: "application/json".to_string(),
+            size: manifest_json.len() as u64,
+            payload_type: "FILE".to_string(),
+            manifest: None,
+        };
+        let manifest_encrypted =
+            encrypt_iyoufile_v1_with_dek(&manifest_json, &manifest_meta, &dek, passphrase)?;
+        let chunk_count = manifest.chunks.len() as u32;
+        Ok(PreparedShare {
+            format_version: CHUNKED_V2_FORMAT.to_string(),
+            fragment: manifest_encrypted.fragment,
+            passphrase_protected: manifest_encrypted.passphrase_protected,
+            payload_type: packaged.meta.payload_type.clone(),
+            blossom_sha256: manifest_encrypted.blossom_sha256,
+            encrypted_size_bytes: manifest_encrypted.ciphertext.len() as u64,
+            plaintext_size_bytes: plaintext_size,
+            chunk_count,
+            primary_ciphertext: None,
+            manifest_ciphertext: Some(manifest_encrypted.ciphertext),
+            chunk_entries,
+        })
+    })
+    .await
+    .map_err(|e| format!("Encryption worker failed: {}", e))??;
+
+    // 1. Pin the primary blob (v1 ciphertext or chunked manifest blob) to
+    // local Blossom PDS. Chunked data chunks were pinned per-chunk above.
+    if let Some(primary) = &prepared.primary_ciphertext {
+        pin_blob_to_local_blossom(&blobs_dir, &prepared.blossom_sha256, primary)?;
+    }
+    if let Some(manifest_blob) = &prepared.manifest_ciphertext {
+        pin_blob_to_local_blossom(&blobs_dir, &prepared.blossom_sha256, manifest_blob)?;
+    }
 
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1121,6 +1519,7 @@ pub async fn create_encrypted_file_share_inner(
             .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?;
 
     // 2. Upload ciphertext to upstream Blossom (`BUD-02` `kind: 24242`) if enabled.
+    // Chunked-V2 uploads each pinned chunk blob, then the manifest blob.
     let upload_remote = options.upload_remote.unwrap_or(true);
     let mut remote_uploaded = false;
     if upload_remote {
@@ -1130,20 +1529,68 @@ pub async fn create_encrypted_file_share_inner(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_REMOTE_BLOSSOM_UPLOAD_URL);
-        let bud02_auth = build_bud02_upload_auth_header(
-            &vault,
-            &profile_id,
-            &encrypted.blossom_sha256,
-            now_unix,
-        )?;
-        upload_ciphertext_to_remote_blossom(
-            &http_client,
-            remote_url,
-            &encrypted.blossom_sha256,
-            &bud02_auth,
-            encrypted.ciphertext,
-        )
-        .await?;
+        if let Some(primary) = prepared.primary_ciphertext.take() {
+            let bud02_auth = build_bud02_upload_auth_header(
+                &vault,
+                &profile_id,
+                &prepared.blossom_sha256,
+                now_unix,
+            )?;
+            upload_ciphertext_to_remote_blossom(
+                &http_client,
+                remote_url,
+                &prepared.blossom_sha256,
+                &bud02_auth,
+                primary,
+            )
+            .await?;
+        } else {
+            for entry in &prepared.chunk_entries {
+                let chunk_blob = fs::read(blobs_dir.join(&entry.sha256)).map_err(|e| {
+                    format!("Failed to read pinned chunk {} for upload: {}", entry.sha256, e)
+                })?;
+                let bud02_auth =
+                    build_bud02_upload_auth_header(&vault, &profile_id, &entry.sha256, now_unix)?;
+                upload_ciphertext_to_remote_blossom(
+                    &http_client,
+                    remote_url,
+                    &entry.sha256,
+                    &bud02_auth,
+                    chunk_blob,
+                )
+                .await?;
+                let completed = entry.index + 1;
+                let uploaded_bytes = if prepared.chunk_count > 0 {
+                    prepared.plaintext_size_bytes * completed as u64
+                        / prepared.chunk_count as u64
+                } else {
+                    prepared.plaintext_size_bytes
+                };
+                emit_share_progress(
+                    app,
+                    completed,
+                    prepared.chunk_count,
+                    uploaded_bytes,
+                    prepared.plaintext_size_bytes,
+                );
+            }
+            if let Some(manifest_blob) = prepared.manifest_ciphertext.take() {
+                let bud02_auth = build_bud02_upload_auth_header(
+                    &vault,
+                    &profile_id,
+                    &prepared.blossom_sha256,
+                    now_unix,
+                )?;
+                upload_ciphertext_to_remote_blossom(
+                    &http_client,
+                    remote_url,
+                    &prepared.blossom_sha256,
+                    &bud02_auth,
+                    manifest_blob,
+                )
+                .await?;
+            }
+        }
         remote_uploaded = true;
     }
 
@@ -1160,7 +1607,7 @@ pub async fn create_encrypted_file_share_inner(
         &ed_kp.signing_key,
         "register",
         &sender_did,
-        &encrypted.blossom_sha256,
+        &prepared.blossom_sha256,
         now_unix,
     );
 
@@ -1168,12 +1615,12 @@ pub async fn create_encrypted_file_share_inner(
         &http_client,
         gateway_base,
         &sender_did,
-        &encrypted.blossom_sha256,
+        &prepared.blossom_sha256,
         now_unix,
         &sig_b64u,
-        &encrypted.payload_type,
-        encrypted.encrypted_size_bytes,
-        encrypted.chunk_count,
+        &prepared.payload_type,
+        prepared.encrypted_size_bytes,
+        prepared.chunk_count,
         expires_in_hours,
         options.max_downloads,
     )
@@ -1181,20 +1628,20 @@ pub async fn create_encrypted_file_share_inner(
 
     let share_url = format!(
         "{}/d/{}#{}",
-        gateway_base, encrypted.blossom_sha256, &*encrypted.fragment
+        gateway_base, prepared.blossom_sha256, &*prepared.fragment
     );
 
     Ok(EnclaveShareResult {
         share_url,
-        blossom_sha256: encrypted.blossom_sha256,
-        payload_type: encrypted.payload_type,
-        encrypted_size_bytes: encrypted.encrypted_size_bytes,
-        chunk_count: encrypted.chunk_count,
+        blossom_sha256: prepared.blossom_sha256,
+        payload_type: prepared.payload_type,
+        encrypted_size_bytes: prepared.encrypted_size_bytes,
+        chunk_count: prepared.chunk_count,
         local_pinned: true,
         remote_uploaded,
         registered: true,
         sender_did,
-        passphrase_protected: encrypted.passphrase_protected,
+        passphrase_protected: prepared.passphrase_protected,
         share_id,
     })
 }
@@ -1485,5 +1932,199 @@ mod tests {
         assert_eq!(decoded_meta.payload_type, "DIRECTORY");
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_small_payload_uses_iyoufile_v1_format() {
+        assert!(!should_use_chunked_v2(CHUNKED_V2_THRESHOLD_BYTES, None));
+        assert!(should_use_chunked_v2(CHUNKED_V2_THRESHOLD_BYTES + 1, None));
+        assert!(should_use_chunked_v2(1024, Some(true)));
+        assert!(!should_use_chunked_v2(1024, Some(false)));
+
+        let plaintext = b"small payload stays single-blob v1";
+        let meta = EncryptedFileMeta {
+            name: "small.txt".to_string(),
+            mime: "text/plain".to_string(),
+            size: plaintext.len() as u64,
+            payload_type: "FILE".to_string(),
+            manifest: None,
+        };
+        let encrypted = encrypt_iyoufile_v1(plaintext, &meta, None).expect("encrypt small v1");
+        assert_eq!(encrypted.format_version, "v1");
+        assert_eq!(&encrypted.ciphertext[0..8], IYOUFILE_MAGIC);
+        let (decrypted, _) = decrypt_iyoufile_v1(&encrypted.ciphertext, &encrypted.fragment, None)
+            .expect("decrypt small v1");
+        assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
+    fn test_chunked_v2_streams_9mib_into_three_pinned_chunks_and_reassembles() {
+        // 9 MiB synthetic plaintext -> 3 independent 4 MiB chunks.
+        let total_len: usize = 9 * 1024 * 1024;
+        let mut plaintext = vec![0u8; total_len];
+        for (idx, b) in plaintext.iter_mut().enumerate() {
+            *b = ((idx * 17 + 41) & 0xff) as u8;
+        }
+
+        let meta = EncryptedFileMeta {
+            name: "big-report.bin".to_string(),
+            mime: "application/octet-stream".to_string(),
+            size: total_len as u64,
+            payload_type: "FILE".to_string(),
+            manifest: None,
+        };
+        assert!(should_use_chunked_v2(total_len as u64, None));
+
+        let dek = [7u8; 32];
+        let blobs_dir = std::env::temp_dir().join(format!("iyou_chunked_v2_{}", uuid::Uuid::new_v4()));
+        let mut records: Vec<ChunkedV2ChunkRecord> = Vec::new();
+        let mut progress: Vec<(u32, u32, u64)> = Vec::new();
+        let pin_dir = blobs_dir.clone();
+        let mut reader = Cursor::new(plaintext.clone());
+        let manifest = encrypt_chunked_v2_streaming(
+            &mut reader,
+            total_len as u64,
+            &meta,
+            &dek,
+            &mut |record| {
+                pin_blob_to_local_blossom(&pin_dir, &record.sha256, &record.blob)?;
+                records.push(record.clone());
+                Ok(())
+            },
+            &mut |chunk, total_chunks, bytes_processed| {
+                progress.push((chunk, total_chunks, bytes_processed));
+            },
+        )
+        .expect("streaming chunked-v2 encryption");
+
+        assert_eq!(manifest.format, "IYOUFILE_CHUNKED_V2");
+        assert_eq!(manifest.payload_type, "FILE");
+        assert_eq!(manifest.filename, "big-report.bin");
+        assert_eq!(manifest.mime, "application/octet-stream");
+        assert_eq!(manifest.plaintext_size, total_len as u64);
+        assert_eq!(manifest.chunk_size, 4_194_304);
+        assert_eq!(manifest.chunks.len(), 3);
+        assert_eq!(records.len(), 3);
+        assert_eq!(
+            progress,
+            vec![
+                (1, 3, CHUNKED_V2_CHUNK_SIZE as u64),
+                (2, 3, 2 * CHUNKED_V2_CHUNK_SIZE as u64),
+                (3, 3, total_len as u64),
+            ]
+        );
+
+        // Deterministic 25-byte AAD shape.
+        let aad = build_chunked_v2_aad(1, 3);
+        assert_eq!(aad.len(), 25);
+        assert_eq!(&aad[0..17], b"IYOUFILE_CHUNK_V2");
+        assert_eq!(&aad[17..21], &1u32.to_be_bytes());
+        assert_eq!(&aad[21..25], &3u32.to_be_bytes());
+
+        for (i, record) in records.iter().enumerate() {
+            let entry = &manifest.chunks[i];
+            assert_eq!(entry.index, i as u32);
+            assert_eq!(entry.sha256, record.sha256);
+            assert_eq!(entry.iv_b64u.len(), 16);
+            assert_eq!(entry.cipher_size, record.cipher_size);
+            // Per-chunk digest covers iv || ciphertext_with_tag.
+            let mut digest_input = Vec::with_capacity(IV_LEN + record.blob.len());
+            digest_input.extend_from_slice(&record.iv);
+            digest_input.extend_from_slice(&record.blob);
+            assert_eq!(hex::encode(Sha256::digest(&digest_input)), record.sha256);
+            // Independent 4 MiB Blossom blob pinned under its digest.
+            let pinned_path = blobs_dir.join(&record.sha256);
+            assert!(pinned_path.exists(), "chunk blob must be pinned: {}", record.sha256);
+            assert_eq!(fs::read(&pinned_path).unwrap(), record.blob);
+            // Correct deterministic AAD decrypts; wrong total fails.
+            let plain = decrypt_chunked_v2_chunk(&dek, record.index, 3, &record.iv, &record.blob)
+                .expect("decrypt chunk with deterministic AAD");
+            let start = i * CHUNKED_V2_CHUNK_SIZE;
+            let end = std::cmp::min(start + CHUNKED_V2_CHUNK_SIZE, total_len);
+            assert_eq!(plain, plaintext[start..end]);
+            assert!(
+                decrypt_chunked_v2_chunk(&dek, record.index, 2, &record.iv, &record.blob).is_err(),
+                "wrong total in AAD must fail authentication"
+            );
+        }
+
+        // JSON manifest sealed as IYOUFILE v1 under the same DEK decrypts
+        // back to the exact manifest; reassembly from pinned blobs is
+        // byte-for-byte identical to the original plaintext.
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+        let manifest_meta = EncryptedFileMeta {
+            name: "iyoufile-chunk-manifest.json".to_string(),
+            mime: "application/json".to_string(),
+            size: manifest_json.len() as u64,
+            payload_type: "FILE".to_string(),
+            manifest: None,
+        };
+        let manifest_encrypted =
+            encrypt_iyoufile_v1_with_dek(&manifest_json, &manifest_meta, &dek, None)
+                .expect("seal chunk manifest with shared DEK");
+        assert_eq!(manifest_encrypted.format_version, "v1");
+        let (manifest_plain, _) =
+            decrypt_iyoufile_v1(&manifest_encrypted.ciphertext, &manifest_encrypted.fragment, None)
+                .expect("decrypt sealed chunk manifest");
+        assert_eq!(manifest_plain, manifest_json);
+        let parsed_manifest: ChunkManifest =
+            serde_json::from_slice(&manifest_plain).expect("parse chunk manifest");
+        assert_eq!(parsed_manifest, manifest);
+
+        let reassembled = reassemble_chunked_v2(&parsed_manifest, &dek, |sha256| {
+            fs::read(blobs_dir.join(sha256)).map_err(|e| e.to_string())
+        })
+        .expect("reassemble chunked-v2 plaintext from pinned blobs");
+        assert_eq!(reassembled, plaintext);
+
+        let _ = fs::remove_dir_all(&blobs_dir);
+    }
+
+    #[test]
+    fn test_chunked_v2_share_still_enforces_anchor_airgap() {
+        let seed = [0x33u8; 32];
+        let l0 = vault::derive_deterministic_keypair(&seed, 0);
+        let l1 = vault::derive_deterministic_keypair(&seed, 1);
+        let make_profile = |id: &str, idx: u32, level: u8, reserved: bool, active: bool, did: String| Profile {
+            profile_id: id.to_string(),
+            profile_name: id.to_string(),
+            derivation_index: idx,
+            did,
+            credentials: vec![],
+            nostr_pubkey_hex: vault::derive_secp256k1_pubkey_hex(&seed, idx),
+            level,
+            is_system_reserved: reserved,
+            active,
+            imported_seed_b58: None,
+            imported_nostr_sk_hex: None,
+            handle: None,
+            display_name: None,
+            avatar_url: None,
+            banner_url: None,
+            bio: None,
+            nip05: None,
+            linked_credential_ids: vec![],
+        };
+        let vault = VaultStore {
+            root_seed_base58: bs58::encode(seed).into_string(),
+            profiles: vec![
+                make_profile("anchor", 0, 0, true, true, l0.did.clone()),
+                make_profile("primary", 1, 1, false, false, l1.did.clone()),
+            ],
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+
+        // The chunked path runs through the same authorized-profile and
+        // enclave-lock gates at the head of
+        // `create_encrypted_file_share_inner`, before any mode selection.
+        assert!(should_use_chunked_v2(9 * 1024 * 1024, None));
+        let err = resolve_authorized_share_profile(&vault, Some("anchor")).unwrap_err();
+        assert!(err.contains("ERR_ANCHOR_AIRGAPPED"), "unexpected: {}", err);
+        let err_default = resolve_authorized_share_profile(&vault, None).unwrap_err();
+        assert!(err_default.contains("ERR_ANCHOR_AIRGAPPED"));
     }
 }

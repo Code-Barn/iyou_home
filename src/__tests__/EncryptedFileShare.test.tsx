@@ -15,7 +15,7 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import EncryptedFileSharePanel from "../components/EncryptedFileSharePanel";
 import QuickDispatchModal from "../components/QuickDispatchModal";
@@ -24,6 +24,10 @@ import { Profile } from "../lib/types";
 const mockInvoke = vi.hoisted(() => vi.fn());
 const mockOpen = vi.hoisted(() => vi.fn());
 const mockWriteText = vi.hoisted(() => vi.fn());
+const mockListen = vi.hoisted(() => vi.fn());
+const shareEventHandlers = vi.hoisted(
+  () => ({} as Record<string, ((event: { payload: unknown }) => void)[]>),
+);
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: mockInvoke,
@@ -41,6 +45,10 @@ vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({
     onDragDropEvent: vi.fn().mockResolvedValue(() => {}),
   }),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: (...args: unknown[]) => mockListen(...args),
 }));
 
 const L1_PROFILE: Profile = {
@@ -69,6 +77,14 @@ describe("EncryptedFileSharePanel (file.iyou.me)", () => {
     mockInvoke.mockReset();
     mockOpen.mockReset();
     mockWriteText.mockReset();
+    mockListen.mockReset();
+    for (const key of Object.keys(shareEventHandlers)) delete shareEventHandlers[key];
+    mockListen.mockImplementation(
+      (event: string, cb: (e: { payload: unknown }) => void) => {
+        (shareEventHandlers[event] ??= []).push(cb);
+        return Promise.resolve(() => {});
+      },
+    );
   });
 
   it("blocks Level 0 Anchor identity from creating encrypted shares", () => {
@@ -154,5 +170,41 @@ describe("EncryptedFileSharePanel (file.iyou.me)", () => {
     );
     fireEvent.click(screen.getByTestId("dispatch-tab-file-share"));
     expect(screen.getByTestId("encrypted-file-share-panel")).toBeInTheDocument();
+  });
+
+  it("opens directly onto the Encrypted Share tab via initialTab='share'", async () => {
+    render(
+      <QuickDispatchModal
+        isOpen={true}
+        initialTab="share"
+        onClose={() => {}}
+        activeProfile={L1_PROFILE}
+      />,
+    );
+    expect(await screen.findByTestId("encrypted-file-share-panel")).toBeInTheDocument();
+  });
+
+  it("renders enclave://share-progress telemetry as Chunk X / Y", async () => {
+    render(<EncryptedFileSharePanel activeProfile={L1_PROFILE} />);
+
+    await waitFor(() => {
+      expect(shareEventHandlers["enclave://share-progress"]?.length).toBeGreaterThan(0);
+    });
+    act(() => {
+      shareEventHandlers["enclave://share-progress"].forEach((h) =>
+        h({
+          payload: {
+            chunk: 2,
+            total_chunks: 3,
+            bytes_processed: 8_388_608,
+            total_bytes: 9_437_184,
+          },
+        }),
+      );
+    });
+
+    const progress = await screen.findByTestId("share-progress");
+    expect(progress).toHaveTextContent(/Chunk 2 \/ 3/);
+    expect(progress).toHaveTextContent(/8\.00 MB \/ 9\.00 MB/);
   });
 });
