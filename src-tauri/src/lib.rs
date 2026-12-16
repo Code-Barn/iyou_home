@@ -44,6 +44,7 @@ pub mod grace;
 mod invites;
 pub mod local_gate_crypto;
 mod moderation;
+pub mod network;
 mod nostr_relay;
 mod omemo;
 mod pairing;
@@ -209,6 +210,27 @@ pub struct UserPreferences {
     /// catch-up pass (non-security preference; updated automatically).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_author_mirror_at: Option<u64>,
+    /// Outbound federation proxy mode: `"disabled"` | `"auto"` | `"custom"`.
+    /// Loopback hosts (`127.0.0.1`, `localhost`, `[::1]`, `home.iyou.me`)
+    /// always bypass the proxy regardless of this setting.
+    #[serde(default = "default_tor_mode")]
+    pub tor_mode: String,
+    /// Custom SOCKS5 endpoint (`host:port`, no embedded credentials);
+    /// defaults to the system Tor endpoint.
+    #[serde(default = "default_custom_socks_endpoint")]
+    pub custom_socks_endpoint: Option<String>,
+    /// When `false` (and mode is not disabled) only `.onion` destinations
+    /// use the proxy; when `true` all outbound federation traffic does.
+    #[serde(default)]
+    pub route_all_outbound: bool,
+}
+
+pub fn default_tor_mode() -> String {
+    "disabled".to_string()
+}
+
+pub fn default_custom_socks_endpoint() -> Option<String> {
+    Some("127.0.0.1:9050".to_string())
 }
 
 pub fn default_enclave_lock_mode() -> String {
@@ -262,6 +284,9 @@ impl Default for UserPreferences {
             ota_cert_bundle_url: None,
             custom_relay_url: None,
             last_author_mirror_at: None,
+            tor_mode: default_tor_mode(),
+            custom_socks_endpoint: default_custom_socks_endpoint(),
+            route_all_outbound: false,
         }
     }
 }
@@ -3385,6 +3410,9 @@ pub(crate) fn security_preferences_changed(
         || current.custom_origin != next.custom_origin
         || current.allow_localhost_dev_origins != next.allow_localhost_dev_origins
         || current.ota_cert_bundle_url != next.ota_cert_bundle_url
+        || current.tor_mode != next.tor_mode
+        || current.custom_socks_endpoint != next.custom_socks_endpoint
+        || current.route_all_outbound != next.route_all_outbound
 }
 
 #[tauri::command]
@@ -3412,6 +3440,27 @@ async fn save_user_preferences(
 
     preferences.signing_grace_period_minutes =
         grace::clamp_grace_minutes(preferences.signing_grace_period_minutes);
+
+    // Network/privacy-sensitive proxy settings: validate the mode enum and
+    // the custom endpoint shape (`host:port`, no embedded credentials)
+    // before the fresh-credential gate below.
+    if !matches!(
+        preferences.tor_mode.trim(),
+        "disabled" | "auto" | "custom"
+    ) {
+        return Err(format!(
+            "Invalid tor_mode '{}' (expected disabled, auto, or custom)",
+            preferences.tor_mode
+        ));
+    }
+    if let Some(endpoint) = preferences
+        .custom_socks_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        preferences.custom_socks_endpoint = Some(network::validate_socks_endpoint(endpoint)?);
+    }
 
     let current = load_preferences(&app);
     let security_changed = security_preferences_changed(&current, &preferences);
@@ -4936,8 +4985,10 @@ fn pair_reauthorize_device(
             if let Some(target_pubkey) = pending_mobile_pubkey {
                 let env_clone = envelope.clone();
                 let f_id = frame_id.clone();
+                let publish_app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = pairing_transport::publish_sealed_envelope_to_relay(
+                        &publish_app,
                         "wss://relay.iyou.me",
                         &f_id,
                         &target_pubkey,
@@ -5441,7 +5492,8 @@ async fn trigger_manual_sync(
 
     // Fetch manifest of blob hashes from the remote Blossom server's
     // Blossom List endpoint (BUD-03). If unreachable, degrade gracefully.
-    let blobs_mirrored = match fetch_and_mirror_blobs(&remote_blossom, &blobs_dir).await {
+    let outbound_prefs = load_preferences(&app);
+    let blobs_mirrored = match fetch_and_mirror_blobs(&remote_blossom, &blobs_dir, &outbound_prefs).await {
         Ok(n) => n,
         Err(e) => {
             eprintln!("Sync: blob mirror failed (offline?): {}", e);
@@ -5466,13 +5518,16 @@ async fn trigger_manual_sync(
 async fn fetch_and_mirror_blobs(
     remote_url: &str,
     blobs_dir: &PathBuf,
+    prefs: &UserPreferences,
 ) -> Result<usize, String> {
     // Try the Blossom List endpoint (BUD-03) first
     let list_url = format!("{}/list", remote_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = network::build_outbound_http_client(
+        &list_url,
+        prefs,
+        std::time::Duration::from_secs(15),
+    )
+    .map_err(|e| e.to_string())?;
 
     let response = client
         .get(&list_url)
@@ -5492,7 +5547,7 @@ async fn fetch_and_mirror_blobs(
     let mut mirrored = 0usize;
     for item in items {
         if let Some(hash) = item["sha256"].as_str() {
-            if let Ok(true) = blossom::mirror_blob_from_remote(hash, remote_url, blobs_dir).await {
+            if let Ok(true) = blossom::mirror_blob_from_remote(hash, remote_url, blobs_dir, prefs).await {
                 // Only count if the file is new (was just written)
                 let path = blobs_dir.join(hash);
                 // Simple heuristic: file mod time < 5 seconds ago = newly written
@@ -6347,6 +6402,7 @@ pub fn run() {
             pair_process_offline_response,
             pair_import_mobile_delta,
             get_pairing_mesh_status,
+            network::probe_socks5_proxy,
             pair_publish_manifest_sync,
             pair_export_manifest_sync_qr,
             pair_import_mobile_delta_uri,
@@ -6557,6 +6613,9 @@ mod tests {
             ota_cert_bundle_url: None,
             custom_relay_url: None,
             last_author_mirror_at: Some(1760000000),
+            tor_mode: "disabled".to_string(),
+            custom_socks_endpoint: Some("127.0.0.1:9050".to_string()),
+            route_all_outbound: false,
         };
 
         let json = serde_json::to_string(&prefs).expect("Should serialize");
@@ -7566,6 +7625,19 @@ mod tests {
         let mut origin_change = base.clone();
         origin_change.custom_origin = Some("https://satellite.example.org".to_string());
         assert!(security_preferences_changed(&base, &origin_change));
+
+        // Tor / SOCKS5 outbound proxy settings are network-security-sensitive
+        let mut tor_change = base.clone();
+        tor_change.tor_mode = "auto".to_string();
+        assert!(security_preferences_changed(&base, &tor_change));
+
+        let mut endpoint_change = base.clone();
+        endpoint_change.custom_socks_endpoint = Some("127.0.0.1:9150".to_string());
+        assert!(security_preferences_changed(&base, &endpoint_change));
+
+        let mut route_all_change = base.clone();
+        route_all_change.route_all_outbound = true;
+        assert!(security_preferences_changed(&base, &route_all_change));
 
         // Rust-internal biometric proof is single-use and cleared on lock
         let state = create_test_state();

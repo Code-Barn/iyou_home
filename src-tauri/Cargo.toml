@@ -63,7 +63,8 @@ aes-gcm = "0.10"
 aes-kw = "0.2"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac", "sha2"] }
 zeroize = "1"
-reqwest = { version = "0.12", features = ["rustls-tls"], default-features = false }
+reqwest = { version = "0.12", features = ["rustls-tls", "socks"], default-features = false }
+tokio-socks = "0.5"
 qrcode = { version = "0.14", default-features = false }
 flate2 = "1"
 crc32fast = "1"

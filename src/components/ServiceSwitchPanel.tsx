@@ -30,9 +30,17 @@ import { checkAndBootstrapSponsor } from "../lib/authBridge";
 import { openExternalUrl, getChatAppUrl } from "../lib/externalLauncher";
 import { useSimpleMode } from "../context/SimpleModeContext";
 import EnclaveSegmentedPill from "./ui/EnclaveSegmentedPill";
+import { loadUserPreferences, saveUserPreferences } from "../lib/appLock";
 
 type ServiceStatus = "running" | "stopped" | "starting";
 type SubView = "services" | "media" | "invites";
+type TorMode = "disabled" | "auto" | "custom";
+
+interface SocksProbeResult {
+  reachable: boolean;
+  endpoint: string;
+  latency_ms: number | null;
+}
 
 interface SyncStatus {
   last_synced_at: number;
@@ -117,6 +125,13 @@ export default function ServiceSwitchPanel() {
     message: string;
     manualInstructions?: string | null;
   } | null>(null);
+  const [torMode, setTorMode] = useState<TorMode>("disabled");
+  const [customSocksEndpoint, setCustomSocksEndpoint] = useState("127.0.0.1:9050");
+  const [routeAllOutbound, setRouteAllOutbound] = useState(false);
+  const [torBusy, setTorBusy] = useState(false);
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [probeResult, setProbeResult] = useState<SocksProbeResult | null>(null);
+  const [torFeedback, setTorFeedback] = useState<{ kind: "success" | "error"; message: string } | null>(null);
 
   useEffect(() => {
     const loadSettings = async () => {
@@ -126,9 +141,25 @@ export default function ServiceSwitchPanel() {
           invoke<Record<string, ServiceStatus>>("get_service_statuses"),
           invoke<TlsStatus>("get_tls_status").catch(() => null),
           invoke<{ authorized?: boolean }>("admin_probe", { satelliteId: "" }).catch(() => null),
-          invoke<{ last_author_mirror_at?: number | null }>("get_user_preferences").catch(() => null),
+          invoke<{
+            last_author_mirror_at?: number | null;
+            tor_mode?: string;
+            custom_socks_endpoint?: string | null;
+            route_all_outbound?: boolean;
+          }>("get_user_preferences").catch(() => null),
         ]);
         if (tls) setTlsStatus(tls);
+        if (prefs) {
+          if (prefs.tor_mode === "auto" || prefs.tor_mode === "custom" || prefs.tor_mode === "disabled") {
+            setTorMode(prefs.tor_mode);
+          }
+          if (typeof prefs.custom_socks_endpoint === "string" && prefs.custom_socks_endpoint) {
+            setCustomSocksEndpoint(prefs.custom_socks_endpoint);
+          }
+          if (typeof prefs.route_all_outbound === "boolean") {
+            setRouteAllOutbound(prefs.route_all_outbound);
+          }
+        }
         if (typeof prefs?.last_author_mirror_at === "number" && prefs.last_author_mirror_at > 0) {
           setAuthorMirrorStatus((prev) => ({
             ...prev,
@@ -197,6 +228,44 @@ export default function ServiceSwitchPanel() {
     };
     loadSyncStatus();
   }, []);
+
+  const handleProbeSocks5 = async () => {
+    setProbeBusy(true);
+    setProbeResult(null);
+    setTorFeedback(null);
+    try {
+      const result = await invoke<SocksProbeResult>("probe_socks5_proxy", {
+        endpoint: torMode === "custom" ? customSocksEndpoint.trim() || null : null,
+      });
+      setProbeResult(result);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setProbeResult({ reachable: false, endpoint: customSocksEndpoint, latency_ms: null });
+      setTorFeedback({ kind: "error", message: `SOCKS5 probe failed: ${msg}` });
+    } finally {
+      setProbeBusy(false);
+    }
+  };
+
+  const handleSaveTorSettings = async () => {
+    setTorBusy(true);
+    setTorFeedback(null);
+    try {
+      const prefs = await loadUserPreferences();
+      await saveUserPreferences({
+        ...prefs,
+        tor_mode: torMode,
+        custom_socks_endpoint: customSocksEndpoint.trim() || null,
+        route_all_outbound: routeAllOutbound,
+      });
+      setTorFeedback({ kind: "success", message: "Network & Tor SOCKS5 settings saved." });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setTorFeedback({ kind: "error", message: `Failed to save network settings: ${msg}` });
+    } finally {
+      setTorBusy(false);
+    }
+  };
 
   const handleSyncNow = async () => {
     setSyncing(true);
@@ -964,6 +1033,153 @@ export default function ServiceSwitchPanel() {
               )}
             </div>
           </div>
+
+          {/* Network & Tor SOCKS5 Proxy */}
+          <section
+            data-testid="tor-socks-card"
+            style={{
+              marginTop: "1.5rem",
+              border: "1px solid var(--border-card)",
+              background: "var(--surface-card)",
+              borderRadius: "8px",
+              padding: "1rem",
+              display: "flex",
+              flexDirection: "column",
+              gap: "0.65rem",
+            }}
+          >
+            <h3 style={{ margin: 0, color: "var(--text-primary)", fontSize: "0.95rem" }}>
+              Network &amp; Tor SOCKS5 Proxy
+            </h3>
+            <p style={{ margin: 0, fontSize: "0.8rem", color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              Route outbound relay &amp; Blossom federation traffic through Tor/SOCKS5.
+              Local loopback daemons always bypass the proxy (non-negotiable).
+            </p>
+            <EnclaveSegmentedPill<TorMode>
+              ariaLabel="Tor SOCKS5 Mode"
+              value={torMode}
+              onChange={(val) => setTorMode(val)}
+              options={[
+                { value: "disabled", label: "Direct" },
+                { value: "auto", label: "Auto-Detect Tor" },
+                { value: "custom", label: "Custom SOCKS5" },
+              ]}
+            />
+            {torMode === "custom" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.3rem" }}>
+                <label htmlFor="custom-socks-endpoint-input" style={{ fontSize: "0.8rem", color: "var(--text-primary)", fontWeight: 600 }}>
+                  Custom SOCKS5 Endpoint
+                </label>
+                <input
+                  id="custom-socks-endpoint-input"
+                  data-testid="custom-socks-endpoint-input"
+                  type="text"
+                  value={customSocksEndpoint}
+                  onChange={(e) => setCustomSocksEndpoint(e.target.value)}
+                  placeholder="127.0.0.1:9050"
+                  style={{
+                    padding: "0.45rem 0.6rem",
+                    borderRadius: "6px",
+                    border: "1px solid var(--border-card)",
+                    background: "var(--surface-sunken)",
+                    color: "var(--text-primary)",
+                    fontFamily: "monospace",
+                    fontSize: "0.82rem",
+                  }}
+                />
+                <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                  host:port without credentials — 9050 = system Tor · 9150 = Tor Browser.
+                </span>
+              </div>
+            )}
+            <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.82rem", color: "var(--text-primary)" }}>
+              <input
+                type="checkbox"
+                data-testid="route-all-outbound-checkbox"
+                checked={routeAllOutbound}
+                onChange={(e) => setRouteAllOutbound(e.target.checked)}
+              />
+              Route all outbound relay &amp; Blossom federation traffic through SOCKS5
+            </label>
+            <p style={{ margin: 0, fontSize: "0.75rem", color: "var(--text-muted)", lineHeight: 1.45 }}>
+              When unchecked, only `.onion` addresses use the proxy. Local loopback daemons
+              (`127.0.0.1` / `home.iyou.me` on ports 9001, 9002, 9003, 5222) always bypass the proxy.
+            </p>
+            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                data-testid="probe-socks5-btn"
+                onClick={() => void handleProbeSocks5()}
+                disabled={probeBusy}
+                style={{
+                  padding: "0.4rem 0.8rem",
+                  fontSize: "0.8rem",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-card)",
+                  background: "transparent",
+                  color: "var(--text-primary)",
+                  fontWeight: 600,
+                  cursor: probeBusy ? "wait" : "pointer",
+                  opacity: probeBusy ? 0.6 : 1,
+                }}
+              >
+                {probeBusy ? "Probing…" : "Probe Proxy"}
+              </button>
+              <button
+                type="button"
+                data-testid="save-tor-settings-btn"
+                onClick={() => void handleSaveTorSettings()}
+                disabled={torBusy}
+                className="btn-primary"
+                style={{
+                  padding: "0.4rem 0.8rem",
+                  fontSize: "0.8rem",
+                  cursor: torBusy ? "wait" : "pointer",
+                  opacity: torBusy ? 0.6 : 1,
+                }}
+              >
+                {torBusy ? "Saving…" : "Save Network Settings"}
+              </button>
+            </div>
+            {probeResult && (
+              <div
+                data-testid="socks-probe-result"
+                role="status"
+                style={{
+                  padding: "0.4rem 0.65rem",
+                  borderRadius: "6px",
+                  fontSize: "0.78rem",
+                  background: probeResult.reachable ? "rgba(16, 185, 129, 0.14)" : "rgba(239, 68, 68, 0.14)",
+                  border: probeResult.reachable
+                    ? "1px solid rgba(16, 185, 129, 0.35)"
+                    : "1px solid rgba(239, 68, 68, 0.35)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                {probeResult.reachable
+                  ? `Reachable: ${probeResult.endpoint}${probeResult.latency_ms != null ? ` (${probeResult.latency_ms} ms)` : ""}`
+                  : `Not reachable: ${probeResult.endpoint}`}
+              </div>
+            )}
+            {torFeedback && (
+              <div
+                data-testid="tor-settings-feedback"
+                role={torFeedback.kind === "error" ? "alert" : "status"}
+                style={{
+                  padding: "0.4rem 0.65rem",
+                  borderRadius: "6px",
+                  fontSize: "0.78rem",
+                  background: torFeedback.kind === "error" ? "rgba(239, 68, 68, 0.14)" : "rgba(16, 185, 129, 0.14)",
+                  border: torFeedback.kind === "error"
+                    ? "1px solid rgba(239, 68, 68, 0.35)"
+                    : "1px solid rgba(16, 185, 129, 0.35)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                {torFeedback.message}
+              </div>
+            )}
+          </section>
 
           {/* Technical Details Disclosure */}
           <div style={{ marginTop: "1.5rem" }}>

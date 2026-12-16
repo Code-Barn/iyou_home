@@ -2214,12 +2214,14 @@ where
                     let blobs_dir = app_data.join("blobs");
                     let _ = std::fs::create_dir_all(&blobs_dir);
                     let mut blobs_mirrored = 0usize;
+                    let outbound_prefs = crate::load_preferences(&app_handle);
                     for hash_val in &blob_hashes {
                         if let Some(hash) = hash_val.as_str() {
                             if let Ok(true) = crate::blossom::mirror_blob_from_remote(
                                 hash,
                                 &source_blossom_url,
                                 &blobs_dir,
+                                &outbound_prefs,
                             ).await {
                                 blobs_mirrored += 1;
                             }

@@ -1107,10 +1107,18 @@ pub async fn create_encrypted_file_share_inner(
         .map_err(|_| "System clock before UNIX epoch".to_string())?
         .as_secs();
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?;
+    // Route outbound Blossom/gateway federation through the SOCKS5
+    // dispatcher (loopback targets always bypass the proxy).
+    let routing_target = options
+        .remote_blossom_upload_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_REMOTE_BLOSSOM_UPLOAD_URL);
+    let outbound_prefs = crate::load_preferences(app);
+    let http_client =
+        crate::network::build_outbound_http_client(routing_target, &outbound_prefs, Duration::from_secs(120))
+            .map_err(|e| format!("Failed to initialize HTTP client: {}", e))?;
 
     // 2. Upload ciphertext to upstream Blossom (`BUD-02` `kind: 24242`) if enabled.
     let upload_remote = options.upload_remote.unwrap_or(true);

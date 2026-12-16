@@ -136,6 +136,19 @@ function installDefaultMocks(tlsStatus: TlsStatus) {
           blobs_mirrored: 2,
           last_author_mirror_at: Math.floor(Date.now() / 1000),
         });
+      case "get_user_preferences":
+        return Promise.resolve({
+          last_author_mirror_at: 0,
+          tor_mode: "disabled",
+          custom_socks_endpoint: "127.0.0.1:9050",
+          route_all_outbound: false,
+        });
+      case "probe_socks5_proxy":
+        return Promise.resolve({
+          reachable: true,
+          endpoint: "127.0.0.1:9050",
+          latency_ms: 12,
+        });
       default:
         return Promise.resolve(null);
     }
@@ -345,6 +358,87 @@ describe("ServiceSwitchPanel — SEC-002 Local Enclave CA & X.509 Hygiene UI", (
       expect(screen.getByTestId("author-mirror-feedback")).toHaveTextContent(
         /Mirrored 4 notes and 2 blobs/i,
       );
+    });
+  });
+
+  it("renders Network & Tor SOCKS5 Proxy mode selector with custom endpoint and loopback note", async () => {
+    installDefaultMocks({
+      is_production_cert: false,
+      domain: "home.iyou.me",
+      cert_path: "ephemeral (in-memory)",
+      cert_mode: "ephemeral_untrusted",
+      expires_at: "2026-12-14T10:00:00+00:00",
+      is_expired: false,
+      spki_sha256: "1234567890abcdef".repeat(4),
+      warning: null,
+    });
+
+    render(<ServiceSwitchPanel />);
+
+    expect(await screen.findByTestId("tor-socks-card")).toBeInTheDocument();
+    expect(screen.getByText(/Network & Tor SOCKS5 Proxy/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Direct/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Auto-Detect Tor/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Custom SOCKS5/ })).toBeInTheDocument();
+    expect(screen.getByText(/Route all outbound relay & Blossom federation traffic through SOCKS5/)).toBeInTheDocument();
+    expect(screen.getByText(/127\.0\.0\.1.*home\.iyou\.me.*always bypass/i)).toBeInTheDocument();
+
+    // Custom mode reveals the endpoint input with Tor port helper text.
+    fireEvent.click(screen.getByRole("button", { name: /Custom SOCKS5/ }));
+    const endpointInput = screen.getByTestId("custom-socks-endpoint-input");
+    expect(endpointInput).toHaveValue("127.0.0.1:9050");
+    expect(screen.getByText(/9050 = system Tor · 9150 = Tor Browser/)).toBeInTheDocument();
+  });
+
+  it("probes SOCKS5 proxy and displays reachable status with latency", async () => {
+    installDefaultMocks({
+      is_production_cert: false,
+      domain: "home.iyou.me",
+      cert_path: "ephemeral (in-memory)",
+      cert_mode: "ephemeral_untrusted",
+      expires_at: "2026-12-14T10:00:00+00:00",
+      is_expired: false,
+      spki_sha256: "1234567890abcdef".repeat(4),
+      warning: null,
+    });
+
+    render(<ServiceSwitchPanel />);
+
+    const probeBtn = await screen.findByTestId("probe-socks5-btn");
+    fireEvent.click(probeBtn);
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("probe_socks5_proxy", { endpoint: null });
+      expect(screen.getByTestId("socks-probe-result")).toHaveTextContent(/Reachable: 127\.0\.0\.1:9050 \(12 ms\)/);
+    });
+  });
+
+  it("saves tor settings via save_user_preferences with tor fields", async () => {
+    installDefaultMocks({
+      is_production_cert: false,
+      domain: "home.iyou.me",
+      cert_path: "ephemeral (in-memory)",
+      cert_mode: "ephemeral_untrusted",
+      expires_at: "2026-12-14T10:00:00+00:00",
+      is_expired: false,
+      spki_sha256: "1234567890abcdef".repeat(4),
+      warning: null,
+    });
+
+    render(<ServiceSwitchPanel />);
+
+    const saveBtn = await screen.findByTestId("save-tor-settings-btn");
+    fireEvent.click(screen.getByRole("button", { name: /Auto-Detect Tor/ }));
+    fireEvent.click(screen.getByTestId("route-all-outbound-checkbox"));
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      const saveCall = mockInvoke.mock.calls.find((c) => c[0] === "save_user_preferences");
+      expect(saveCall).toBeDefined();
+      const prefs = (saveCall?.[1] as { preferences?: Record<string, unknown> })?.preferences;
+      expect(prefs?.tor_mode).toBe("auto");
+      expect(prefs?.route_all_outbound).toBe(true);
+      expect(screen.getByTestId("tor-settings-feedback")).toHaveTextContent(/saved/i);
     });
   });
 });

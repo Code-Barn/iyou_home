@@ -701,6 +701,7 @@ pub async fn mirror_blob_from_remote(
     hash: &str,
     remote_url: &str,
     blobs_dir: &PathBuf,
+    prefs: &crate::UserPreferences,
 ) -> Result<bool, String> {
     if !is_valid_hash(hash) {
         return Err(format!("Invalid hash format: {}", hash));
@@ -712,10 +713,12 @@ pub async fn mirror_blob_from_remote(
     }
 
     let url = format!("{}/{}", remote_url.trim_end_matches('/'), hash);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
+    let client = crate::network::build_outbound_http_client(
+        &url,
+        prefs,
+        std::time::Duration::from_secs(30),
+    )
+    .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
     let response = match client.get(&url).send().await {
         Ok(r) => r,
