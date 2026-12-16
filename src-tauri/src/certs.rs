@@ -1744,10 +1744,12 @@ pub async fn refresh_ota_cert_bundle(
     }
 
     let fetch_result: Result<OtaCertBundlePayload, String> = async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("OTA TLS HTTP client init failed: {}", e))?;
+        let client = crate::network::build_outbound_http_client(
+            &url,
+            &prefs,
+            Duration::from_secs(15),
+        )
+        .map_err(|e| format!("OTA TLS HTTP client init failed: {}", e))?;
         let resp = client
             .get(&url)
             .header("Accept", "application/json")

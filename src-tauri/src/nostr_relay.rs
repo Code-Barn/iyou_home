@@ -726,6 +726,7 @@ pub fn ingest_mirrored_author_event(
 async fn mirror_missing_blobs(
     blob_refs: &[(String, Option<String>)],
     blobs_dir: &PathBuf,
+    prefs: &crate::UserPreferences,
 ) -> u64 {
     let mut newly_mirrored = 0u64;
     for (hash, preferred_origin) in blob_refs {
@@ -742,7 +743,7 @@ async fn mirror_missing_blobs(
             }
         }
         for base in candidates {
-            match crate::blossom::mirror_blob_from_remote(hash, base, blobs_dir).await {
+            match crate::blossom::mirror_blob_from_remote(hash, base, blobs_dir, prefs).await {
                 Ok(true) => {
                     newly_mirrored += 1;
                     break;
@@ -805,7 +806,7 @@ pub async fn sync_own_author_events_once(
         resolve_upstream_relay_url(prefs.custom_relay_url.as_deref(), &prefs.relay_mesh);
     let (ws_stream, _) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        tokio_tungstenite::connect_async(&relay_url),
+        crate::network::connect_outbound_ws(&relay_url, &prefs),
     )
     .await
     .map_err(|_| format!("Timed out connecting to upstream relay {}", relay_url))?
@@ -864,7 +865,7 @@ pub async fn sync_own_author_events_once(
                             max_ts = max_ts.max(ts);
                         }
                         if !blob_refs.is_empty() {
-                            blobs_mirrored += mirror_missing_blobs(&blob_refs, &blobs_dir).await;
+                            blobs_mirrored += mirror_missing_blobs(&blob_refs, &blobs_dir, &prefs).await;
                         }
                     }
                     Err(e) => {
@@ -948,7 +949,7 @@ pub async fn start_own_author_mirror_loop(
 
         let ws_stream = match tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            tokio_tungstenite::connect_async(&relay_url),
+            crate::network::connect_outbound_ws(&relay_url, &prefs),
         )
         .await
         {
@@ -1046,7 +1047,7 @@ pub async fn start_own_author_mirror_loop(
                                                 current_hwm = current_hwm.max(ts);
                                             }
                                             if !blob_refs.is_empty() {
-                                                let mirrored = mirror_missing_blobs(&blob_refs, &blobs_dir).await;
+                                                let mirrored = mirror_missing_blobs(&blob_refs, &blobs_dir, &prefs).await;
                                                 if mirrored > 0 {
                                                     session_blobs += mirrored;
                                                     changed = true;

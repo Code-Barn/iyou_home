@@ -214,6 +214,12 @@ export interface UserPreferences {
   custom_relay_url?: string | null;
   /** High-water mark (Unix timestamp) of the last own-author relay mirror pass. */
   last_author_mirror_at?: number | null;
+  /** Outbound federation SOCKS5/Tor proxy mode. Loopback hosts always bypass. */
+  tor_mode?: "disabled" | "auto" | "custom";
+  /** Custom SOCKS5 endpoint (`host:port`, no embedded credentials). */
+  custom_socks_endpoint?: string | null;
+  /** Route all outbound federation traffic through SOCKS5 (else only `.onion`). */
+  route_all_outbound?: boolean;
 }
 
 /** Enclave security posture status returned by get_enclave_status IPC command. */
@@ -313,6 +319,9 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   enclave_lock_mode: "biometric_only",
   simple_mode: false,
   appearance: "obsidian",
+  tor_mode: "disabled",
+  custom_socks_endpoint: "127.0.0.1:9050",
+  route_all_outbound: false,
 };
 
 export interface KeyCustodyDiagnostic {

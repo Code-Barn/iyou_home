@@ -1085,6 +1085,7 @@ pub fn verify_nostr_event_signature(event: &serde_json::Value) -> Result<bool, S
 /// (bounded 5s, mirroring `publish_manifest_sync_to_devices`) and sends a
 /// clean WebSocket `Close` before returning — never fire-and-forget.
 pub async fn publish_sealed_envelope_to_relay(
+    app: &AppHandle,
     relay_url: &str,
     frame_id: &str,
     mobile_pubkey: &str,
@@ -1092,7 +1093,7 @@ pub async fn publish_sealed_envelope_to_relay(
 ) -> Result<(), String> {
     let (mut ws_stream, _) = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async(relay_url),
+        crate::network::connect_outbound_ws(relay_url, &crate::load_preferences(app)),
     )
     .await
     .map_err(|_| "Failed to connect to relay: connection timed out".to_string())?
@@ -1247,7 +1248,7 @@ async fn publish_manifest_sync_to_devices(
     let payload = pairing::build_manifest_sync_payload(&vault, &[]);
 
     let relay_url = "wss://relay.iyou.me";
-    let (ws_stream, _) = tokio_tungstenite::connect_async(relay_url)
+    let (ws_stream, _) = crate::network::connect_outbound_ws(relay_url, &crate::load_preferences(app))
         .await
         .map_err(|e| format!("Failed to connect to relay for manifest sync: {}", e))?;
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
@@ -1377,7 +1378,9 @@ pub async fn publish_compromise_broadcast(
     };
 
     let relay_url = "wss://relay.iyou.me";
-    if let Ok((mut ws_stream, _)) = tokio_tungstenite::connect_async(relay_url).await {
+    if let Ok((mut ws_stream, _)) =
+        crate::network::connect_outbound_ws(relay_url, &crate::load_preferences(app)).await
+    {
         let ephemeral_signing_key = SecpSigningKey::random(&mut OsRng);
         let tags = vec![
             vec!["t".to_string(), "iyou-compromise-advisory".to_string()],
@@ -1584,7 +1587,7 @@ pub async fn start_pairing_relay_listener(
 
     let ws_stream = match tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async(&relay_url),
+        crate::network::connect_outbound_ws(&relay_url, &crate::load_preferences(&app)),
     )
     .await
     {
@@ -2078,7 +2081,7 @@ async fn publish_sync_delta_ack(
         .to_string();
     let ws_stream = match tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async("wss://relay.iyou.me"),
+        crate::network::connect_outbound_ws("wss://relay.iyou.me", &crate::load_preferences(app)),
     )
     .await
     {
@@ -2265,7 +2268,7 @@ pub async fn start_persistent_pairing_mesh_listener(
         );
         let ws_stream = match tokio::time::timeout(
             Duration::from_secs(10),
-            tokio_tungstenite::connect_async(relay_url),
+            crate::network::connect_outbound_ws(relay_url, &crate::load_preferences(&app)),
         )
         .await
         {
