@@ -26,9 +26,9 @@
       onload="this.classList.remove('hidden')"
     />
     {% if request.session.account_tier != "sovereign" or is_custodial %}
-    <span class="w-2 h-2 rounded-full bg-amber-500 inline-block" id="active-persona-dot" title="Tier 1 Managed (did:web)"></span>
+    <span class="w-2 h-2 rounded-full bg-amber-500 inline-block" id="active-persona-dot" title="Managed Account · Tier 1 (did:web)"></span>
     {% else %}
-    <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse inline-block" id="active-persona-dot" title="Sovereign Key Active"></span>
+    <span class="w-2 h-2 rounded-full bg-slate-400 animate-pulse inline-block" id="active-persona-dot" title="Connecting to iyou_home…"></span>
     {% endif %}
     <span class="sm:hidden text-xs leading-none" aria-hidden="true">🪪</span>
     <span id="active-persona-display-name" class="mesh-user-handle hidden sm:inline truncate max-w-[180px] font-mono text-xs font-medium text-slate-700 dark:text-slate-200">
@@ -160,44 +160,41 @@
     <div class="px-2 py-1.5 text-[10px] uppercase font-bold text-slate-400 tracking-wider flex items-center justify-between border-b border-slate-100 dark:border-slate-800/60">
       <span>Active Enclave Personas</span>
       {% if request.session.account_tier != "sovereign" or is_custodial %}
-      <span id="persona-bridge-status" class="text-amber-500 font-normal">T1 Managed</span>
+      <span id="persona-bridge-status" data-bridge-mode="managed-cloud" class="text-amber-600 dark:text-amber-400 font-normal">MANAGED ACCOUNT · TIER 1</span>
       {% else %}
-      <span id="persona-bridge-status" class="text-emerald-500 font-normal">Bridge Connected</span>
+      <span id="persona-bridge-status" data-bridge-mode="connecting" class="text-slate-400 font-normal">Connecting to iyou_home…</span>
       {% endif %}
     </div>
 
-    <!-- Persona List Target Container -->
+    <!-- Persona List Target Container (5-State Enclave Machine) -->
     <div class="py-1 space-y-1" id="persona-list-container">
-      <noscript>
-        <div class="px-2.5 py-2 space-y-2" id="persona-mobile-remote-session-card" data-remote-session="true">
-          <div class="flex items-center justify-between gap-2">
-            <span class="flex items-center gap-1.5 text-[10px] uppercase font-bold tracking-wider text-slate-500 dark:text-slate-400">
-              <span class="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block"></span>
-              <span>Mobile / Remote Session</span>
-            </span>
-            <span class="text-[10px] px-1.5 py-0.5 rounded font-bold {% if request.session.account_tier != 'sovereign' or is_custodial %}bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300{% else %}bg-violet-100 dark:bg-violet-950/80 text-violet-700 dark:text-violet-300{% endif %}">
-              {% if request.session.account_tier != "sovereign" or is_custodial %}T1{% else %}L{{ active_persona_level|default:1 }}{% endif %}
-            </span>
-          </div>
-          <div class="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 space-y-1">
-            <div class="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
-              {% if user_handle %}@{{ user_handle }}{% elif user_display_label %}{{ user_display_label }}{% else %}{% firstof user_did current_session_did user.username %}{% endif %}
-            </div>
-            <div class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
-              {% firstof user_did current_session_did user.username %}
-            </div>
-            {% if user_npub %}
-            <div class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">{{ user_npub }}</div>
-            {% endif %}
-          </div>
-          <p class="text-[10px] text-slate-500 dark:text-slate-400 leading-snug text-center">
-            Open inside iyou_mobile&#39;s Mesh Browser for live 1-tap persona switching, or sign actions via iyou_mobile handoff.
-          </p>
+      {% if request.session.account_tier != "sovereign" or is_custodial %}
+      <div class="px-2.5 py-2 space-y-2" id="persona-managed-cloud-card" data-enclave-state="MANAGED_CLOUD">
+        <div class="flex items-center justify-between gap-2">
+          <span class="flex items-center gap-1.5 text-[10px] uppercase font-bold tracking-wider text-amber-700 dark:text-amber-300">
+            <span class="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block"></span>
+            <span>MANAGED ACCOUNT · TIER 1</span>
+          </span>
+          <span class="text-[10px] px-1.5 py-0.5 rounded font-bold bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300">T1</span>
         </div>
-      </noscript>
-      <div class="px-2 py-2 text-slate-400 text-center text-[11px] animate-pulse">
-        Querying local vault personas...
+        <div class="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 space-y-1">
+          <div class="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">
+            {% if user_handle %}@{{ user_handle }}{% elif user_display_label %}{{ user_display_label }}{% else %}{% firstof user_did current_session_did user.username %}{% endif %}
+          </div>
+          <div class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+            {% firstof user_did current_session_did user.username %}
+          </div>
+        </div>
+        <p class="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+          Cloud-custodied identity (did:web). Uploads and actions work automatically without a local enclave.
+        </p>
       </div>
+      {% else %}
+      <div class="px-3 py-2.5 flex items-center justify-center gap-2 text-slate-500 dark:text-slate-400 text-[11px] font-mono" id="persona-connecting-card" data-enclave-state="CONNECTING">
+        <span class="w-2 h-2 rounded-full bg-slate-400 animate-pulse inline-block shrink-0"></span>
+        <span>Connecting to iyou_home…</span>
+      </div>
+      {% endif %}
     </div>
 
     <!-- Universal Sign Out Footer -->
@@ -292,16 +289,54 @@
   }
   window.iyouSwitchPersonaInMobile = window.iyouSwitchPersonaInMobile || launchMobilePersonaSwitchFallback;
 
+  function _enclaveIsManagedTier() {
+    if (window.bridgeClient && typeof window.bridgeClient.isManagedTierSession === 'function') {
+      return window.bridgeClient.isManagedTierSession();
+    }
+    if (window.USER_IS_MANAGED === true || window.USER_ACCOUNT_TIER === 1) return true;
+    var wrapper = document.getElementById('persona-switcher-container');
+    var did = (wrapper && wrapper.getAttribute('data-session-did')) ||
+      (document.getElementById('persona-identity-did') ? document.getElementById('persona-identity-did').textContent.trim() : '') ||
+      window.CURRENT_SESSION_DID || window.USER_DID || '';
+    if (did.indexOf('did:web:') === 0) return true;
+    if (did.indexOf('did:key:') === 0) return false;
+    return !!(wrapper && wrapper.getAttribute('data-account-tier') === 'managed');
+  }
+
+  function _enclaveIsMobileTouchDevice() {
+    if (window.bridgeClient && typeof window.bridgeClient.isMobileTouchDevice === 'function') {
+      return window.bridgeClient.isMobileTouchDevice();
+    }
+    if (typeof navigator === 'undefined' || !navigator) return false;
+    var ua = String(navigator.userAgent || '');
+    if (/iPhone|iPad|iPod|Android/i.test(ua)) return true;
+    var platform = String(navigator.platform || '');
+    var maxTouch = typeof navigator.maxTouchPoints === 'number' ? navigator.maxTouchPoints : 0;
+    return platform === 'MacIntel' && maxTouch > 1;
+  }
+
+  function iyouRetryDesktopBridge(btnEl) {
+    if (window.bridgeClient && typeof window.bridgeClient.reconnect === 'function') {
+      return window.bridgeClient.reconnect();
+    }
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Connecting to iyou_home…';
+      setTimeout(function () {
+        btnEl.disabled = false;
+        btnEl.textContent = '[ Retry Bridge (:9001) ]';
+      }, 1500);
+    }
+  }
+  window.iyouRetryDesktopBridge = iyouRetryDesktopBridge;
+
   function markEnclaveOffline() {
     if (window.bridgeClient && typeof window.bridgeClient.markPersonaBridgeOffline === 'function') {
       window.bridgeClient.markPersonaBridgeOffline();
       return;
     }
     var pill = document.getElementById('persona-bridge-status');
-    if (pill && pill.textContent.indexOf('Managed') === -1 && pill.textContent.indexOf('Custodial') === -1) {
-      pill.textContent = 'BRIDGE OFFLINE';
-      pill.className = 'text-amber-500 font-normal';
-    }
+    var dot = document.getElementById('active-persona-dot');
     var wrapper = document.getElementById('persona-switcher-container');
     var container = document.getElementById('persona-list-container');
     if (!container) return;
@@ -310,43 +345,124 @@
     var handle = ((wrapper && wrapper.getAttribute('data-session-handle')) || '').replace(/^@/, '').trim();
     var displayName = (wrapper && wrapper.getAttribute('data-session-display-name')) || '';
     var npub = (wrapper && wrapper.getAttribute('data-session-npub')) || '';
-    var accountTier = (wrapper && wrapper.getAttribute('data-account-tier')) || 'sovereign';
     var levelNum = parseInt((wrapper && wrapper.getAttribute('data-session-level')) || '1', 10) || 1;
-    var isManaged = accountTier !== 'sovereign';
-    var tierBadge = isManaged ? 'T1' : ('L' + levelNum);
-    var badgeClass = (isManaged || levelNum > 1)
-      ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300'
-      : 'bg-violet-100 dark:bg-violet-950/80 text-violet-700 dark:text-violet-300';
     var primaryLabel = handle ? ('@' + handle) : (displayName || (did ? _enclaveTruncate(did, 18, 6) : 'Active Session'));
     var truncatedDid = did ? _enclaveTruncate(did, 18, 6) : 'No DID in session';
     var truncatedNpub = npub ? _enclaveTruncate(npub, 14, 6) : '';
 
-    container.innerHTML =
-      '<div class="px-2.5 py-2 space-y-2" id="persona-mobile-remote-session-card" data-remote-session="true">' +
-        '<div class="flex items-center justify-between gap-2">' +
-          '<span class="flex items-center gap-1.5 text-[10px] uppercase font-bold tracking-wider text-slate-500 dark:text-slate-400">' +
-            '<span class="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block"></span>' +
-            '<span>Mobile / Remote Session</span>' +
-          '</span>' +
-          '<span class="text-[10px] px-1.5 py-0.5 rounded font-bold ' + badgeClass + '">' + _enclaveEscHtml(tierBadge) + '</span>' +
-        '</div>' +
-        '<div class="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 space-y-1">' +
-          '<div class="flex items-start justify-between gap-2">' +
-            '<div class="min-w-0">' +
-              '<div id="remote-session-display-name" class="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">' + _enclaveEscHtml(primaryLabel) + '</div>' +
-              '<div id="remote-session-did" title="' + _enclaveEscHtml(did) + '" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">' + _enclaveEscHtml(truncatedDid) + '</div>' +
-              (truncatedNpub ? '<div id="remote-session-npub" title="' + _enclaveEscHtml(npub) + '" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">' + _enclaveEscHtml(truncatedNpub) + '</div>' : '') +
-            '</div>' +
-            (did ? '<button type="button" id="remote-session-copy-did-btn" onclick="copyPersonaDid()" class="shrink-0 px-2 py-1 rounded-lg text-[10px] font-mono font-semibold text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800 hover:bg-violet-100 dark:hover:bg-violet-950/60 transition">Copy DID</button>' : '') +
+    if (_enclaveIsManagedTier()) {
+      if (pill) {
+        pill.textContent = 'MANAGED ACCOUNT · TIER 1';
+        pill.className = 'text-amber-600 dark:text-amber-400 font-normal';
+        pill.setAttribute('data-bridge-mode', 'managed-cloud');
+      }
+      if (dot) {
+        dot.className = 'w-2 h-2 rounded-full bg-amber-500 inline-block';
+        dot.title = 'Managed Account · Tier 1 (did:web)';
+      }
+      container.innerHTML =
+        '<div class="px-2.5 py-2 space-y-2" id="persona-managed-cloud-card" data-enclave-state="MANAGED_CLOUD">' +
+          '<div class="flex items-center justify-between gap-2">' +
+            '<span class="flex items-center gap-1.5 text-[10px] uppercase font-bold tracking-wider text-amber-700 dark:text-amber-300">' +
+              '<span class="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block"></span>' +
+              '<span>MANAGED ACCOUNT · TIER 1</span>' +
+            '</span>' +
+            '<span class="text-[10px] px-1.5 py-0.5 rounded font-bold bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300">T1</span>' +
           '</div>' +
-        '</div>' +
-        '<button type="button" id="switch-persona-mobile-btn" onclick="window.iyouSwitchPersonaInMobile(this)" class="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-mono text-[11px] font-semibold shadow-sm transition">' +
-          '<span>Switch Persona in iyou_mobile</span>' +
-        '</button>' +
-        '<p class="text-[10px] text-slate-500 dark:text-slate-400 leading-snug text-center">' +
-          'Open inside iyou_mobile&#39;s Mesh Browser for live 1-tap persona switching, or sign actions via iyou_mobile handoff.' +
-        '</p>' +
-      '</div>';
+          '<div class="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 space-y-1">' +
+            '<div class="flex items-start justify-between gap-2">' +
+              '<div class="min-w-0">' +
+                '<div id="managed-session-display-name" class="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">' + _enclaveEscHtml(primaryLabel) + '</div>' +
+                '<div id="managed-session-did" title="' + _enclaveEscHtml(did) + '" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">' + _enclaveEscHtml(truncatedDid) + '</div>' +
+              '</div>' +
+              (did ? '<button type="button" id="managed-session-copy-did-btn" onclick="copyPersonaDid()" class="shrink-0 px-2 py-1 rounded-lg text-[10px] font-mono font-semibold text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-950/60 transition">Copy DID</button>' : '') +
+            '</div>' +
+          '</div>' +
+          '<p class="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">' +
+            'Cloud-custodied identity (did:web). Uploads and actions work automatically without a local enclave.' +
+          '</p>' +
+        '</div>';
+      return;
+    }
+
+    var tierBadge = 'L' + levelNum;
+    var badgeClass = (levelNum > 1)
+      ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300'
+      : 'bg-violet-100 dark:bg-violet-950/80 text-violet-700 dark:text-violet-300';
+
+    if (_enclaveIsMobileTouchDevice()) {
+      if (pill) {
+        pill.textContent = 'MOBILE / REMOTE SESSION';
+        pill.className = 'text-amber-500 font-normal';
+        pill.setAttribute('data-bridge-mode', 'remote-session');
+      }
+      if (dot) {
+        dot.className = 'w-2 h-2 rounded-full bg-amber-500 inline-block';
+        dot.title = 'Mobile / Remote Session';
+      }
+      container.innerHTML =
+        '<div class="px-2.5 py-2 space-y-2" id="persona-mobile-remote-session-card" data-enclave-state="MOBILE_HANDOFF" data-remote-session="true">' +
+          '<div class="flex items-center justify-between gap-2">' +
+            '<span class="flex items-center gap-1.5 text-[10px] uppercase font-bold tracking-wider text-slate-500 dark:text-slate-400">' +
+              '<span class="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block"></span>' +
+              '<span>Mobile / Remote Session</span>' +
+            '</span>' +
+            '<span class="text-[10px] px-1.5 py-0.5 rounded font-bold ' + badgeClass + '">' + _enclaveEscHtml(tierBadge) + '</span>' +
+          '</div>' +
+          '<div class="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 space-y-1">' +
+            '<div class="flex items-start justify-between gap-2">' +
+              '<div class="min-w-0">' +
+                '<div id="remote-session-display-name" class="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">' + _enclaveEscHtml(primaryLabel) + '</div>' +
+                '<div id="remote-session-did" title="' + _enclaveEscHtml(did) + '" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">' + _enclaveEscHtml(truncatedDid) + '</div>' +
+                (truncatedNpub ? '<div id="remote-session-npub" title="' + _enclaveEscHtml(npub) + '" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">' + _enclaveEscHtml(truncatedNpub) + '</div>' : '') +
+              '</div>' +
+              (did ? '<button type="button" id="remote-session-copy-did-btn" onclick="copyPersonaDid()" class="shrink-0 px-2 py-1 rounded-lg text-[10px] font-mono font-semibold text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800 hover:bg-violet-100 dark:hover:bg-violet-950/60 transition">Copy DID</button>' : '') +
+            '</div>' +
+          '</div>' +
+          '<button type="button" id="switch-persona-mobile-btn" onclick="window.iyouSwitchPersonaInMobile(this)" class="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-mono text-[11px] font-semibold shadow-sm transition">' +
+            '<span>Switch Persona in iyou_mobile</span>' +
+          '</button>' +
+          '<p class="text-[10px] text-slate-500 dark:text-slate-400 leading-snug text-center">' +
+            'Open inside iyou_mobile&#39;s Mesh Browser for live 1-tap persona switching, or sign actions via iyou_mobile handoff.' +
+          '</p>' +
+        '</div>';
+    } else {
+      if (pill) {
+        pill.textContent = 'ENCLAVE NOT DETECTED';
+        pill.className = 'text-slate-500 dark:text-slate-400 font-normal';
+        pill.setAttribute('data-bridge-mode', 'desktop-offline');
+      }
+      if (dot) {
+        dot.className = 'w-2 h-2 rounded-full bg-amber-400 dark:bg-amber-500/80 inline-block';
+        dot.title = 'iyou_home standby — click to retry :9001';
+      }
+      container.innerHTML =
+        '<div class="px-2.5 py-2 space-y-2" id="persona-desktop-offline-card" data-enclave-state="DESKTOP_OFFLINE">' +
+          '<div class="flex items-center justify-between gap-2">' +
+            '<span class="flex items-center gap-1.5 text-[10px] uppercase font-bold tracking-wider text-slate-500 dark:text-slate-400">' +
+              '<span class="w-1.5 h-1.5 rounded-full bg-amber-400 inline-block"></span>' +
+              '<span>IYOU_HOME STANDBY · ENCLAVE NOT DETECTED</span>' +
+            '</span>' +
+            '<span class="text-[10px] px-1.5 py-0.5 rounded font-bold ' + badgeClass + '">' + _enclaveEscHtml(tierBadge) + '</span>' +
+          '</div>' +
+          '<div class="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 space-y-1">' +
+            '<div class="flex items-start justify-between gap-2">' +
+              '<div class="min-w-0">' +
+                '<div id="desktop-offline-display-name" class="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">' + _enclaveEscHtml(primaryLabel) + '</div>' +
+                '<div id="desktop-offline-did" title="' + _enclaveEscHtml(did) + '" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">' + _enclaveEscHtml(truncatedDid) + '</div>' +
+                (truncatedNpub ? '<div id="desktop-offline-npub" title="' + _enclaveEscHtml(npub) + '" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">' + _enclaveEscHtml(truncatedNpub) + '</div>' : '') +
+              '</div>' +
+              (did ? '<button type="button" id="desktop-offline-copy-did-btn" onclick="copyPersonaDid()" class="shrink-0 px-2 py-1 rounded-lg text-[10px] font-mono font-semibold text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition">Copy DID</button>' : '') +
+            '</div>' +
+          '</div>' +
+          '<button type="button" id="retry-desktop-bridge-btn" onclick="window.bridgeClient && window.bridgeClient.reconnect ? window.bridgeClient.reconnect() : window.iyouRetryDesktopBridge(this)" class="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-mono text-[11px] font-semibold transition">' +
+            '<span>[ Retry Bridge (:9001) ]</span>' +
+          '</button>' +
+          '<p class="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">' +
+            'Start iyou_home for live persona switching &amp; hardware signing. Uploads still work via authenticated session fallback.' +
+          '</p>' +
+        '</div>';
+    }
 
     if (did && typeof fetch === 'function' && !window.__omniRemoteDeckFetchedDid) {
       window.__omniRemoteDeckFetchedDid = did;
@@ -358,7 +474,7 @@
           if (!data || typeof data !== 'object') return;
           var nextHandle = data.handle ? String(data.handle).replace(/^@/, '').trim() : '';
           var nextName = data.display_name ? String(data.display_name).trim() : '';
-          var nameEl = document.getElementById('remote-session-display-name');
+          var nameEl = document.getElementById('remote-session-display-name') || document.getElementById('desktop-offline-display-name');
           if (nameEl && (nextHandle || nextName)) {
             nameEl.textContent = nextHandle ? ('@' + nextHandle) : nextName;
           }

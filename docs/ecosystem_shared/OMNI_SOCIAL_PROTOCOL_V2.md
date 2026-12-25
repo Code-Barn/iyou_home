@@ -109,6 +109,7 @@ Layer 2 sovereignty extends to hardware-bound key material:
   - Mutating requests (`PUT /upload`, `DELETE /<sha256>`) MUST send `Authorization: Nostr <base64url(event)>` carrying a signed `kind:24242` Nostr event.
   - Required tags: `["t", "upload" | "delete" | "list" | "get"]`, `["x", "<sha256_hex>"]` (blob SHA-256), `["expiration", "<unix_ts>"]`, and optional `["server", "cdn.iyou.me"]`.
   - Browser upload clients MUST send an explicit `Content-Length` (or `Blob`/`ArrayBuffer` body whose length is emitted by the runtime), set `Content-Type` to the exact MIME type, and use `credentials: 'omit'` on cross-origin requests so CORS preflight headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Headers: Authorization, Content-Type, *`, `Access-Control-Allow-Private-Network: true`) succeed without wildcard-credential rejection.
+- **Universal 3-Step Upload Resolution Chain (`OMNI-MEDIA-PERSISTENCE-V1`):** All media-producing satellites (`iyou_snap`, `iyou_file`, `iyou_chat`, `iyou_draw`, `iyou_wun`, `iyou_blog`) MUST follow `docs/specs/UNIVERSAL_MEDIA_PERSISTENCE_SPEC.md`: (1) `window.bridgeClient.signEvent()` when connected (+ non-blocking desktop `:9002` mirror), (2) NIP-07 `window.nostr.signEvent()`, (3) authenticated zero-custody `POST /api/v1/blossom/authorize/` token fallback followed by direct browser `PUT` to `https://cdn.iyou.me/upload` (zero binary bytes ever touch Django), with asynchronous `iyou_home` `:9002` self-healing on desktop.
 
 ### 3.3 Metadata (NIP-94)
 

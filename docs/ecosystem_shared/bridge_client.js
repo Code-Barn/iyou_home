@@ -346,7 +346,95 @@
         this._lastSwitchedProfileId = null;    // frame deduplication cache
         this._remoteDeckCache = new Map();     // in-memory cache for mobile/remote by-did lookups
         this._remoteDeckInFlight = new Map();  // single-flight dedupe for remote by-did lookups
+        this._visibilityReconnectBound = false;
+        this._lastWakeReconnectAt = 0;
+        this._bindVisibilityReconnect();
     }
+
+    // ---------- Environment, Tier & 5-State Connection Helpers ----------
+
+    TauriBridgeClient.prototype.isManagedTierSession = function () {
+        if (typeof window !== "undefined") {
+            if (window.USER_IS_MANAGED === true || window.USER_ACCOUNT_TIER === 1) {
+                return true;
+            }
+            if (typeof window.USER_ACCOUNT_TIER === "string" &&
+                window.USER_ACCOUNT_TIER.trim().toLowerCase() === "managed") {
+                return true;
+            }
+        }
+        var wrapper = (typeof document !== "undefined" && document && typeof document.getElementById === "function")
+            ? document.getElementById("persona-switcher-container")
+            : null;
+        var did = "";
+        if (wrapper && typeof wrapper.getAttribute === "function") {
+            did = String(wrapper.getAttribute("data-session-did") || "").trim();
+        }
+        if (!did && typeof document !== "undefined" && document && typeof document.getElementById === "function") {
+            var didEl = document.getElementById("persona-identity-did");
+            if (didEl && didEl.textContent) did = String(didEl.textContent).trim();
+        }
+        if (!did && typeof window !== "undefined") {
+            did = String((window.activeProfile && window.activeProfile.did) || window.CURRENT_SESSION_DID || window.USER_DID || "").trim();
+        }
+        if (did.indexOf("did:web:") === 0) return true;
+        if (did.indexOf("did:key:") === 0) return false;
+        if (wrapper && typeof wrapper.getAttribute === "function") {
+            var tierAttr = String(wrapper.getAttribute("data-account-tier") || "").trim().toLowerCase();
+            if (tierAttr === "managed") return true;
+        }
+        return false;
+    };
+
+    TauriBridgeClient.prototype.isMobileTouchDevice = function () {
+        if (typeof navigator === "undefined" || !navigator) return false;
+        var ua = String(navigator.userAgent || "");
+        if (/iPhone|iPad|iPod|Android/i.test(ua)) return true;
+        var platform = String(navigator.platform || "");
+        var maxTouch = typeof navigator.maxTouchPoints === "number" ? navigator.maxTouchPoints : 0;
+        if (platform === "MacIntel" && maxTouch > 1) return true;
+        return false;
+    };
+
+    TauriBridgeClient.prototype.getConnectionState = function () {
+        if (this.isManagedTierSession()) return "MANAGED_CLOUD";
+        if (this.isNativeBridgeAvailable()) return "NATIVE_MOBILE_BRIDGE";
+        if (this.socket && typeof WebSocket !== "undefined" && this.socket.readyState === WebSocket.OPEN) {
+            return "DESKTOP_BRIDGE";
+        }
+        if (this.connectionLock === "CONNECTING" ||
+            (this.socket && typeof WebSocket !== "undefined" && this.socket.readyState === WebSocket.CONNECTING)) {
+            return "CONNECTING";
+        }
+        if (this.isMobileTouchDevice()) return "MOBILE_HANDOFF";
+        return "DESKTOP_OFFLINE";
+    };
+
+    TauriBridgeClient.prototype._bindVisibilityReconnect = function () {
+        if (this._visibilityReconnectBound) return;
+        this._visibilityReconnectBound = true;
+        var self = this;
+        var onWake = function () {
+            if (self.isManagedTierSession() || self.isNativeBridgeAvailable() || self.isMobileTouchDevice()) {
+                return;
+            }
+            if (self.isBridgeConnected() || self.connectionLock === "CONNECTING") {
+                return;
+            }
+            var now = Date.now();
+            if (now - self._lastWakeReconnectAt < 1500) return;
+            self._lastWakeReconnectAt = now;
+            self.reconnect({ silent: true });
+        };
+        if (typeof document !== "undefined" && document && typeof document.addEventListener === "function") {
+            document.addEventListener("visibilitychange", function () {
+                if (document.visibilityState === "visible") onWake();
+            });
+        }
+        if (typeof window !== "undefined" && window && typeof window.addEventListener === "function") {
+            window.addEventListener("focus", onWake);
+        }
+    };
 
     // ---------- Native Mobile Bridge Adapter (iyou_mobile WebView) ----------
 
@@ -364,14 +452,69 @@
     };
 
     TauriBridgeClient.prototype.isBridgeConnected = function () {
-        if (this.isNativeBridgeAvailable()) return true;
-        return !!(this.socket && typeof WebSocket !== "undefined" && this.socket.readyState === WebSocket.OPEN);
+        var state = this.getConnectionState();
+        return state === "NATIVE_MOBILE_BRIDGE" || state === "DESKTOP_BRIDGE";
+    };
+
+    TauriBridgeClient.prototype._updateHeaderPersonaDot = function (state) {
+        var dotEl = (typeof document !== "undefined" && document && typeof document.getElementById === "function")
+            ? document.getElementById("active-persona-dot")
+            : null;
+        if (!dotEl) return;
+        if (state === "MANAGED_CLOUD" || state === "managed") {
+            dotEl.className = "w-2 h-2 rounded-full bg-amber-500 inline-block";
+            dotEl.title = "Managed Account · Tier 1 (did:web)";
+            return;
+        }
+        if (state === "CONNECTING" || state === "connecting") {
+            dotEl.className = "w-2 h-2 rounded-full bg-slate-400 animate-pulse inline-block";
+            dotEl.title = "Connecting to iyou_home…";
+            return;
+        }
+        if (state === "DESKTOP_BRIDGE" || state === "NATIVE_MOBILE_BRIDGE" || state === "websocket" || state === "native") {
+            dotEl.className = "w-2 h-2 rounded-full bg-emerald-500 animate-pulse inline-block";
+            dotEl.title = state === "NATIVE_MOBILE_BRIDGE" || state === "native"
+                ? "Bridge Connected (iyou_mobile Enclave)"
+                : "Bridge Connected (iyou_home :9001)";
+            return;
+        }
+        if (state === "MOBILE_HANDOFF" || state === "mobile_handoff") {
+            dotEl.className = "w-2 h-2 rounded-full bg-amber-500 inline-block";
+            dotEl.title = "Mobile / Remote Session";
+            return;
+        }
+        if (state === "DESKTOP_OFFLINE" || state === "desktop_offline" || state === "offline") {
+            dotEl.className = "w-2 h-2 rounded-full bg-amber-400 dark:bg-amber-500/80 inline-block";
+            dotEl.title = "iyou_home standby — open menu to retry :9001";
+        }
     };
 
     TauriBridgeClient.prototype._setBridgeStatusPill = function (mode) {
-        var pill = document.getElementById("persona-bridge-status");
+        var normalized = mode || this.getConnectionState();
+        this._updateHeaderPersonaDot(normalized);
+        var pill = (typeof document !== "undefined" && document && typeof document.getElementById === "function")
+            ? document.getElementById("persona-bridge-status")
+            : null;
         if (!pill) return;
-        if (mode === "native") {
+        if (normalized === "MANAGED_CLOUD" || normalized === "managed") {
+            pill.textContent = "MANAGED ACCOUNT · TIER 1";
+            pill.className = "text-amber-600 dark:text-amber-400 font-normal";
+            if (typeof pill.setAttribute === "function") {
+                pill.setAttribute("data-bridge-mode", "managed-cloud");
+                pill.setAttribute("title", "Cloud-custodied identity (did:web)");
+            }
+            return;
+        }
+        if (normalized === "CONNECTING" || normalized === "connecting") {
+            pill.textContent = "Connecting to iyou_home…";
+            pill.className = "text-slate-400 font-normal";
+            if (typeof pill.setAttribute === "function") {
+                pill.setAttribute("data-bridge-mode", "connecting");
+                pill.setAttribute("title", "Connecting to iyou_home (:9001)");
+            }
+            return;
+        }
+        if (normalized === "NATIVE_MOBILE_BRIDGE" || normalized === "native") {
             pill.textContent = "BRIDGE ONLINE · MOBILE ENCLAVE";
             pill.className = "text-emerald-500 font-normal";
             if (typeof pill.setAttribute === "function") {
@@ -380,7 +523,7 @@
             }
             return;
         }
-        if (mode === "websocket") {
+        if (normalized === "DESKTOP_BRIDGE" || normalized === "websocket") {
             pill.textContent = "Bridge Connected";
             pill.className = "text-emerald-500 font-normal";
             if (typeof pill.setAttribute === "function") {
@@ -388,19 +531,33 @@
             }
             return;
         }
-        if (mode === "locked") {
+        if (normalized === "locked") {
             pill.textContent = "Enclave Locked";
             pill.className = "text-amber-500 font-normal";
             return;
         }
-        if (mode === "offline") {
-            var currentText = String(pill.textContent || "");
-            if (currentText.indexOf("Managed") === -1 && currentText.indexOf("Custodial") === -1) {
-                pill.textContent = "BRIDGE OFFLINE";
-                pill.className = "text-amber-500 font-normal";
-                if (typeof pill.setAttribute === "function") {
-                    pill.setAttribute("data-bridge-mode", "remote-session");
-                }
+        if (normalized === "MOBILE_HANDOFF" || normalized === "mobile_handoff") {
+            pill.textContent = "MOBILE / REMOTE SESSION";
+            pill.className = "text-amber-500 font-normal";
+            if (typeof pill.setAttribute === "function") {
+                pill.setAttribute("data-bridge-mode", "remote-session");
+            }
+            return;
+        }
+        if (normalized === "DESKTOP_OFFLINE" || normalized === "desktop_offline" || normalized === "offline") {
+            if (this.isManagedTierSession()) {
+                this._setBridgeStatusPill("MANAGED_CLOUD");
+                return;
+            }
+            if (this.isMobileTouchDevice()) {
+                this._setBridgeStatusPill("MOBILE_HANDOFF");
+                return;
+            }
+            pill.textContent = "ENCLAVE NOT DETECTED";
+            pill.className = "text-slate-500 dark:text-slate-400 font-normal";
+            if (typeof pill.setAttribute === "function") {
+                pill.setAttribute("data-bridge-mode", "desktop-offline");
+                pill.setAttribute("title", "iyou_home standby (:9001)");
             }
         }
     };
@@ -859,6 +1016,13 @@
             return;
         }
 
+        if (this.isManagedTierSession()) {
+            this.renderManagedCloudCard();
+            this._setBridgeStatusPill("MANAGED_CLOUD");
+            this._rejectOpenWaiters(new Error("Managed Tier 1 session does not use local enclave bridge"));
+            return;
+        }
+
         if (this.connectionLock === "CONNECTING" || this.connectionLock === "OPEN") return;
         if (this.socket && this.socket.readyState <= 1) return;
 
@@ -870,6 +1034,7 @@
         }
 
         this.connectionLock = "CONNECTING";
+        this._setBridgeStatusPill("CONNECTING");
         try {
             var socket = new WebSocket(bridgeUrl);
             var connected = false;
@@ -878,6 +1043,7 @@
                     self.connectionLock = "IDLE";
                     try { socket.close(); } catch (x) { /* ignore */ }
                     self._rejectOpenWaiters(new Error("Bridge WebSocket connection timed out"));
+                    self.markPersonaBridgeOffline();
                     if (self.isProcessing) self.showFallbackModal();
                 }
             }, CONNECTION_TIMEOUT);
@@ -890,7 +1056,7 @@
                 self.socket = socket;
                 window.activeFeedSocket = socket;
                 self._resolveOpenWaiters(socket);
-                self._setBridgeStatusPill("websocket");
+                self._setBridgeStatusPill("DESKTOP_BRIDGE");
                 if (typeof window.updateMobileBridgeHealth === "function") {
                     window.updateMobileBridgeHealth(true);
                 }
@@ -907,6 +1073,7 @@
                     self.connectionLock = "IDLE";
                     self._rejectOpenWaiters(new Error("Bridge WebSocket connection error"));
                     if (self._personaQueryActive) self.markPersonaBridgeOffline();
+                    else self._setBridgeStatusPill(self.getConnectionState());
                     if (self.isProcessing) self.showFallbackModal();
                 }
             };
@@ -918,11 +1085,7 @@
                 if (!connected) {
                     self._rejectOpenWaiters(new Error("Bridge WebSocket closed before opening"));
                 }
-                var bridgeStatusEl = document.getElementById("persona-bridge-status");
-                if (bridgeStatusEl) {
-                    bridgeStatusEl.textContent = "Bridge Offline";
-                    bridgeStatusEl.className = "text-slate-400 font-normal";
-                }
+                self._setBridgeStatusPill(self.getConnectionState());
                 if (typeof window.updateMobileBridgeHealth === "function") {
                     window.updateMobileBridgeHealth(false);
                 }
@@ -931,9 +1094,55 @@
         } catch (err) {
             this.connectionLock = "IDLE";
             this._rejectOpenWaiters(err);
-            if (this._personaQueryActive) this.markPersonaBridgeOffline();
+            if (this._personaQueryActive) self.markPersonaBridgeOffline();
+            else this._setBridgeStatusPill(this.getConnectionState());
             if (this.isProcessing) this.showFallbackModal();
         }
+    };
+
+    /**
+     * Manual or focus-triggered 1-click reconnect to the local desktop enclave (:9001).
+     * Never probes :9001 for Managed Tier 1 sessions or mobile touch browsers.
+     */
+    TauriBridgeClient.prototype.reconnect = function (options) {
+        options = options || {};
+        if (this.isManagedTierSession()) {
+            this.renderManagedCloudCard();
+            this._setBridgeStatusPill("MANAGED_CLOUD");
+            return Promise.resolve(null);
+        }
+        if (this.isNativeBridgeAvailable()) {
+            this.connect();
+            return Promise.resolve(this._ensureNativeAdapterSocket());
+        }
+        if (this.isMobileTouchDevice()) {
+            this.markPersonaBridgeOffline();
+            return Promise.resolve(null);
+        }
+
+        if (this.socket && typeof WebSocket !== "undefined" && this.socket.readyState === WebSocket.OPEN) {
+            this._setBridgeStatusPill("DESKTOP_BRIDGE");
+            return Promise.resolve(this.socket);
+        }
+
+        if (this.socket && typeof this.socket.close === "function") {
+            try { this.socket.close(); } catch (e) { /* ignore */ }
+        }
+        this.socket = null;
+        this.connectionLock = "IDLE";
+        this._personaQueryActive = !options.silent;
+        this.renderConnectingCard();
+        this._setBridgeStatusPill("CONNECTING");
+
+        var self = this;
+        return this._whenSocketOpen(SOCKET_OPEN_TIMEOUT)
+            .then(function (sock) {
+                return sock;
+            })
+            .catch(function () {
+                self.markPersonaBridgeOffline();
+                return null;
+            });
     };
 
     TauriBridgeClient.prototype.hydrateCachedPersona = function () {
@@ -1082,25 +1291,38 @@
 
     /**
      * Query the active enclave (iyou_mobile native bridge or iyou_home :9001)
-     * for the active persona list with a bounded timeout. Arms a 2500ms timer;
-     * if no enclave answers, the dropdown renders the actionable Mobile / Remote
-     * Session card.
+     * for the active persona list with a bounded timeout.
+     * - MANAGED_CLOUD: renders Tier 1 cloud-custodied card immediately (no :9001 probe).
+     * - MOBILE_HANDOFF: renders mobile handoff card immediately on real mobile browsers.
+     * - CONNECTING / DESKTOP_BRIDGE / NATIVE_MOBILE_BRIDGE: queries live personas and
+     *   degrades cleanly to DESKTOP_OFFLINE after timeout if :9001 does not answer.
      */
     TauriBridgeClient.prototype.queryVaultPersonas = function () {
         var self = this;
+
+        if (this.isManagedTierSession()) {
+            this._personaQueryActive = false;
+            this.renderManagedCloudCard();
+            this._setBridgeStatusPill("MANAGED_CLOUD");
+            return;
+        }
+
+        if (!this.isNativeBridgeAvailable() && this.isMobileTouchDevice()) {
+            this._personaQueryActive = false;
+            this.markPersonaBridgeOffline();
+            return;
+        }
+
         if (this._personaQueryActive) return;
         this._personaQueryActive = true;
 
-        var container = document.getElementById("persona-list-container");
-        if (container) {
-            container.innerHTML = '<div class="px-2 py-2 text-slate-400 text-center text-[11px] animate-pulse">Querying local vault personas...</div>';
-        }
+        this.renderConnectingCard();
 
         if (this.isNativeBridgeAvailable()) {
             if (this.connectionLock !== "OPEN") {
                 this.connect();
             }
-            this._setBridgeStatusPill("native");
+            this._setBridgeStatusPill("NATIVE_MOBILE_BRIDGE");
             this._sendNativeRequest({ type: "list_profiles" })
                 .then(function (res) {
                     if (self._personaQueryActive) {
@@ -1116,9 +1338,11 @@
         } else {
             var socket = this.socket;
             if (socket && typeof WebSocket !== "undefined" && socket.readyState === WebSocket.OPEN) {
+                this._setBridgeStatusPill("DESKTOP_BRIDGE");
                 socket.send(JSON.stringify({ type: "list_profiles" }));
                 socket.send(JSON.stringify({ type: "LIST_PERSONAS" }));
             } else {
+                this._setBridgeStatusPill("CONNECTING");
                 this.connect();
             }
         }
@@ -1259,6 +1483,114 @@
         return promise;
     };
 
+    TauriBridgeClient.prototype.renderConnectingCard = function () {
+        var container = document.getElementById("persona-list-container");
+        if (!container) return;
+        container.innerHTML =
+            '<div class="px-3 py-2.5 flex items-center justify-center gap-2 text-slate-500 dark:text-slate-400 text-[11px] font-mono" id="persona-connecting-card" data-enclave-state="CONNECTING">' +
+              '<span class="w-2 h-2 rounded-full bg-slate-400 animate-pulse inline-block shrink-0"></span>' +
+              '<span>Connecting to iyou_home…</span>' +
+            '</div>';
+    };
+
+    TauriBridgeClient.prototype.renderManagedCloudCard = function (identity) {
+        var container = document.getElementById("persona-list-container");
+        if (!container) return;
+
+        var info = identity || this._readSessionIdentityFromDOM();
+        var primaryLabel = info.handle
+            ? ("@" + String(info.handle).replace(/^@/, ""))
+            : (info.displayName || (info.did ? truncateIdentityValue(info.did, 18, 6) : "Managed Account"));
+        var truncatedDid = info.did ? truncateIdentityValue(info.did, 18, 6) : "did:web session";
+        var copyBtnHtml = info.did
+            ? '<button type="button" id="managed-session-copy-did-btn" ' +
+              'data-copy-did="' + escapeAttr(info.did) + '" ' +
+              'onclick="window.copyRemoteSessionDid ? window.copyRemoteSessionDid(this) : (window.copyPersonaDid && window.copyPersonaDid())" ' +
+              'class="shrink-0 px-2 py-1 rounded-lg text-[10px] font-mono font-semibold text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-950/60 transition">' +
+              'Copy DID</button>'
+            : "";
+
+        container.innerHTML =
+            '<div class="px-2.5 py-2 space-y-2" id="persona-managed-cloud-card" data-enclave-state="MANAGED_CLOUD">' +
+              '<div class="flex items-center justify-between gap-2">' +
+                '<span class="flex items-center gap-1.5 text-[10px] uppercase font-bold tracking-wider text-amber-700 dark:text-amber-300">' +
+                  '<span class="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block"></span>' +
+                  '<span>MANAGED ACCOUNT · TIER 1</span>' +
+                '</span>' +
+                '<span class="text-[10px] px-1.5 py-0.5 rounded font-bold bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300">T1</span>' +
+              '</div>' +
+              '<div class="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 space-y-1">' +
+                '<div class="flex items-start justify-between gap-2">' +
+                  '<div class="min-w-0">' +
+                    '<div id="managed-session-display-name" class="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">' + escapeHtml(primaryLabel) + '</div>' +
+                    '<div id="managed-session-did" title="' + escapeAttr(info.did) + '" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">' + escapeHtml(truncatedDid) + '</div>' +
+                  '</div>' +
+                  copyBtnHtml +
+                '</div>' +
+              '</div>' +
+              '<p class="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">' +
+                'Cloud-custodied identity (did:web). Uploads and actions work automatically without a local enclave.' +
+              '</p>' +
+            '</div>';
+    };
+
+    TauriBridgeClient.prototype.renderDesktopOfflineCard = function (identity) {
+        var container = document.getElementById("persona-list-container");
+        if (!container) return;
+
+        var info = identity || this._readSessionIdentityFromDOM();
+        var primaryLabel = info.handle
+            ? ("@" + String(info.handle).replace(/^@/, ""))
+            : (info.displayName || (info.did ? truncateIdentityValue(info.did, 18, 6) : "Active Session"));
+        var truncatedDid = info.did ? truncateIdentityValue(info.did, 18, 6) : "No DID in session";
+        var truncatedNpub = info.npub ? truncateIdentityValue(info.npub, 14, 6) : "";
+        var tierBadge = "L" + (info.level || 1);
+        var badgeClass = (info.level && info.level > 1)
+            ? "bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300"
+            : "bg-violet-100 dark:bg-violet-950/80 text-violet-700 dark:text-violet-300";
+
+        var npubRowHtml = truncatedNpub
+            ? '<div id="desktop-offline-npub" title="' + escapeAttr(info.npub) + '" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">' + escapeHtml(truncatedNpub) + '</div>'
+            : '<div id="desktop-offline-npub" class="hidden text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate"></div>';
+
+        var copyBtnHtml = info.did
+            ? '<button type="button" id="desktop-offline-copy-did-btn" ' +
+              'data-copy-did="' + escapeAttr(info.did) + '" ' +
+              'onclick="window.copyRemoteSessionDid ? window.copyRemoteSessionDid(this) : (window.copyPersonaDid && window.copyPersonaDid())" ' +
+              'class="shrink-0 px-2 py-1 rounded-lg text-[10px] font-mono font-semibold text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 transition">' +
+              'Copy DID</button>'
+            : "";
+
+        container.innerHTML =
+            '<div class="px-2.5 py-2 space-y-2" id="persona-desktop-offline-card" data-enclave-state="DESKTOP_OFFLINE">' +
+              '<div class="flex items-center justify-between gap-2">' +
+                '<span class="flex items-center gap-1.5 text-[10px] uppercase font-bold tracking-wider text-slate-500 dark:text-slate-400">' +
+                  '<span class="w-1.5 h-1.5 rounded-full bg-amber-400 inline-block"></span>' +
+                  '<span>IYOU_HOME STANDBY · ENCLAVE NOT DETECTED</span>' +
+                '</span>' +
+                '<span class="text-[10px] px-1.5 py-0.5 rounded font-bold ' + badgeClass + '">' + escapeHtml(tierBadge) + '</span>' +
+              '</div>' +
+              '<div class="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 space-y-1">' +
+                '<div class="flex items-start justify-between gap-2">' +
+                  '<div class="min-w-0">' +
+                    '<div id="desktop-offline-display-name" class="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate">' + escapeHtml(primaryLabel) + '</div>' +
+                    '<div id="desktop-offline-did" title="' + escapeAttr(info.did) + '" class="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">' + escapeHtml(truncatedDid) + '</div>' +
+                    npubRowHtml +
+                  '</div>' +
+                  copyBtnHtml +
+                '</div>' +
+              '</div>' +
+              '<button type="button" id="retry-desktop-bridge-btn" ' +
+                'onclick="window.bridgeClient && window.bridgeClient.reconnect ? window.bridgeClient.reconnect() : (window.iyouRetryDesktopBridge && window.iyouRetryDesktopBridge(this))" ' +
+                'class="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-mono text-[11px] font-semibold transition">' +
+                '<span>[ Retry Bridge (:9001) ]</span>' +
+              '</button>' +
+              '<p class="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">' +
+                'Start iyou_home for live persona switching &amp; hardware signing. Uploads still work via authenticated session fallback.' +
+              '</p>' +
+            '</div>';
+    };
+
     TauriBridgeClient.prototype.renderRemoteSessionCard = function (identity) {
         var container = document.getElementById("persona-list-container");
         if (!container) return;
@@ -1288,7 +1620,7 @@
             : "";
 
         container.innerHTML =
-            '<div class="px-2.5 py-2 space-y-2" id="persona-mobile-remote-session-card" data-remote-session="true">' +
+            '<div class="px-2.5 py-2 space-y-2" id="persona-mobile-remote-session-card" data-enclave-state="MOBILE_HANDOFF" data-remote-session="true">' +
               '<div class="flex items-center justify-between gap-2">' +
                 '<span class="flex items-center gap-1.5 text-[10px] uppercase font-bold tracking-wider text-slate-500 dark:text-slate-400">' +
                   '<span class="w-1.5 h-1.5 rounded-full bg-amber-500 inline-block"></span>' +
@@ -1393,14 +1725,15 @@
     };
 
     /**
-     * Degrade the persona switcher to an actionable Mobile / Remote Session
-     * card when :9001 is unreachable and no native mobile bridge is injected.
-     * Preserves active identity info, Copy DID, and iyou_mobile handoff.
+     * Degrade the persona switcher cleanly based on the 5-state environment machine:
+     * - MANAGED_CLOUD: Tier 1 cloud-custodied card (no BRIDGE OFFLINE, no iyou_mobile CTA)
+     * - MOBILE_HANDOFF (real mobile/tablet only): Mobile / Remote Session card + iyou_mobile handoff
+     * - DESKTOP_OFFLINE (desktop sovereign only): IYOU_HOME STANDBY + [ Retry Bridge (:9001) ]
      * Idempotent — safe to call repeatedly.
      */
     TauriBridgeClient.prototype.markPersonaBridgeOffline = function () {
         if (this.isNativeBridgeAvailable()) {
-            this._setBridgeStatusPill("native");
+            this._setBridgeStatusPill("NATIVE_MOBILE_BRIDGE");
             return;
         }
         this._personaQueryActive = false;
@@ -1411,8 +1744,20 @@
 
         var self = this;
         var identity = this._readSessionIdentityFromDOM();
-        this.renderRemoteSessionCard(identity);
-        this._setBridgeStatusPill("offline");
+        if (this.isManagedTierSession()) {
+            this.renderManagedCloudCard(identity);
+            this._setBridgeStatusPill("MANAGED_CLOUD");
+            return;
+        }
+
+        var isMobile = this.isMobileTouchDevice();
+        if (isMobile) {
+            this.renderRemoteSessionCard(identity);
+            this._setBridgeStatusPill("MOBILE_HANDOFF");
+        } else {
+            this.renderDesktopOfflineCard(identity);
+            this._setBridgeStatusPill("DESKTOP_OFFLINE");
+        }
 
         if (typeof window !== "undefined" && typeof window.updateMobileBridgeHealth === "function") {
             window.updateMobileBridgeHealth(false);
@@ -1428,9 +1773,10 @@
                         displayName: enriched.displayName || identity.displayName,
                         npub: enriched.npub || identity.npub
                     });
-                    var cardEl = document.getElementById("persona-mobile-remote-session-card");
-                    if (cardEl) {
+                    if (isMobile && document.getElementById("persona-mobile-remote-session-card")) {
                         self.renderRemoteSessionCard(merged);
+                    } else if (!isMobile && document.getElementById("persona-desktop-offline-card")) {
+                        self.renderDesktopOfflineCard(merged);
                     }
                     if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
                         window.dispatchEvent(new CustomEvent("meshProfileSync", {
@@ -2606,14 +2952,18 @@
     window.bridgeClient = new TauriBridgeClient();
     window.tauriBridge = window.bridgeClient;
     window.bridgeClient.hydrateCachedPersona();
-    if (window.bridgeClient.isNativeBridgeAvailable()) {
+    if (window.bridgeClient.isManagedTierSession()) {
+        window.bridgeClient._setBridgeStatusPill("MANAGED_CLOUD");
+    } else if (window.bridgeClient.isNativeBridgeAvailable()) {
         window.bridgeClient.connect();
     }
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', function () {
             if (window.bridgeClient) {
                 window.bridgeClient.hydrateCachedPersona();
-                if (window.bridgeClient.isNativeBridgeAvailable()) {
+                if (window.bridgeClient.isManagedTierSession()) {
+                    window.bridgeClient._setBridgeStatusPill("MANAGED_CLOUD");
+                } else if (window.bridgeClient.isNativeBridgeAvailable()) {
                     window.bridgeClient.connect();
                 }
             }
