@@ -184,7 +184,7 @@ sequenceDiagram
     Show->>Clar: GET /api/v1/creators/by-handle/@handle/manifest.json
     Clar-->>Show: 200 OK (CreatorPlatformLink Manifest)
     
-    Show->>Blossom: HEAD /download/{bud01_hash} (Check Mirror Availability)
+    Show->>Blossom: HEAD /{bud01_hash} (Check Mirror Availability)
     alt Blossom Mirror Responsive
         Show->>Viewer: Initialize Plyr.js with Native Blossom Stream
     else Mirror Unresponsive
@@ -222,7 +222,7 @@ sequenceDiagram
       "stream_type": "video",
       "is_primary": true,
       "is_verified": true,
-      "url": "https://blossom.iyou.me/download/b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+      "url": "https://cdn.iyou.me/b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
       "handle_display": "blossom://b94d27...cde9",
       "metadata": {
         "mime_type": "video/mp4",
@@ -291,7 +291,7 @@ sequenceDiagram
   "pubkey": "3bf0c63fcb93463407af97b5e0903dcc3cedb50a4d429cb7381d30528f374f3c",
   "created_at": 1774185600,
   "tags": [
-    ["url", "https://blossom.iyou.me/download/b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"],
+    ["url", "https://cdn.iyou.me/b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"],
     ["m", "video/mp4"],
     ["x", "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"],
     ["ox", "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"],
@@ -472,7 +472,7 @@ def resolve_playback_source(record, blossom_probe_success: bool) -> dict:
 Given a Kind `1063` event:
 - **Input:**
   - `tag 'x'`: `b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9`
-  - `tag 'url'`: `https://blossom.iyou.me/download/b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9`
+  - `tag 'url'`: `https://cdn.iyou.me/b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9`
 - **Assertion:** The SHA-256 hash of the downloaded payload matches `tag 'x'` exactly. If the hash mismatches, the payload **MUST** be immediately discarded with `BLOSSOM_INTEGRITY_MISMATCH`.
 
 ### 6.4 Test Vector 4: `dep.bracket` Discovery Ring-Fencing

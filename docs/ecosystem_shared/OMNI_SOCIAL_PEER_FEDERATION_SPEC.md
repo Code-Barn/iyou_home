@@ -208,12 +208,16 @@ $$\text{id} = \text{SHA-256}(\text{json.dumps}([0, \text{pubkey}, \text{created\
 ├─────────┼──────────────────────────────────┼────────────────────────────────────────────────────────┤
 │ 0       │ Profile Metadata (NIP-05)        │ Display name, bio, Blossom avatar, NIP-05 identifier   │
 │ 1       │ Short Text Note                  │ Public microblogging, broadcast updates                │
+│ 20      │ Photo Snap (NIP-68)              │ Picture-first captures & 24h ephemeral stories (NIP-40)│
+│ 22      │ Vertical Short Video (NIP-71)    │ Short-form vertical video clips & stories (NIP-40)     │
 │ 1063    │ Blossom Media Metadata (NIP-94)  │ Content-addressed binary attachment declaration        │
 │ 1111    │ Threaded Contextual Comment      │ Hierarchical comment tree scoped to any ecosystem entity│
 │ 1112    │ Verifiable Governance Envelope   │ Poly V2 cryptographically signed governance vote       │
-│ 10002   │ Relay List Metadata (NIP-65)     │ User's preferred read/write gossip relay topology      │
-│ 30023   │ Long-Form Markdown (NIP-23)      │ Articles, documentation, and poll proposals            │
 │ 9112    │ Trust Attestation                │ Web-of-Trust graph declarations (Crisis / Safe mesh)   │
+│ 10002   │ Relay List Metadata (NIP-65)     │ User's preferred read/write gossip relay topology      │
+│ 24242   │ Blossom Auth Event (BUD-11)      │ Signed Authorization header for BUD-02 blob mutations  │
+│ 30023   │ Long-Form Markdown (NIP-23)      │ Articles, documentation, and poll proposals            │
+│ 30315   │ Ambient User Status (NIP-38)     │ Ephemeral status pill & live presence (NIP-40 expiry)  │
 └─────────┴──────────────────────────────────┴────────────────────────────────────────────────────────┘
 ```
 
@@ -413,9 +417,28 @@ Every compliant Blossom node **MUST** support the following REST endpoints:
 |:---|:---|:---|:---|
 | `GET` | `/{sha256}` | None (Public) | Retrieves the raw binary blob with proper `Content-Type`. |
 | `HEAD` | `/{sha256}` | None (Public) | Returns HTTP headers (`Content-Length`, `Content-Type`) without payload. |
-| `PUT` | `/upload` | Nostr Event Header (BUD-02) | Uploads a new binary blob. Computes SHA-256 and persists if authorized. |
-| `DELETE` | `/{sha256}` | Nostr Event Header (BUD-02) | Deletes a previously uploaded blob (author-only). |
+| `PUT` | `/upload` | Nostr Event Header (`BUD-02` / `BUD-11` `kind:24242`) | Uploads a new binary blob. Computes SHA-256 and persists if authorized. |
+| `DELETE` | `/{sha256}` | Nostr Event Header (`BUD-02` / `BUD-11` `kind:24242`) | Deletes a previously uploaded blob (author-only). |
 | `OPTIONS` | `/{sha256}` | None | Private Network Access (PNA) and CORS pre-flight. |
+
+#### `BUD-02` / `BUD-11` Authorization Event (`kind:24242`):
+Mutating requests (`PUT /upload`, `DELETE /{sha256}`) MUST carry an `Authorization: Nostr <base64url(event_json)>` header containing a BIP-340 Schnorr-signed Nostr event:
+```json
+{
+  "kind": 24242,
+  "created_at": 1774185600,
+  "content": "Upload blob to Blossom",
+  "tags": [
+    ["t", "upload"],
+    ["x", "<sha256_hex>"],
+    ["expiration", "1774185900"],
+    ["server", "cdn.iyou.me"]
+  ]
+}
+```
+- **Required Tags:** `t` (`upload`, `delete`, `list`, or `get`), `x` (64-char lowercase SHA-256 hex digest of payload), and `expiration` (future Unix timestamp); `server` is optional host-binding scope (e.g. `cdn.iyou.me` on the `iyou_` primary hub).
+- **Browser Upload Rules:** Clients MUST send an explicit `Content-Length` header (via `Blob`/`ArrayBuffer` upload body) and `credentials: 'omit'` on cross-origin `fetch()` calls so CORS preflight succeeds against `Access-Control-Allow-Origin: *`.
+- **Canonical `iyou_` Edge:** The `iyou_` federation primary Blossom/CDN host is `https://cdn.iyou.me` (`BLOSSOM_CDN_URL=https://cdn.iyou.me`, `BLOSSOM_UPLOAD_URL=https://cdn.iyou.me/upload`). Ephemeral story/short events (`kind:20` NIP-68, `kind:22` NIP-71, `kind:30315` NIP-38) reference blobs at `https://cdn.iyou.me/{sha256}[.{ext}]` and carry NIP-40 `["expiration", "<unix_ts>"]` tags for 24-hour story TTLs.
 
 #### Required HTTP Response Headers:
 Compliant nodes MUST return the following headers on all `GET`, `HEAD`, and `OPTIONS` responses:

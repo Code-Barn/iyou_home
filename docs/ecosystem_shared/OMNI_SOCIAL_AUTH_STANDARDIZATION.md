@@ -1225,7 +1225,7 @@ This guarantees nodeprep-safe usernames and JIDs (no colons, no uppercase, 64 lo
 
 ### 11.2 Session Tier Synchronization (`_sync_session_identity_meta`)
 
-In `PKCEAuthenticationBackend` and `IYouOIDCAuthenticationBackend`, both `create_user(self, claims)` and `update_user(self, user, claims)` MUST invoke `self._sync_session_identity_meta(claims)` to populate three session variables:
+In `PKCEAuthenticationBackend` (and legacy `OIDCAuthenticationBackend` subclasses), both `create_user(self, claims)` and `update_user(self, user, claims)` MUST invoke `self._sync_session_identity_meta(claims)` to populate three session variables:
 
 - `request.session["account_tier"]`: `claims.get("account_tier") or ("managed_free" if str(sub).startswith("did:web:") else "sovereign")`
 - `request.session["custodial_did"]`: `claims.get("sub", "")`

@@ -21,7 +21,7 @@
 
 ## §2 Canonical Satellite Roster Table
 
-Protocol order, all 28 registered satellites:
+Protocol order, all 31 registered satellites:
 
 | # | Slug | App Name | URL | Ring / Axis | Status | Color | Canonical Tagline (descriptor) | Canonical Mission (mission) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -55,6 +55,7 @@ Protocol order, all 28 registered satellites:
 | 28 | peer | iyou_peer | https://peer.iyou.me | ring3 | INCUBATING | emerald | P2P MESH | Autonomous Peer-to-Peer Mesh & Gossip Federation |
 | 29 | noti | iyou_noti | https://noti.iyou.me | ring3 | ACTIVE | blue | NOTIFICATIONS | Cross-Ecosystem Notification Orchestrator & Focus Engine |
 | 30 | file | iyou_file | https://file.iyou.me | ring3 | ACTIVE | cyan | Sovereign File Vault | Zero-Knowledge Sovereign File Vault & Encrypted Transfer |
+| 31 | snap | iyou_snap | https://snap.iyou.me | ring3 | ACTIVE | yellow | STORIES & SHORTS | Sovereign Ephemeral Stories, Vertical Shorts & Quick Captures on Blossom & Nostr |
 
 ## §3 Gatehouse & Native Enclaves Table
 

@@ -137,7 +137,7 @@ struct EnclaveSegmentedControl<T: Hashable & CustomStringConvertible>: View {
 ## 3. Unified Information Architecture & Iconography
 
 ### 3.1 Brand Lockup & Trademark Hygiene
-- **Strictly Lowercase Brand:** The brand identifier is strictly lowercase `iyou` or `iyou_`. CamelCase strings (such as `IYou` or `iYou`) are strictly prohibited in user interfaces, assets, and code.
+- **Strictly Lowercase Brand:** The brand identifier is strictly lowercase `iyou` or `iyou_`. Mixed-case or capitalized-`Y` variants are strictly prohibited in user interfaces, assets, and code.
 - **Triskelion Crest:** The brand logo is the official triskelion squircle crest (`EcosystemLogo`). It appears at `28pt`/`32dp` in the top posture bar.
 
 ### 3.2 Top Posture Header

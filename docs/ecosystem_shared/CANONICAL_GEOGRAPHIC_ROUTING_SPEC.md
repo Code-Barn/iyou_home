@@ -29,7 +29,7 @@ Any satellite supporting locality-based discovery (e.g. `iyou_play`, `iyou_talk`
 ### 2.2 Edge Reverse Proxy (VPS)
 - **Module:** Nginx Stream module (`ssl_preread on`)
 - **Port 80:** Blind TCP passthrough to K3s cluster (`10.0.0.2:80`).
-- **Port 443:** SNI inspection via `ssl_preread`. Routes `cdn.iyou.me` to local cache; forwards all other traffic to K3s Traefik ingress (`10.0.0.2:443`).
+- **Port 443:** SNI inspection via `ssl_preread`. Routes `cdn.iyou.me` (the canonical Blossom `BUD-01`/`BUD-02` + IPFS media edge) to local cache (`127.0.0.1:8443`); forwards all other traffic to K3s Traefik ingress (`10.0.0.2:443`).
 
 ### 2.3 Kubernetes Cluster Ingress (K3s / Traefik)
 - **Standard Ingress:** For apex satellite domain (`<app>.iyou.me`).

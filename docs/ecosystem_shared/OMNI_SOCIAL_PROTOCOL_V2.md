@@ -97,12 +97,18 @@ Layer 2 sovereignty extends to hardware-bound key material:
 - Primary user data (posts, media, profile info) must be stored in **content-addressed formats**.
 - The `iyou_home` vault persists per-profile credentials, vote history, and derived keys locally in base64-encrypted JSON.
 
-### 3.2 Blossom Protocol (BUD-01)
+### 3.2 Blossom Protocol (BUD-01 / BUD-02 / BUD-11)
 
-- Large files (video, high-res images) are uploaded to a Blossom server (local or cloud) and addressed by their SHA-256 hash.
-- Local Blossom runs on port 9002 in `iyou_home`.
-- The server provides `GET`, `PUT`, `HEAD`, and `OPTIONS` endpoints.
-- CORS/PNA headers are required for cross-origin access from HTTPS pages.
+- **Canonical Cloud Blossom / CDN Edge (`https://cdn.iyou.me`):** Large files (photos, vertical short videos, audio, encrypted vault chunks) are uploaded to the canonical primary Blossom/CDN host and addressed strictly by their SHA-256 hash (`https://cdn.iyou.me/<sha256>[.<ext>]`).
+  - Standard environment variables:
+    - `BLOSSOM_CDN_URL=https://cdn.iyou.me`
+    - `BLOSSOM_UPLOAD_URL=https://cdn.iyou.me/upload`
+- **Local Enclave Mirror:** Local Blossom runs on port `9002` in `iyou_home` (`http://127.0.0.1:9002/<sha256>`).
+- **Wire Interface (`BUD-01` / `BUD-02`):** Servers expose `GET /<sha256>`, `HEAD /<sha256>`, `PUT /upload`, `DELETE /<sha256>`, and `OPTIONS`.
+- **Upload / Delete Authorization (`BUD-02` / `BUD-11` — Nostr `kind:24242`):**
+  - Mutating requests (`PUT /upload`, `DELETE /<sha256>`) MUST send `Authorization: Nostr <base64url(event)>` carrying a signed `kind:24242` Nostr event.
+  - Required tags: `["t", "upload" | "delete" | "list" | "get"]`, `["x", "<sha256_hex>"]` (blob SHA-256), `["expiration", "<unix_ts>"]`, and optional `["server", "cdn.iyou.me"]`.
+  - Browser upload clients MUST send an explicit `Content-Length` (or `Blob`/`ArrayBuffer` body whose length is emitted by the runtime), set `Content-Type` to the exact MIME type, and use `credentials: 'omit'` on cross-origin requests so CORS preflight headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Headers: Authorization, Content-Type, *`, `Access-Control-Allow-Private-Network: true`) succeed without wildcard-credential rejection.
 
 ### 3.3 Metadata (NIP-94)
 
@@ -126,11 +132,15 @@ Layer 2 sovereignty extends to hardware-bound key material:
 | `kind:0` | Profile metadata | Display name, avatar, bio, nip05 |
 | `kind:1` | Short text note | Microblogging |
 | `kind:7` | Reaction | Emoji reactions |
+| `kind:20` | Photo snap (NIP-68) | Picture-first captures & 24-hour ephemeral photo stories (`iyou_snap`, optional NIP-40 `expiration` tag) |
+| `kind:22` | Short vertical video (NIP-71) | Vertical short-form video clips & 24-hour stories (`iyou_snap`, optional NIP-40 `expiration` tag) |
 | `kind:1063` | Media | File uploads with Blossom hash + MIME type |
 | `kind:1111` | Threaded comment | Scoped to any ecosystem object (poll, video, file) |
 | `kind:1112` | Vote envelope | Cryptographically signed poll vote |
-| `kind:30023` | Long-form / Poll | Articles, project docs, and poll definitions |
 | `kind:9112` | Trust attestation | Web-of-Trust graph sync (iyou_safe) |
+| `kind:24242` | Blossom auth (BUD-11) | Signed `Authorization: Nostr <base64url(event)>` envelope for `BUD-02` uploads/deletes |
+| `kind:30023` | Long-form / Poll | Articles, project docs, and poll definitions |
+| `kind:30315` | Ambient status (NIP-38) | Ephemeral user status pill & live story/presence indicator (`iyou_snap`, NIP-40 `expiration` tag) |
 
 **Double-Broadcast:** When posting, signed events are sent simultaneously to:
 - `ws://127.0.0.1:9003` (local relay — sovereign copy)
@@ -280,6 +290,9 @@ Every new app follows the same deployment pipeline:
 | muse.iyou.me | iyou_muse | iyou-muse | Django 6.1 / Exhibition Gallery |
 | hear.iyou.me | iyou_hear | iyou-hear | Django 6.1 / Audio Satellite |
 | meet.iyou.me | iyou_meet | iyou-meet | Django 6.1 / Rendezvous Hub |
+| noti.iyou.me | iyou_noti | iyou-noti | Django 6.1 / Notification Orchestrator & Focus Engine |
+| file.iyou.me | iyou_file | iyou-file | Django 6.1 / Sovereign File Vault |
+| snap.iyou.me | iyou_snap | iyou-snap | Django 6.1 / Stories & Vertical Shorts (Blossom + Nostr) |
 | home.iyou.me | iyou_home | — | Tauri/Rust (local) |
 | relay.iyou.me | Nostr Relay | nostr-relay | Rust |
 | chat.iyou.me | Prosody XMPP | prosody | Prosody |
@@ -342,6 +355,9 @@ Each app gets a unique Tailwind color used in:
 | iyou_muse | indigo | Attribution-First Public Exhibition Gallery |
 | iyou_hear | amber | Sovereign Audio, Podcast & Value-for-Value Stream Router |
 | iyou_meet | emerald | Sovereign Video Conferencing & Physical Meetup Orchestration |
+| iyou_noti | blue | Cross-Ecosystem Notification Orchestrator & Focus Engine (`NOTIFICATIONS`, port `8032`) |
+| iyou_file | cyan | Zero-Knowledge Sovereign File Vault & Encrypted Transfer (`Sovereign File Vault`, port `8033`) |
+| iyou_snap | yellow | Sovereign Ephemeral Stories, Vertical Shorts & Quick Captures on Blossom & Nostr (`STORIES & SHORTS`, port `8034`) |
 
 **Available colors:** `amber` `purple` `emerald` `rose` `cyan` `teal` `indigo` `blue` `pink` `orange` `lime` `sky` `violet` `fuchsia` `red` `green` `yellow` `zinc`
 
@@ -436,6 +452,7 @@ We recognize that "Total Sovereignty" is a high bar. We offer three modes of par
 | iyou_hear | 8031 | HTTP | Sovereign Audio & V4V Stream Router |
 | iyou_noti | 8032 | HTTP/SSE | Cross-Ecosystem Notification Orchestrator & Focus Engine |
 | iyou_file | 8033 | HTTP | Sovereign File Vault (Zero-Knowledge 4 MiB AES-GCM + Blossom) |
+| iyou_snap | 8034 | HTTP | Sovereign Ephemeral Stories, Vertical Shorts & Quick Captures (`snap.iyou.me`) |
 
 ## Appendix B: Nostr Event Kind Registry
 
@@ -444,13 +461,17 @@ We recognize that "Total Sovereignty" is a high bar. We offer three modes of par
 | 0 | Profile metadata | `iyou_home` | User identity |
 | 1 | Short text note | `iyou_wun` | Microblogging |
 | 7 | Reaction | `iyou_wun` | Emoji reactions |
+| 20 | Photo snap (NIP-68) | `iyou_snap` + Blossom | Picture-first captures & 24h ephemeral stories (NIP-40 `expiration`) |
+| 22 | Vertical short video (NIP-71) | `iyou_snap` + Blossom | Short-form vertical video clips & 24h stories (NIP-40 `expiration`) |
 | 1063 | Media (NIP-94) | `iyou_wun` + Blossom | File storage + metadata |
 | 1111 | Threaded comment | `iyou_wun` | Contextual discussion |
 | 1112 | Vote envelope | `iyou_wun` + Poly | Governance voting |
-| 30023 | Long-form / Poll | `iyou_wun` + Poly | Articles + poll definitions |
 | 9112 | Trust attestation | `iyou_safe` | Web-of-Trust graph sync |
+| 24242 | Blossom auth (BUD-11) | Enclave / Satellites | Signed `Authorization: Nostr <base64url>` header for `BUD-02` uploads/deletes |
+| 30023 | Long-form / Poll | `iyou_wun` + Poly | Articles + poll definitions |
+| 30315 | Ambient status (NIP-38) | `iyou_snap` | Ephemeral user status pill & presence (NIP-40 `expiration`) |
 
-## Appendix C: Ecosystem App Links (30-App Absolute Roster)
+## Appendix C: Ecosystem App Links (31-App Absolute Roster)
 
 | Label | URL |
 |-------|-----|
@@ -484,3 +505,4 @@ We recognize that "Total Sovereignty" is a high bar. We offer three modes of par
 | peer | https://peer.iyou.me |
 | noti | https://noti.iyou.me |
 | file | https://file.iyou.me |
+| snap | https://snap.iyou.me |

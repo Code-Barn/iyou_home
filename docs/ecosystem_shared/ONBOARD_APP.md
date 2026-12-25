@@ -152,13 +152,13 @@ Every app joining the `iyou_` ecosystem must also satisfy the two shared UI laye
 
 | Layer | Component | Owner | Purpose |
 |:---|:---|:---|:---|
-| **Layer 0** | Ecosystem bar (`_ecosystem_bar.html`) | `omni_social` | Mesh-wide navigation — fixed top bar linking all 30 ecosystem apps |
+| **Layer 0** | Ecosystem bar (`_ecosystem_bar.html`) | `omni_social` | Mesh-wide navigation — fixed top bar linking all 31 ecosystem apps |
 | **Layer 1** | Standard header (`_standard_header.html`) | `omni_social` | App identity — name, accent color, auth state, Layer 1 Notification Bell (`iyou_noti`), sign in/out |
 
-### 30-App Ecosystem Roster (Protocol Order)
+### 31-App Ecosystem Roster (Protocol Order)
 
 ```
-idp / link / wun / chat / meet / poly / name / hive / show / hear / clar / muse / ride / dctech / safe / talk / play / blog / help / draw / life / walk / stay / dev / spot / baba / dine / peer / noti / file
+idp / link / wun / chat / meet / poly / name / hive / show / hear / clar / muse / ride / dctech / safe / talk / play / blog / help / draw / life / walk / stay / dev / spot / baba / dine / peer / noti / file / snap
 ```
 
 ### Automated Integration Script
@@ -171,7 +171,7 @@ python scripts/ecosystem_integration.py <slug> <color> --repo-dir ~/CODE_BASE/iy
 ### Generating Header Templates
 
 ```bash
-# Flat layout (play, wun, poly, name, safe, talk, help, draw, life, walk, stay, dev, spot, baba, link, chat, dine, show, muse, hear, meet, noti, file)
+# Flat layout (play, wun, poly, name, safe, talk, help, draw, life, walk, stay, dev, spot, baba, link, chat, dine, show, muse, hear, meet, noti, file, snap)
 python scripts/generate_templates.py <slug> <color> --output-dir ~/CODE_BASE/iyou_<app>/templates/includes/
 
 # Django project layout (ride)

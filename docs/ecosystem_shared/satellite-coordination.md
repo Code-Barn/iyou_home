@@ -1,7 +1,7 @@
 # Satellite Coordination Index
 
 **Hub:** `omni_social`
-**Last synced:** 2026-12-13
+**Last synced:** 2026-12-25
 
 Each satellite repo has a `TODO.md` in its root, orchestrated from this central hub.
 Edit tasks here first, then propagate to the satellite repos via their agents.
@@ -10,7 +10,7 @@ Edit tasks here first, then propagate to the satellite repos via their agents.
 
 ## TODO Registry
 
-### Ecosystem Satellites & Enclaves (30-Satellite + 2-Enclave Roster)
+### Ecosystem Satellites & Enclaves (32-Satellite + 2-Enclave Roster)
 
 | App | Repo | TODO.md | Auth Status | Key Items |
 |:---|:---|:---|:---|:---|
@@ -40,10 +40,20 @@ Edit tasks here first, then propagate to the satellite repos via their agents.
 | iyou_muse | `~/CODE_BASE/iyou_muse/` | [TODO.md](../../../iyou_muse/TODO.md) | 🟡 Incubating (target: PKCE Secretless) | Attribution-First Public Exhibition Gallery (Blossom `BUD-01` + Kind `1063`). Color: `indigo` (`#6366F1`). Port: `8030`. Domain: `muse.iyou.me`. Client ID: `iyou-muse-satellite-client`. Cookie namespaces: `muse_sessionid`, `muse_csrftoken`. Badge: `EXHIBITION`. |
 | iyou_hear | `~/CODE_BASE/iyou_hear/` | [TODO.md](../../../iyou_hear/TODO.md) | 🟡 Incubating (target: PKCE Secretless) | Sovereign Audio, Podcast & Value-for-Value Stream Router (`Howler.js` + WebLN). Color: `amber` (`#F59E0B`). Port: `8031`. Domain: `hear.iyou.me`. Client ID: `iyou-hear-satellite-client`. Cookie namespaces: `hear_sessionid`, `hear_csrftoken`. Badge: `AUDIO & V4V`. |
 | iyou_meet | `~/CODE_BASE/iyou_meet/` | [TODO.md](../../../iyou_meet/TODO.md) | 🟡 Incubating (target: PKCE Secretless) | Sovereign Video Conferencing & Physical Meetup Orchestration (WebRTC Jitsi + Geohash). Color: `emerald` (`#10B981`). Port: `8018`. Domain: `meet.iyou.me`. Client ID: `iyou-meet-satellite-client`. Cookie namespaces: `meet_sessionid`, `meet_csrftoken`. Badge: `VIDEO & RENDEZVOUS`. |
-| iyou_link | `~/CODE_BASE/iyou_link/` | [TODO.md](../../../iyou_link/TODO.md) | 🟡 Onboarding (target: PKCE Secretless) | **Global Handle Registrar & Sovereign Link Deck** — global `@handle` uniqueness & `[N]` collision registrar (`alice` → `alice[1]`), public `GET /api/deck/by-did/<did>/` resolver, and sovereign redirect gateway (`iyou-link-satellite-client`, port `8032`, badge `SHORT URL & ROUTING`). |
+| iyou_link | `~/CODE_BASE/iyou_link/` | [TODO.md](../../../iyou_link/TODO.md) | ✅ Operational (PKCE Secretless) | **Global Handle Registrar & Sovereign Link Deck** — global `@handle` uniqueness & `[N]` collision registrar (`alice` → `alice[1]`), public `GET /api/deck/by-did/<did>/` resolver, and sovereign redirect gateway (`iyou-link-satellite-client`, badge `LINK DECK`; port `8032` reassigned to `iyou_noti`). |
 | iyou_peer | `~/CODE_BASE/iyou_peer/` | [TODO.md](../../../iyou_peer/TODO.md) | 🟡 Incubating | Peer Advisory (1-on-1 practitioner mentorship, diagnostic audits & blueprint reviews). |
 | iyou_noti | `~/CODE_BASE/iyou_noti/` | [TODO.md](../../../iyou_noti/TODO.md) | ✅ Hardened / Operational | **Cross-Ecosystem Notification Orchestrator & Focus Engine** (Stage 1 prerequisite per `OMNI-MOBILE-STRATEGY-V1`). Color: `blue` (`#3B82F6` / `blue-500`). Domain: `noti.iyou.me`. Dev port: `8032`. Client ID: `iyou-noti-satellite-client`. Cookie namespaces: `noti_sessionid`, `noti_csrftoken`. Badge: `NOTIFICATIONS`. |
 | iyou_file | `~/CODE_BASE/iyou_file/` | [TODO.md](../../../iyou_file/TODO.md) | ✅ Hardened / Operational | **Sovereign File Vault** (Zero-knowledge 4 MiB chunked AES-GCM-256 envelope encryption + Blossom `BUD-01`/`BUD-02` content-addressed storage, asymmetric friction sender-auth / zero-login `#<dek>` recipient downloads). Color: `cyan` (`#0891B2`). Domain: `file.iyou.me`. Dev port: `8033`. Client ID: `iyou-file-satellite-client`. Cookie namespaces: `file_sessionid`, `file_csrftoken`. Badge: `Sovereign File Vault`. |
+| iyou_snap | `~/CODE_BASE/iyou_snap/` | [TODO.md](../../../iyou_snap/TODO.md) | ✅ Active / Onboarding (PKCE Secretless) | **Stories & Shorts** (Sovereign Ephemeral Stories, Vertical Shorts & Quick Captures on Blossom `cdn.iyou.me` `BUD-01`/`BUD-02`/`BUD-11` `Kind 24242` + Nostr Kinds `20`/`22`/`30315` with `NIP-40` expiration). Color: `yellow` (`#EAB308`). Domain: `snap.iyou.me`. Dev port: `8034`. Client ID: `iyou-snap-satellite-client`. Cookie namespaces: `snap_sessionid`, `snap_csrftoken`. Badge: `STORIES & SHORTS`. |
+| iyou_civi | `~/CODE_BASE/iyou_civi/` | [TODO.md](../../../iyou_civi/TODO.md) | 🟡 Active Phase 1 Scaffolding (target: PKCE Secretless) | **Civic Representative & Accountability Ledger** (`OMNI-LEDGER-PATTERN-V1`: seat/term anchors, bipolar stance split by Verified Constituent vs. Open Mesh Pulse, `iyou_poly` roll-call alignment, 1-hop Liquid Delegation). Color: `indigo` (`#4F46E5`). Domain: `civi.iyou.me`. Local dev port: `127.0.0.1:8018`. Client ID: `iyou-civi-satellite-client`. Cookie namespaces: `civi_sessionid`, `civi_csrftoken`. |
+
+### Planned Satellites (Civic Quadrant & Curated Ledger Expansion)
+
+| Satellite | Domain | Status | Role & Architectural Contract |
+|:---|:---|:---|:---|
+| `iyou_foru` | `foru.iyou.me` | ⚪ Planned Satellite | **Structured Pre-Vote Deliberation Chamber** — Civic Quadrant deliberation companion feeding decisive ballots in `iyou_poly` and linking with `iyou_civi` accountability dossiers. |
+| `iyou_busi` | `busi.iyou.me` | ⚪ Planned Satellite | **Sovereign Business Directory** — `OMNI-LEDGER-PATTERN-V1` extension adding multi-branch geographic storefronts (`BusinessLocation`) and cryptographic receipt-gated patron reviews (`PatronReview`). |
+| `TBD (iyou_coop or civic-specific slug)` | `TBD` | ⚪ Planned Satellite | **4th Civic Quadrant Execution Satellite** — Civic Quadrant execution/stewardship satellite alongside `iyou_poly`, `iyou_civi`, and `iyou_foru`; final slug `TBD (iyou_coop or civic-specific slug)`. |
 
 ### Sovereign Hardware Enclaves & Native Bridges (Outside / Top of Map)
 
@@ -189,7 +199,7 @@ Canonical spec: `docs/specs/BRAND_ASSET_STANDARDIZATION_SPEC.md`. Filename-gramm
 
 | Specification / Plan | Path | Status | Core Focus |
 |:---|:---|:---|:---|
-| **Canonical Ecosystem Roster (SSOT)** | [`ECOSYSTEM_CANONICAL_ROSTER.md`](ECOSYSTEM_CANONICAL_ROSTER.md) | Canonical Living Roster (SSOT) | Auto-generated from `ECOSYSTEM_CATALOG` / `ENCLAVE_CATALOG`: authoritative names, URLs, accent colors, ring positions, statuses, uppercase `descriptor` taglines and `mission` subtitles for all 28 satellites plus gatehouse/enclaves. |
+| **Canonical Ecosystem Roster (SSOT)** | [`ECOSYSTEM_CANONICAL_ROSTER.md`](ECOSYSTEM_CANONICAL_ROSTER.md) | Canonical Living Roster (SSOT) | Auto-generated from `ECOSYSTEM_CATALOG` / `ENCLAVE_CATALOG`: authoritative names, URLs, accent colors, ring positions, statuses, uppercase `descriptor` taglines and `mission` subtitles for all 31 satellites plus gatehouse/enclaves. |
 | **Canonical Geographic Routing Spec** | [`specs/CANONICAL_GEOGRAPHIC_ROUTING_SPEC.md`](specs/CANONICAL_GEOGRAPHIC_ROUTING_SPEC.md) | Canonical Living Spec (SPEC-008) | Multi-tier geographic subdomain routing (`dkc.il.us.<app>.iyou.me`), RTL token evaluation against ISO-3166-1 / US postal codes, leading-dot `ALLOWED_HOSTS`, Traefik `HostRegexp` IngressRoute, and Multi-SAN HTTP-01 TLS standard. |
 | **Project Zero Specification** | [`PROJECT_ZERO_SPEC.md`](PROJECT_ZERO_SPEC.md) | Canonical Living Spec | Tiered derivation (anchor / public persona / burners), Trust Lens selective disclosure cards, and the two coercion-resistance extensions: §3.4 Dynamic Ephemeral L2 Burners (`DYNAMIC-L2-VOTING`) and §4.4 `KinshipAttestation` lineage gating (`NAME-KINSHIP-GATE`). Port 9001 wire contract. |
 | **Brand Asset Standardization Spec** | [`specs/BRAND_ASSET_STANDARDIZATION_SPEC.md`](specs/BRAND_ASSET_STANDARDIZATION_SPEC.md) | Canonical Living Spec | Filename-grammar declaration for brand assets (`logo_square{,_light,_dark}.png`, `mascot_{light,dark}.png`, glyph fallback); `LOGO_MODE` capability enum with filesystem auto-detection; pure-CSS zero-flash `dark:hidden`/`hidden dark:block` theme logo swapping for Layer 1 and Layer 3; gradient blueprint for `generate_templates.py`. |
@@ -205,6 +215,7 @@ Canonical spec: `docs/specs/BRAND_ASSET_STANDARDIZATION_SPEC.md`. Filename-gramm
 | **Communication Escalation Spec** | [`specs/COMMUNICATION_ESCALATION_SPEC.md`](specs/COMMUNICATION_ESCALATION_SPEC.md) | Canonical Living Spec (`OMNI-COMM-ESCALATION-V1`) | Progressive Consensual Presence & 3-Tier Escalation Ladder: Tier 3 (Text/Async `wun`/`chat`), Tier 2 (Live WebRTC Video `meet`), Tier 1 (In-Person Rendezvous `meet`); Sanctuary Exception safeguarding `iyou_talk` exclusively for mental health / peer therapy. |
 | **Mobile & PWA Ecosystem Strategy & Expansive Roadmap** | [`specs/MOBILE_STRATEGY_AND_EXPANSIVE_ROADMAP.md`](specs/MOBILE_STRATEGY_AND_EXPANSIVE_ROADMAP.md) | Active Strategy / Future Roadmap (`OMNI-MOBILE-STRATEGY-V1`, Deferred Implementation) | Two-tier mobile strategy (Tier 1 Pocket Enclave + Modular PWA default with permanent non-deprecation & external ecosystem portability), deferred collapsible tabbed Sovereign Browser (`window.__IYOU_NATIVE_BRIDGE__`, Layer 0/Map), unified Layer 1 notification radar, always-on `iyou_chat` / `iyou_meet` comms, and Stages 0–3 roadmap. |
 | **Cross-Ecosystem Notification SSOT Spec** | [`specs/NOTIFICATION_SSOT_SPEC.md`](specs/NOTIFICATION_SSOT_SPEC.md) | Canonical Living Spec (`OMNI-NOTI-SSOT-V1`) | Authoritative notification orchestrator & Focus Engine (`iyou_noti`, `noti.iyou.me`, `:8032`, `blue` `#3B82F6`): Path A Nostr relay worker (`[1, 6, 7, 1112, 9735, 30023]`), Path B `iyou_notify.py` HTTP ingest (`X-Iyou-Service-Token`), Dual Egress Auth (OIDC + HMAC Bell Bearer Token), Focus Engine lanes (`urgent`/`standard`/`quiet`), L0 fail-closed, L1/L2+ persona partitioning, and Layer 1 drawer mutual exclusion (`iyou:noti:state` ↔ `iyou:chat:state`). |
+| **Shared Curated Ledger Pattern Spec** | [`specs/CURATED_LEDGER_PATTERN_SPEC.md`](specs/CURATED_LEDGER_PATTERN_SPEC.md) | Canonical Living Spec (`OMNI-LEDGER-PATTERN-V1`) | Shared architectural contract for curated directory & accountability satellites (`iyou_clar`, `iyou_civi`, `iyou_busi`): super-spreadsheet table + zero-reload `<tr class="drawer-panel">` dossiers, tokenized `registry_filter.js`, Layer 0/1/2 templates, secretless PKCE S256 OIDC (`sub` DID → `User.username`), normalized multi-channel links, SSRF-safe claiming (`did:web`, `rel="me"`, `/.well-known/nostr.json`, BIP-340 Schnorr), 3-tier taxonomy ($\ge 3$ community attestations) & zero-hallucination Smart Scout (`harvester.py` + `scout.py`), `•••` Provenance (`created_by` suppressed on `is_verified=True`), Nostr `Kind 30024` / `Kind 1111`, CORS `manifest.json` + `/search/`, and explicit domain extension hooks. |
 
 ### Canonical Copy & Template SSOT Invariant
 
@@ -314,5 +325,5 @@ Roadmap for `OMNI-DEP-GRAD-SPEC-V1` (`docs/specs/DEPENDENT_IDENTITY_AND_GRADUATI
 
 ## Sync Status
 
-- **Shared spec propagation** (`scripts/sync_ecosystem_specs.py`): Fully synchronized across 33 ecosystem repositories and enclaves carrying identical canonical copies of `AUTH_FLOW_SPECIFICATION.md`, `OMNI_SOCIAL_AUTH_STANDARDIZATION.md`, `PROJECT_ZERO_SPEC.md`, `OMNI_SOCIAL_PEER_FEDERATION_SPEC.md`, `DEPENDENT_IDENTITY_AND_GRADUATION_SPEC.md`, `RFC-006-universal-profile-metadata.md`, `SOVEREIGN_ENCLAVE_CORE_SPEC.md` (`OMNI-ENCLAVE-SPEC-V1`), `ENCLAVE_VISUAL_LANGUAGE_SPEC.md` (`OMNI-ENCLAVE-UI-V1`), `DEVELOPER_TRANSLATION_MANUAL.md`, `satellite-coordination.md`, `SECURITY_HARDENING.md`, `LONG_TERM_AUTH_TOPOLOGY.md`, `MULTI_TIER_IDENTITY_LIFECYCLE.md`, `STANDARD_UI_SPECIFICATION.md`, `PROTOCOL_INTEGRITY_AND_POST_MORTEM_GOVERNANCE.md`, `IMMEDIATE_INTEGRITY_EXECUTION_PLAN.md`, `_persona_enclave.html`, and `auth_pkce.py` under `docs/ecosystem_shared/`.
-- **Last sync:** 2026-12-13
+- **Shared spec propagation** (`scripts/sync_ecosystem_specs.py`): Fully synchronized across 36 ecosystem repositories and enclaves carrying identical canonical copies of `AUTH_FLOW_SPECIFICATION.md`, `OMNI_SOCIAL_AUTH_STANDARDIZATION.md`, `PROJECT_ZERO_SPEC.md`, `OMNI_SOCIAL_PEER_FEDERATION_SPEC.md`, `DEPENDENT_IDENTITY_AND_GRADUATION_SPEC.md`, `RFC-006-universal-profile-metadata.md`, `SOVEREIGN_ENCLAVE_CORE_SPEC.md` (`OMNI-ENCLAVE-SPEC-V1`), `ENCLAVE_VISUAL_LANGUAGE_SPEC.md` (`OMNI-ENCLAVE-UI-V1`), `CURATED_LEDGER_PATTERN_SPEC.md` (`OMNI-LEDGER-PATTERN-V1`), `DEVELOPER_TRANSLATION_MANUAL.md`, `satellite-coordination.md`, `SECURITY_HARDENING.md`, `LONG_TERM_AUTH_TOPOLOGY.md`, `MULTI_TIER_IDENTITY_LIFECYCLE.md`, `STANDARD_UI_SPECIFICATION.md`, `PROTOCOL_INTEGRITY_AND_POST_MORTEM_GOVERNANCE.md`, `IMMEDIATE_INTEGRITY_EXECUTION_PLAN.md`, `_persona_enclave.html`, and `auth_pkce.py` under `docs/ecosystem_shared/`.
+- **Last sync:** 2026-12-21
