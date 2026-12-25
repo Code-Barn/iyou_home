@@ -163,7 +163,7 @@ The Signature Bridge terminates TLS via `LiveTlsState` (runtime `production.{crt
 | `RESOLVE_PEER_ALIASES` | Contact Enclave Lens | Reads `contacts.json` (max 256 keys). Returns `{ matches: {...}, unknown: [...] }` without touching root keys. |
 | `OFFLINE_CHALLENGE_VERIFY` | SEC-004 Offline Auth | Signs time-bounded (`<= 300s`) VP under grace policy or `WsSignPopup`; returns `OFFLINE_CHALLENGE_RESPONSE` (`verifiablePresentation` + backward-compatible `vp`). |
 | `sign` / `sign_raw` | OIDC / Auth | Evaluates Rust `GraceSession` policy; auto-signs routine `https://*.iyou.me` requests or queues `WsSignPopup` (sending `signing_pending`) and returns VP. |
-| `sign_event` | Nostr NIP-01 | Evaluates Rust `GraceSession` policy (routine kinds `1`/`7` eligible; sensitive kinds `{0,1112,1604,1605,9113,9114,24133,30023}` always prompt), signs via `sign_raw`, strictly rejects Level 0. |
+| `sign_event` | Nostr NIP-01 | Evaluates Rust `GraceSession` policy (routine kinds `1`/`7`/`20`/`22`/`1063`/`30315` and non-destructive Blossom `24242` `upload`/`get`/`list` eligible; destructive `24242` `delete`/missing-`t` and sensitive kinds `{0,1112,1604,1605,9113,9114,24133,30023}` always prompt), signs via `sign_raw`, strictly rejects Level 0. |
 | `sign_credential` | W3C VCs | Always requires explicit `WsSignPopup` confirmation (sends `signing_pending`), signs VC with Ed25519. |
 | `POLY_CREDENTIAL_REQUEST` | `iyou_poly` | Always requires explicit `WsSignPopup` confirmation (`PopupGuard`, sends `signing_pending`), returns selected VP. |
 | `OMNI_SIGN_REQUEST` (`POLY_V2`) | `iyou_poly` Governance | Always requires explicit `WsSignPopup` confirmation regardless of grace window (sends `signing_pending`), signs Kind 1112 governance ballot with Ed25519. |

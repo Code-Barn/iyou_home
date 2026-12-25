@@ -810,10 +810,34 @@ fn evaluate_connection_policy(
     )
 }
 
+pub(crate) fn build_auto_signed_audit_payload(
+    origin: &str,
+    action: &str,
+    kind: Option<i64>,
+    profile_id: &str,
+    did: &str,
+    auto_sign_count: u32,
+    grace_remaining_secs: u64,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "origin": origin,
+        "action": action,
+        "profile_id": profile_id,
+        "did": did,
+        "auto_sign_count": auto_sign_count,
+        "grace_remaining_secs": grace_remaining_secs,
+    });
+    if let Some(k) = kind {
+        payload["kind"] = serde_json::json!(k);
+    }
+    payload
+}
+
 fn emit_auto_signed_event(
     app: &AppHandle,
     origin: &str,
     action: &str,
+    kind: Option<i64>,
     profile_id: &str,
     did: &str,
 ) {
@@ -821,17 +845,16 @@ fn emit_auto_signed_event(
         .try_state::<crate::ServiceState>()
         .and_then(|s| crate::grace::record_grace_auto_sign(&s.grace_session))
         .unwrap_or((0, 0));
-    let _ = app.emit(
-        "enclave://auto-signed",
-        serde_json::json!({
-            "origin": origin,
-            "action": action,
-            "profile_id": profile_id,
-            "did": did,
-            "auto_sign_count": auto_sign_count,
-            "grace_remaining_secs": grace_remaining_secs,
-        }),
+    let payload = build_auto_signed_audit_payload(
+        origin,
+        action,
+        kind,
+        profile_id,
+        did,
+        auto_sign_count,
+        grace_remaining_secs,
     );
+    let _ = app.emit("enclave://auto-signed", payload);
     crate::emit_enclave_status_changed(app);
 }
 
@@ -1320,6 +1343,7 @@ where
                                                 &app_handle,
                                                 &conn_origin,
                                                 "SIGN_HANDLE_CLAIM",
+                                                None,
                                                 &target.profile_id,
                                                 &target.did,
                                             );
@@ -1676,6 +1700,7 @@ where
                                                 &app_handle,
                                                 &conn_origin,
                                                 "OFFLINE_CHALLENGE_VERIFY",
+                                                None,
                                                 &target.profile_id,
                                                 &target.did,
                                             );
@@ -1915,7 +1940,7 @@ where
                                         if let Some(ref rid) = req_id {
                                             response["req_id"] = serde_json::Value::String(rid.clone());
                                         }
-                                        emit_auto_signed_event(&app, &origin_str, "sign", &pid, &did);
+                                        emit_auto_signed_event(&app, &origin_str, "sign", None, &pid, &did);
                                         let _ = tx.send(Message::Text(response.to_string().into()));
                                     }
                                     Err(e) => {
@@ -1977,6 +2002,7 @@ where
                         let mut event = json["event"].clone();
                         let req_id = extract_req_id(&json);
                         let event_kind = event["kind"].as_i64().unwrap_or(-1);
+                        let event_tags = crate::grace::extract_nostr_event_tags(&event);
                         println!("Triggering Nostr Event signing for profile '{}' (kind {})", profile_id, event_kind);
                         println!("DEBUG: Signing Nostr event via secp256k1 Schnorr (NIP-01 standard)");
 
@@ -1990,6 +2016,7 @@ where
                                     &target,
                                     &crate::grace::SigningRequestKind::NostrEvent {
                                         kind: event_kind,
+                                        tags: &event_tags,
                                     },
                                 );
                                 (target, d)
@@ -2012,7 +2039,14 @@ where
                                             if let Some(ref rid) = req_id {
                                                 response["req_id"] = serde_json::Value::String(rid.clone());
                                             }
-                                            emit_auto_signed_event(&app, &origin_str, "sign_event", &pid, &did);
+                                            emit_auto_signed_event(
+                                                &app,
+                                                &origin_str,
+                                                "sign_event",
+                                                Some(event_kind),
+                                                &pid,
+                                                &did,
+                                            );
                                             let _ = tx.send(Message::Text(response.to_string().into()));
                                         }
                                         Err(e) => {
@@ -4116,6 +4150,111 @@ mod tests {
             "sign",
             "always_prompt"
         ));
+    }
+
+    #[test]
+    fn test_auto_signed_audit_payload_includes_kind_and_origin_and_blossom_event_policy() {
+        let vault = crypto_test_vault();
+        let l1 = vault.public_persona().expect("L1 persona");
+
+        // 1. Audit payload for sign_event carries both `kind` and `origin`
+        let media_audit = build_auto_signed_audit_payload(
+            "https://snap.iyou.me",
+            "sign_event",
+            Some(24242),
+            &l1.profile_id,
+            &l1.did,
+            3,
+            840,
+        );
+        assert_eq!(media_audit["origin"], "https://snap.iyou.me");
+        assert_eq!(media_audit["action"], "sign_event");
+        assert_eq!(media_audit["kind"], 24242);
+        assert_eq!(media_audit["profile_id"], l1.profile_id);
+        assert_eq!(media_audit["did"], l1.did);
+        assert_eq!(media_audit["auto_sign_count"], 3);
+        assert_eq!(media_audit["grace_remaining_secs"], 840);
+
+        // Non-Nostr auto-sign actions omit `kind` cleanly
+        let chal_audit = build_auto_signed_audit_payload(
+            "https://snap.iyou.me",
+            "sign",
+            None,
+            &l1.profile_id,
+            &l1.did,
+            4,
+            839,
+        );
+        assert_eq!(chal_audit["origin"], "https://snap.iyou.me");
+        assert!(chal_audit.get("kind").is_none());
+
+        // 2. End-to-end JSON sign_event tag extraction -> grace policy evaluation
+        let upload_evt = serde_json::json!({
+            "kind": 24242,
+            "content": "Upload snap",
+            "tags": [["t", "upload"], ["x", "aa".repeat(32)], ["expiration", "1760000300"]]
+        });
+        let upload_tags = crate::grace::extract_nostr_event_tags(&upload_evt);
+        assert_eq!(
+            crate::grace::evaluate_signing_policy(
+                false,
+                15,
+                Some(600),
+                Some("https://snap.iyou.me"),
+                l1,
+                &crate::grace::SigningRequestKind::NostrEvent {
+                    kind: upload_evt["kind"].as_i64().unwrap(),
+                    tags: &upload_tags,
+                },
+            ),
+            crate::grace::PolicyDecision::AutoApprove
+        );
+
+        let delete_evt = serde_json::json!({
+            "kind": 24242,
+            "content": "Delete blob",
+            "tags": [["t", "delete"], ["x", "aa".repeat(32)]]
+        });
+        let delete_tags = crate::grace::extract_nostr_event_tags(&delete_evt);
+        assert_eq!(
+            crate::grace::evaluate_signing_policy(
+                false,
+                15,
+                Some(600),
+                Some("https://snap.iyou.me"),
+                l1,
+                &crate::grace::SigningRequestKind::NostrEvent {
+                    kind: delete_evt["kind"].as_i64().unwrap(),
+                    tags: &delete_tags,
+                },
+            ),
+            crate::grace::PolicyDecision::RequireExplicitConfirmation {
+                reason: "high_risk_nostr_kind",
+            }
+        );
+
+        let missing_t_evt = serde_json::json!({
+            "kind": 24242,
+            "content": "Missing action tag",
+            "tags": [["x", "aa".repeat(32)]]
+        });
+        let missing_t_tags = crate::grace::extract_nostr_event_tags(&missing_t_evt);
+        assert_eq!(
+            crate::grace::evaluate_signing_policy(
+                false,
+                15,
+                Some(600),
+                Some("https://snap.iyou.me"),
+                l1,
+                &crate::grace::SigningRequestKind::NostrEvent {
+                    kind: missing_t_evt["kind"].as_i64().unwrap(),
+                    tags: &missing_t_tags,
+                },
+            ),
+            crate::grace::PolicyDecision::RequireExplicitConfirmation {
+                reason: "non_routine_nostr_kind",
+            }
+        );
     }
 }
 

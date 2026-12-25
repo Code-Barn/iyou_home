@@ -48,9 +48,26 @@ pub const MAX_CLOCK_DRIFT_SECS: u64 = 30;
 /// Maximum offline challenge TTL permitted per SEC-004 (AUTH_FLOW_SPEC §18.3).
 pub const MAX_OFFLINE_CHALLENGE_TTL_SECS: u64 = 300;
 
-/// Nostr event kinds eligible for routine auto-sign during an active grace
-/// window from a trusted `https://*.iyou.me` origin.
-pub const ROUTINE_NOSTR_KINDS: &[i64] = &[1, 7];
+/// Nostr event kinds unconditionally eligible for routine auto-sign during an
+/// active grace window from a trusted `https://*.iyou.me` origin.
+///
+/// - `1`: NIP-01 short text note
+/// - `7`: NIP-25 reaction
+/// - `20`: NIP-68 photo snap / picture post
+/// - `22`: NIP-71 vertical short video / story
+/// - `1063`: NIP-94 Blossom media metadata
+/// - `30315`: NIP-38 ambient status pill
+pub const ROUTINE_NOSTR_KINDS: &[i64] = &[1, 7, 20, 22, 1063, 30315];
+
+/// Blossom BUD-02 / BUD-11 authorization event kind (`24242`).
+/// Eligible for routine auto-sign ONLY when its `t` tag(s) strictly specify a
+/// non-destructive action in `ROUTINE_BLOSSOM_AUTH_ACTIONS` and never `delete`.
+pub const BLOSSOM_AUTH_NOSTR_KIND: i64 = 24242;
+
+/// Non-destructive `t` tag actions permitted for auto-signing Blossom
+/// `kind: 24242` authorization events during an active grace window from a
+/// trusted `https://*.iyou.me` origin.
+pub const ROUTINE_BLOSSOM_AUTH_ACTIONS: &[&str] = &["upload", "get", "list"];
 
 /// Nostr event kinds that ALWAYS require explicit user confirmation.
 pub const HIGH_RISK_NOSTR_KINDS: &[i64] = &[0, 1112, 1604, 1605, 9113, 9114, 24133, 30023];
@@ -319,11 +336,77 @@ pub fn is_trusted_first_party_origin(origin: &str) -> bool {
 pub enum SigningRequestKind<'a> {
     SignChallenge { challenge: &'a str },
     OfflineChallengeVerify { ttl_secs: u64 },
-    NostrEvent { kind: i64 },
+    NostrEvent { kind: i64, tags: &'a [Vec<String>] },
     SignHandleClaim,
     SignCredential,
     PolyCredentialRequest,
     OmniGovernanceBallot,
+}
+
+/// Extract NIP-01 `tags` from a JSON Nostr event for fail-closed policy evaluation.
+///
+/// Non-string entries inside a tag array are mapped to `""` rather than dropped
+/// so malformed tags (e.g. `["t", 123]`) still present a `"t"` tag with an
+/// invalid action value and fail closed during evaluation.
+pub fn extract_nostr_event_tags(event: &serde_json::Value) -> Vec<Vec<String>> {
+    let Some(arr) = event.get("tags").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|tag| {
+            tag.as_array().map(|elems| {
+                elems
+                    .iter()
+                    .map(|e| e.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+/// Returns true if any `t` tag (case-insensitive tag name) specifies `"delete"`.
+pub fn has_blossom_delete_tag(tags: &[Vec<String>]) -> bool {
+    tags.iter().any(|tag| {
+        tag.first()
+            .map(|k| k.eq_ignore_ascii_case("t"))
+            .unwrap_or(false)
+            && tag
+                .get(1)
+                .map(|v| v.trim().eq_ignore_ascii_case("delete"))
+                .unwrap_or(false)
+    })
+}
+
+/// Strict fail-closed validator for BUD-02 / BUD-11 Blossom `kind: 24242`
+/// event tags eligible for grace auto-signing.
+///
+/// Requires:
+/// - At least one `["t", <action>]` tag.
+/// - Every `t` tag (case-insensitive tag name) uses exact lowercase `"t"` and
+///   a value in `ROUTINE_BLOSSOM_AUTH_ACTIONS` (`"upload"`, `"get"`, `"list"`).
+/// - Zero `delete`, empty, missing-value, or unknown `t` tags.
+pub fn is_routine_blossom_auth_tags(tags: &[Vec<String>]) -> bool {
+    let mut saw_routine_t = false;
+    for tag in tags {
+        let Some(key) = tag.first() else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("t") {
+            continue;
+        }
+        if key != "t" {
+            return false;
+        }
+        let Some(action) = tag.get(1) else {
+            return false;
+        };
+        let action_lower = action.to_ascii_lowercase();
+        if !ROUTINE_BLOSSOM_AUTH_ACTIONS.contains(&action_lower.as_str()) {
+            return false;
+        }
+        saw_routine_t = true;
+    }
+    saw_routine_t
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,13 +476,23 @@ pub fn evaluate_signing_policy(
                 reason: "credential_presentation",
             };
         }
-        SigningRequestKind::NostrEvent { kind } => {
+        SigningRequestKind::NostrEvent { kind, tags } => {
             if HIGH_RISK_NOSTR_KINDS.contains(kind) {
                 return PolicyDecision::RequireExplicitConfirmation {
                     reason: "high_risk_nostr_kind",
                 };
             }
-            if !ROUTINE_NOSTR_KINDS.contains(kind) {
+            if *kind == BLOSSOM_AUTH_NOSTR_KIND {
+                if !is_routine_blossom_auth_tags(tags) {
+                    return PolicyDecision::RequireExplicitConfirmation {
+                        reason: if has_blossom_delete_tag(tags) {
+                            "high_risk_nostr_kind"
+                        } else {
+                            "non_routine_nostr_kind"
+                        },
+                    };
+                }
+            } else if !ROUTINE_NOSTR_KINDS.contains(kind) {
                 return PolicyDecision::RequireExplicitConfirmation {
                     reason: "non_routine_nostr_kind",
                 };
@@ -593,7 +686,7 @@ mod tests {
                 Some(600),
                 Some("https://wun.iyou.me"),
                 &l1,
-                &SigningRequestKind::NostrEvent { kind: 1 },
+                &SigningRequestKind::NostrEvent { kind: 1, tags: &[] },
             ),
             PolicyDecision::Deny { code: "ERR_ENCLAVE_LOCKED", .. }
         ));
@@ -607,7 +700,7 @@ mod tests {
                     Some(600),
                     Some("https://wun.iyou.me"),
                     bad,
-                    &SigningRequestKind::NostrEvent { kind: 1 },
+                    &SigningRequestKind::NostrEvent { kind: 1, tags: &[] },
                 ),
                 PolicyDecision::Deny { code: "ERR_AIR_GAP_VIOLATION", .. }
             ));
@@ -617,8 +710,8 @@ mod tests {
         for routine in [
             SigningRequestKind::SignChallenge { challenge: "oidc-login-nonce-abc123" },
             SigningRequestKind::OfflineChallengeVerify { ttl_secs: 300 },
-            SigningRequestKind::NostrEvent { kind: 1 },
-            SigningRequestKind::NostrEvent { kind: 7 },
+            SigningRequestKind::NostrEvent { kind: 1, tags: &[] },
+            SigningRequestKind::NostrEvent { kind: 7, tags: &[] },
             SigningRequestKind::SignHandleClaim,
         ] {
             assert_eq!(
@@ -644,7 +737,7 @@ mod tests {
                     Some(600),
                     Some(origin),
                     &l1,
-                    &SigningRequestKind::NostrEvent { kind: 1 },
+                    &SigningRequestKind::NostrEvent { kind: 1, tags: &[] },
                 ),
                 PolicyDecision::RequireExplicitConfirmation { reason: "untrusted_origin" }
             );
@@ -670,7 +763,7 @@ mod tests {
                     Some(3000),
                     Some("https://wun.iyou.me"),
                     &l1,
-                    &SigningRequestKind::NostrEvent { kind: *high_kind },
+                    &SigningRequestKind::NostrEvent { kind: *high_kind, tags: &[] },
                 ),
                 PolicyDecision::RequireExplicitConfirmation { reason: "high_risk_nostr_kind" }
             );
@@ -726,7 +819,7 @@ mod tests {
                 Some(600),
                 Some("https://wun.iyou.me"),
                 &l1,
-                &SigningRequestKind::NostrEvent { kind: 1 },
+                &SigningRequestKind::NostrEvent { kind: 1, tags: &[] },
             ),
             PolicyDecision::RequireExplicitConfirmation { reason: "grace_disabled" }
         );
@@ -737,9 +830,236 @@ mod tests {
                 None,
                 Some("https://wun.iyou.me"),
                 &l1,
-                &SigningRequestKind::NostrEvent { kind: 1 },
+                &SigningRequestKind::NostrEvent { kind: 1, tags: &[] },
             ),
             PolicyDecision::RequireExplicitConfirmation { reason: "grace_expired" }
+        );
+    }
+
+    #[test]
+    fn test_evaluate_signing_policy_routine_media_stories_and_blossom_auth() {
+        let l1 = test_profile(1, 1, false);
+        let l2 = test_profile(2, 2, false);
+        let l0 = test_profile(0, 0, true);
+        let l3 = test_profile(3, 5, false);
+
+        let upload_tags = vec![
+            vec!["t".to_string(), "upload".to_string()],
+            vec!["x".to_string(), "ab".repeat(32)],
+            vec!["expiration".to_string(), "1750000300".to_string()],
+        ];
+        let get_tags = vec![
+            vec!["t".to_string(), "get".to_string()],
+            vec!["x".to_string(), "cd".repeat(32)],
+        ];
+        let list_tags = vec![vec!["t".to_string(), "list".to_string()]];
+
+        // 1. Active grace window + https://snap.iyou.me auto-approves kind 24242 (upload/get/list)
+        //    and routine media/story kinds 20, 22, 1063, 30315 for L1 and L2 personas.
+        for profile in [&l1, &l2] {
+            for origin in ["https://snap.iyou.me", "https://draw.iyou.me", "https://file.iyou.me"] {
+                for blossom_tags in [&upload_tags, &get_tags, &list_tags] {
+                    assert_eq!(
+                        evaluate_signing_policy(
+                            false,
+                            15,
+                            Some(600),
+                            Some(origin),
+                            profile,
+                            &SigningRequestKind::NostrEvent {
+                                kind: 24242,
+                                tags: blossom_tags,
+                            },
+                        ),
+                        PolicyDecision::AutoApprove,
+                        "Expected AutoApprove for kind 24242 tags {:?} from {}",
+                        blossom_tags,
+                        origin
+                    );
+                }
+
+                for media_kind in [20, 22, 1063, 30315] {
+                    assert_eq!(
+                        evaluate_signing_policy(
+                            false,
+                            15,
+                            Some(600),
+                            Some(origin),
+                            profile,
+                            &SigningRequestKind::NostrEvent {
+                                kind: media_kind,
+                                tags: &[],
+                            },
+                        ),
+                        PolicyDecision::AutoApprove,
+                        "Expected AutoApprove for routine media/story kind {} from {}",
+                        media_kind,
+                        origin
+                    );
+                }
+            }
+        }
+
+        // 2. Active grace window + https://snap.iyou.me MUST require explicit confirmation
+        //    for kind 24242 with ["t", "delete"] (including mixed-case or tag-smuggling attempts).
+        let delete_cases: Vec<Vec<Vec<String>>> = vec![
+            vec![
+                vec!["t".to_string(), "delete".to_string()],
+                vec!["x".to_string(), "ab".repeat(32)],
+            ],
+            vec![vec!["t".to_string(), "DELETE".to_string()]],
+            vec![
+                vec!["t".to_string(), "upload".to_string()],
+                vec!["t".to_string(), "delete".to_string()],
+            ],
+        ];
+        for tags in &delete_cases {
+            assert_eq!(
+                evaluate_signing_policy(
+                    false,
+                    60,
+                    Some(3000),
+                    Some("https://snap.iyou.me"),
+                    &l1,
+                    &SigningRequestKind::NostrEvent { kind: 24242, tags },
+                ),
+                PolicyDecision::RequireExplicitConfirmation {
+                    reason: "high_risk_nostr_kind",
+                },
+                "Blossom delete tags {:?} must never auto-sign",
+                tags
+            );
+        }
+
+        // 3. Kind 24242 with missing, empty, unknown, or non-canonical `t` tag MUST require confirmation.
+        let invalid_t_cases: Vec<Vec<Vec<String>>> = vec![
+            vec![],
+            vec![vec!["x".to_string(), "ab".repeat(32)]],
+            vec![vec!["t".to_string()]],
+            vec![vec!["t".to_string(), "".to_string()]],
+            vec![vec!["t".to_string(), "mirror".to_string()]],
+            vec![vec!["t".to_string(), "unknown".to_string()]],
+            vec![vec!["T".to_string(), "upload".to_string()]],
+            vec![
+                vec!["t".to_string(), "upload".to_string()],
+                vec!["t".to_string(), "unknown".to_string()],
+            ],
+        ];
+        for tags in &invalid_t_cases {
+            assert_eq!(
+                evaluate_signing_policy(
+                    false,
+                    60,
+                    Some(3000),
+                    Some("https://snap.iyou.me"),
+                    &l1,
+                    &SigningRequestKind::NostrEvent { kind: 24242, tags },
+                ),
+                PolicyDecision::RequireExplicitConfirmation {
+                    reason: "non_routine_nostr_kind",
+                },
+                "Blossom non-routine/missing t tags {:?} must require explicit confirmation",
+                tags
+            );
+        }
+
+        // 4. Untrusted origins (https://evil.example, http://localhost:8034) ALWAYS require confirmation.
+        for bad_origin in [
+            Some("https://evil.example"),
+            Some("http://localhost:8034"),
+            None,
+        ] {
+            for req in [
+                SigningRequestKind::NostrEvent { kind: 24242, tags: &upload_tags },
+                SigningRequestKind::NostrEvent { kind: 20, tags: &[] },
+                SigningRequestKind::NostrEvent { kind: 22, tags: &[] },
+                SigningRequestKind::NostrEvent { kind: 1063, tags: &[] },
+                SigningRequestKind::NostrEvent { kind: 30315, tags: &[] },
+            ] {
+                assert_eq!(
+                    evaluate_signing_policy(false, 60, Some(3000), bad_origin, &l1, &req),
+                    PolicyDecision::RequireExplicitConfirmation {
+                        reason: "untrusted_origin",
+                    },
+                    "Untrusted origin {:?} must require confirmation for {:?}",
+                    bad_origin,
+                    req
+                );
+            }
+        }
+
+        // 5. Locked enclave always fails closed with ERR_ENCLAVE_LOCKED even for trusted snap origin.
+        for req in [
+            SigningRequestKind::NostrEvent { kind: 24242, tags: &upload_tags },
+            SigningRequestKind::NostrEvent { kind: 20, tags: &[] },
+            SigningRequestKind::NostrEvent { kind: 22, tags: &[] },
+            SigningRequestKind::NostrEvent { kind: 1063, tags: &[] },
+            SigningRequestKind::NostrEvent { kind: 30315, tags: &[] },
+        ] {
+            assert!(
+                matches!(
+                    evaluate_signing_policy(
+                        true,
+                        60,
+                        Some(3000),
+                        Some("https://snap.iyou.me"),
+                        &l1,
+                        &req,
+                    ),
+                    PolicyDecision::Deny {
+                        code: "ERR_ENCLAVE_LOCKED",
+                        ..
+                    }
+                ),
+                "Locked enclave must fail closed for {:?}",
+                req
+            );
+        }
+
+        // 6. Level 0 Anchor and Level 3 personas remain air-gapped for media/Blossom kinds.
+        for bad_profile in [&l0, &l3] {
+            for req in [
+                SigningRequestKind::NostrEvent { kind: 24242, tags: &upload_tags },
+                SigningRequestKind::NostrEvent { kind: 20, tags: &[] },
+            ] {
+                assert!(matches!(
+                    evaluate_signing_policy(
+                        false,
+                        60,
+                        Some(3000),
+                        Some("https://snap.iyou.me"),
+                        bad_profile,
+                        &req,
+                    ),
+                    PolicyDecision::Deny {
+                        code: "ERR_AIR_GAP_VIOLATION",
+                        ..
+                    }
+                ));
+            }
+        }
+
+        // 7. JSON tag extraction fails closed on malformed non-string tag values.
+        let malformed_event = serde_json::json!({
+            "kind": 24242,
+            "tags": [["t", 123], ["t", "upload"]]
+        });
+        let extracted = extract_nostr_event_tags(&malformed_event);
+        assert_eq!(
+            evaluate_signing_policy(
+                false,
+                60,
+                Some(3000),
+                Some("https://snap.iyou.me"),
+                &l1,
+                &SigningRequestKind::NostrEvent {
+                    kind: 24242,
+                    tags: &extracted,
+                },
+            ),
+            PolicyDecision::RequireExplicitConfirmation {
+                reason: "non_routine_nostr_kind",
+            }
         );
     }
 }
