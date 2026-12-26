@@ -1196,6 +1196,24 @@ When onboarding a new satellite, verify these items before marking it as aligned
 - [ ] `SESSION_COOKIE_SECURE = not DEBUG` and `SESSION_COOKIE_DOMAIN` properly scoped
 - [ ] `decode_public_key()` supports `did:web:` via SHA-256 64-hex nodeprep mapping (§11.1)
 - [ ] `create_user()` and `update_user()` invoke `_sync_session_identity_meta(claims)` (§11.2)
+- [ ] Isolated CSRF cookie (`CSRF_COOKIE_NAME = "<slug>_csrftoken"`, `CSRF_COOKIE_HTTPONLY = False`), `<meta name="csrf-token" content="{{ csrf_token }}">` in `base.html`, `@ensure_csrf_cookie` on JS-mutation entry views, and `window.getCsrfToken()` used in all frontend scripts (§12)
+
+---
+
+## 12. Isolated CSRF Cookie & Client Token Contract
+
+Because all satellites share `127.0.0.1` in local development and run under `*.iyou.me` in production, every satellite isolates its CSRF cookie namespace:
+
+1. **Django Settings (`config/settings.py`):**
+   - Set `CSRF_COOKIE_NAME = "<slug>_csrftoken"` (host-only: `CSRF_COOKIE_DOMAIN = None`) and `CSRF_COOKIE_HTTPONLY = False` so `window.getCsrfToken()` can read the app's isolated cookie cleanly.
+2. **Base Template & Entry Views:**
+   - Include `<meta name="csrf-token" content="{{ csrf_token }}">` inside `<head>` of `templates/base.html`.
+   - Any entry view whose frontend JS fires `POST`/`DELETE` requests without rendering a `{% csrf_token %}` form MUST decorate the view with `@ensure_csrf_cookie`.
+3. **Canonical Layer 0 / Layer 1 Stamps:**
+   - `scripts/generate_templates.py` automatically stamps `data-iyou-slug="<slug>"` and `data-csrf-cookie="<slug>_csrftoken"` on both `#sovereign-ecosystem-topbar` (Layer 0, covering `PRESERVE_LAYER_1_APPS`) and `#layer-1-standard-header` (Layer 1).
+4. **Canonical Client Resolution (`window.getCsrfToken()`):**
+   - Frontend scripts MUST call `window.getCsrfToken()` (provided by `bridge_client.js`) and MUST NEVER hardcode `csrftoken`.
+   - Resolution priority: `<meta name="csrf-token">` (ignoring `"NOTPROVIDED"`) → `input[name="csrfmiddlewaretoken"]` → explicit cookie name (`arg` / `window.CSRF_COOKIE_NAME` / `[data-csrf-cookie]`) → slug-derived `<slug>_csrftoken` (`window.IYOU_APP_SLUG` / `[data-iyou-slug]` / `*.iyou.me` hostname) → default `csrftoken` → unambiguous single `*_csrftoken` cookie fallback (returns `""` if multiple `*_csrftoken` cookies coexist without a slug/meta hint).
 
 ---
 

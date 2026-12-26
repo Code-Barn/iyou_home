@@ -42,6 +42,15 @@ SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
 SESSION_COOKIE_HTTPONLY = True
 CSRF_COOKIE_HTTPONLY = False
+```
+
+#### Isolated CSRF Cookie & Client Token Contract
+
+- Every satellite MUST set `CSRF_COOKIE_NAME = "<slug>_csrftoken"` and `CSRF_COOKIE_HTTPONLY = False` (or inject `<meta name="csrf-token" content="{{ csrf_token }}">` in `templates/base.html`).
+- Any entry view whose JavaScript issues `POST`/`DELETE` requests without a rendered `{% csrf_token %}` form MUST decorate the view with `@ensure_csrf_cookie` and include `<meta name="csrf-token" content="{{ csrf_token }}">` in `templates/base.html`.
+- Frontend scripts MUST call `window.getCsrfToken()` (provided by canonical `bridge_client.js`) and MUST NEVER hardcode `csrftoken`. Layer 0 (`#sovereign-ecosystem-topbar`) and Layer 1 (`#layer-1-standard-header`) automatically stamp `data-iyou-slug` and `data-csrf-cookie`.
+
+```python
 
 # OIDC Client Configuration (PKCE Public Client)
 OIDC_RP_CLIENT_ID = env("OIDC_RP_CLIENT_ID", default=f"iyou-{APP_SLUG}-satellite-client")
@@ -87,7 +96,13 @@ urlpatterns = [
     path("accounts/login/", PKCEOIDCAuthenticationRequestView.as_view()),
     path("accounts/logout/", PKCEOIDCLogoutView.as_view()),
 ]
+
+# Cryptographically Verified Persona Switching (L1 <-> L2+ session re-anchoring)
+from apps.core.persona_switch import persona_switch_urlpatterns
+urlpatterns += persona_switch_urlpatterns()
 ```
+
+> Copy `docs/ecosystem_shared/persona_switch.py` into `apps/core/persona_switch.py` (never use `@csrf_exempt`). Mounts `POST /api/auth/persona-switch/challenge/` and `POST /api/auth/persona-switch/` with Ed25519 verification, `request.session.flush()`, and zero L1→L2 admin privilege bleed.
 
 ---
 

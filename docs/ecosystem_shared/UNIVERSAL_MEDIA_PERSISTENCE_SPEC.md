@@ -139,11 +139,22 @@ Because Mobile Safari PWA uploads, untethered mobile Mesh Browser uploads, and D
 
 ---
 
-## 5. Satellite Implementation Checklist
+## 5. Isolated CSRF Cookie & Client Token Contract
+
+Because Step 3 (`POST /api/v1/blossom/authorize/`) is a CSRF-protected authenticated Django endpoint on satellites with isolated cookies (`<slug>_csrftoken`):
+
+1. **Settings:** Every satellite sets `CSRF_COOKIE_NAME = "<slug>_csrftoken"` and `CSRF_COOKIE_HTTPONLY = False` (host-only, `CSRF_COOKIE_DOMAIN = None`).
+2. **Entry Views & `base.html`:** Any view whose uploader JS triggers `POST /api/v1/blossom/authorize/` (or any `POST`/`DELETE` without an inline `{% csrf_token %}` form) MUST be decorated with `@ensure_csrf_cookie` and include `<meta name="csrf-token" content="{{ csrf_token }}">` in `templates/base.html`.
+3. **Frontend Token Lookup:** Uploaders and satellite JS MUST obtain `X-CSRFToken` exclusively via `window.getCsrfToken()` (never hardcoding `csrftoken`), which resolves in strict priority order: `<meta name="csrf-token">` → `input[name="csrfmiddlewaretoken"]` → explicit cookie (`arg` / `window.CSRF_COOKIE_NAME` / `[data-csrf-cookie]`) → `<slug>_csrftoken` (`window.IYOU_APP_SLUG` / `[data-iyou-slug]` / `*.iyou.me` hostname) → `csrftoken` → unambiguous single `*_csrftoken` cookie fallback.
+
+---
+
+## 6. Satellite Implementation Checklist
 
 - [ ] Compute SHA-256 client-side before requesting authorization.
 - [ ] Check `window.bridgeClient?.isBridgeConnected()` first (Step 1), then `window.nostr?.signEvent` (Step 2), then `POST /api/v1/blossom/authorize/` (Step 3).
 - [ ] Emit `credentials: "omit"` and exact `Content-Type` on every browser `PUT https://cdn.iyou.me/upload`.
 - [ ] Never accept or write raw binary uploads in Django views.
 - [ ] Keep `POST /api/v1/blossom/authorize/` strictly authenticated, CSRF-protected, SHA-256-validated, and `Cache-Control: no-store`.
+- [ ] Decorate JS-mutation entry views with `@ensure_csrf_cookie`, include `<meta name="csrf-token" content="{{ csrf_token }}">` in `templates/base.html`, and read `X-CSRFToken` via `window.getCsrfToken()`.
 - [ ] Mirror non-blocking to `http://127.0.0.1:9002/upload` when `window.bridgeClient.getConnectionState() === "DESKTOP_BRIDGE"`.

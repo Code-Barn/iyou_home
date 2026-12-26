@@ -217,7 +217,31 @@ The canonical inline listener in `_persona_enclave.html` (guarded by `window.__m
 
 ---
 
-## 9. Document History
+## 9. Cryptographically Verified Persona Session Re-Anchoring (`persona_switch.py`)
+
+Switching active personas (`L1 ↔ L2+`) MUST swap the satellite's real Django session without identity bleed, without unsigned session takeover, and without Layer 1 header split-brain.
+
+### 9.1 Canonical 2-Step Ed25519 Challenge-Response Protocol
+Satellites mount the shared module `docs/ecosystem_shared/persona_switch.py` (`persona_switch_urlpatterns()`) exposing two strictly `@login_required`, `@require_POST`, **CSRF-protected** (never `@csrf_exempt`) endpoints:
+
+1. **`POST /api/auth/persona-switch/challenge/`** — Accepts `{"target_did": "did:key:z...", "level": <int >= 1>}`. Rejects Managed Tier 1 (`did:web:`) and Level 0 Anchor (`level <= 0`) fail-closed (`HTTP 403`). Mints a 32-byte single-use hex nonce (`60s` TTL) stored in `request.session["persona_switch_challenge"]` bound to `target_did`, `level`, and `request.get_host()`. Returns `{"challenge": "<nonce>", "target_did": "...", "expires_at": <ts>}` with `Cache-Control: no-store`.
+2. **Enclave Signature (`bridgeClient.signChallenge(nonce)`):** Browser requests a W3C Verifiable Presentation / Ed25519 signature over `nonce` from the target DID via `:9001` (`type: "sign"` → `"signature"` / `"signed"`) or `__IYOU_NATIVE_BRIDGE__`.
+3. **`POST /api/auth/persona-switch/`** — Pops `request.session["persona_switch_challenge"]` (single-use), verifies non-expiry, `target_did`, `origin`, and Ed25519 signature against the `0xed01` multicodec public key decoded from `target_did`. On valid proof:
+   - Calls `User.objects.get_or_create(username=target_did)` with `set_unusable_password()` on creation.
+   - Re-evaluates `ADMIN_DID` / `SOVEREIGN_ADMIN_DID` strictly for `target_did` so L1 admin privileges never bleed to L2 burners.
+   - Calls **`request.session.flush()`** before `login(request, target_user, ...)` so zero stale User A session keys (`user_handle`, `user_npub`, `noti_bell_token`, `dep.*`) survive.
+   - Populates fresh RFC-007 session keys, runs fail-open `iyou_link` hydration, and returns `{"success": true, "did": target_did, "handle": ..., "level": level}`.
+
+### 9.2 Zero Split-Brain Header Invariant
+- `bridge_client.js` MUST NEVER repaint `#active-persona-display-name` / `#active-persona-level` or dispatch `meshProfileSync` for a DID that differs from `window.CURRENT_SESSION_DID`.
+- Explicit clicks in `#persona-list-container` trigger the 2-step flow and perform a full `window.location.reload()` on `200 OK` (clearing stale caches first).
+- Unsolicited `profile_sync` events for a different DID keep the header truthful to `CURRENT_SESSION_DID` and surface a 1-tap `[ Sync Session to <persona> ]` action pill inside the dropdown.
+- If a satellite returns `404` on `/api/auth/persona-switch/challenge/`, the dropdown surfaces `"Sign in again to switch personas on this app."` without falsely repainting the header.
+
+---
+
+## 10. Document History
 
 - **2026-12-06 (v1.0.0):** Initial canonical specification (`OMNI-IDENTITY-ENCLAVE-V1`) codifying the unified lexicon, single-owner boundary matrix, `auth_pkce.py` `by-did` session hydration, `identity_context.py`, extensible `_persona_enclave.html`, app-agnostic `bridge_client.js`, and unified in-memory `trust_lens.js`.
 - **2026-12-07 (v1.1.0):** Codified **§2.3 L1/L2 Public Indistinguishability Invariant** (equal standing for `L1`/`L2`, `public_role` restricted to `L3`/`L4`, `L1` vs. `L2` confined strictly to private self-view and pairwise Selective Disclosure / Trust Lens) and clarified §4.1 (`GET /api/deck/by-did/<did>/` returning `persona_level: null` for `L1`/`L2`).
+- **2026-12-25 (v1.2.0):** Codified **§9 Cryptographically Verified Persona Session Re-Anchoring (`persona_switch.py`)** (2-step Ed25519 challenge-response, strict CSRF, `session.flush()`, zero L1→L2 admin bleed, and zero split-brain header invariant).

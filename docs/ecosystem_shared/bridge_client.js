@@ -68,17 +68,165 @@
             .replace(/>/g, '&gt;');
     }
 
-    function getCookie(name) {
-        var match = document.cookie.match(new RegExp("(^| )" + name + "=([^;]+)"));
-        return match ? decodeURIComponent(match[2]) : "";
+    function readCookie(name) {
+        if (!name || typeof document === "undefined" || !document || !document.cookie) {
+            return "";
+        }
+        var target = String(name).trim();
+        if (!target) return "";
+        var pairs = String(document.cookie).split(";");
+        for (var i = 0; i < pairs.length; i++) {
+            var part = pairs[i];
+            var eqIdx = part.indexOf("=");
+            if (eqIdx === -1) continue;
+            var cookieKey = part.slice(0, eqIdx).trim();
+            if (cookieKey === target) {
+                var rawVal = part.slice(eqIdx + 1).trim();
+                try {
+                    return decodeURIComponent(rawVal);
+                } catch (e) {
+                    return rawVal;
+                }
+            }
+        }
+        return "";
     }
 
-    function getCsrfToken() {
-        var cookieToken = getCookie("csrftoken");
-        if (cookieToken && cookieToken.length >= 32) return cookieToken;
-        var input = document.querySelector("[name=csrfmiddlewaretoken]");
-        var inputToken = input && input.value ? input.value : "";
-        if (inputToken && inputToken.length >= 32) return inputToken;
+    function getCookie(name) {
+        return readCookie(name);
+    }
+
+    function _cleanCsrfToken(value) {
+        if (value === null || value === undefined) return "";
+        var trimmed = String(value).trim();
+        if (!trimmed || trimmed.toUpperCase() === "NOTPROVIDED") return "";
+        return trimmed;
+    }
+
+    function _resolveAppSlugForCsrf() {
+        if (typeof window !== "undefined" && window && typeof window.IYOU_APP_SLUG === "string") {
+            var explicitSlug = window.IYOU_APP_SLUG.trim().toLowerCase();
+            if (explicitSlug && /^[a-z0-9_-]+$/.test(explicitSlug)) {
+                return explicitSlug;
+            }
+        }
+        if (typeof document !== "undefined" && document && typeof document.querySelector === "function") {
+            var slugEl = document.querySelector("[data-iyou-slug]");
+            if (slugEl && typeof slugEl.getAttribute === "function") {
+                var domSlug = String(slugEl.getAttribute("data-iyou-slug") || "").trim().toLowerCase();
+                if (domSlug && /^[a-z0-9_-]+$/.test(domSlug)) {
+                    return domSlug;
+                }
+            }
+        }
+        if (typeof window !== "undefined" && window && window.location && window.location.hostname) {
+            var host = String(window.location.hostname).trim().toLowerCase().replace(/\.+$/, "");
+            if (host === "iyou.me" || host === "www.iyou.me") {
+                return "idp";
+            }
+            if (host.length > 8 && host.slice(-8) === ".iyou.me") {
+                var prefix = host.slice(0, -8);
+                var labels = prefix.split(".");
+                var appLabel = labels[labels.length - 1] || "";
+                if (!appLabel || appLabel === "www") {
+                    return "idp";
+                }
+                if (/^[a-z0-9_-]+$/.test(appLabel)) {
+                    return appLabel;
+                }
+            }
+        }
+        return "";
+    }
+
+    /**
+     * Canonical fleet-wide isolated CSRF token resolver.
+     * Priority:
+     *  1. <meta name="csrf-token" content="..."> (ignoring "NOTPROVIDED")
+     *  2. input[name="csrfmiddlewaretoken"] (ignoring "NOTPROVIDED")
+     *  3. Explicit cookie name (arg -> window.CSRF_COOKIE_NAME -> [data-csrf-cookie])
+     *  4. Slug-derived <slug>_csrftoken (window.IYOU_APP_SLUG -> [data-iyou-slug] -> *.iyou.me host)
+     *  5. Default "csrftoken" cookie
+     *  6. Unambiguous single *_csrftoken cookie fallback (returns "" if > 1 exist)
+     */
+    function getCsrfToken(explicitCookieName) {
+        var doc = (typeof document !== "undefined" && document) ? document : null;
+
+        // 1. Meta tag
+        if (doc && typeof doc.querySelector === "function") {
+            var metaEl = doc.querySelector('meta[name="csrf-token"]');
+            if (metaEl && typeof metaEl.getAttribute === "function") {
+                var metaToken = _cleanCsrfToken(metaEl.getAttribute("content"));
+                if (metaToken) return metaToken;
+            }
+        }
+
+        // 2. Hidden form input
+        if (doc && typeof doc.querySelector === "function") {
+            var inputEl = doc.querySelector('input[name="csrfmiddlewaretoken"]');
+            if (inputEl && inputEl.value) {
+                var inputToken = _cleanCsrfToken(inputEl.value);
+                if (inputToken) return inputToken;
+            }
+        }
+
+        // 3. Explicit cookie name (argument -> window.CSRF_COOKIE_NAME -> [data-csrf-cookie])
+        var configuredCookie = "";
+        if (typeof explicitCookieName === "string" && explicitCookieName.trim()) {
+            configuredCookie = explicitCookieName.trim();
+        } else if (typeof window !== "undefined" && window && typeof window.CSRF_COOKIE_NAME === "string" && window.CSRF_COOKIE_NAME.trim()) {
+            configuredCookie = window.CSRF_COOKIE_NAME.trim();
+        } else if (doc && typeof doc.querySelector === "function") {
+            var csrfEl = doc.querySelector("[data-csrf-cookie]");
+            if (csrfEl && typeof csrfEl.getAttribute === "function") {
+                configuredCookie = String(csrfEl.getAttribute("data-csrf-cookie") || "").trim();
+            }
+        }
+        if (configuredCookie) {
+            var explicitToken = _cleanCsrfToken(readCookie(configuredCookie));
+            if (explicitToken) return explicitToken;
+        }
+
+        // 4. Slug-derived <slug>_csrftoken cookie
+        var slug = _resolveAppSlugForCsrf();
+        if (slug) {
+            var slugToken = _cleanCsrfToken(readCookie(slug + "_csrftoken"));
+            if (slugToken) return slugToken;
+        }
+
+        // 5. Standard default cookie
+        var defaultToken = _cleanCsrfToken(readCookie("csrftoken"));
+        if (defaultToken) return defaultToken;
+
+        // 6. Unambiguous single *_csrftoken cookie fallback
+        if (doc && doc.cookie) {
+            var pairs = String(doc.cookie).split(";");
+            var matchedNames = {};
+            var matchedList = [];
+            for (var i = 0; i < pairs.length; i++) {
+                var part = pairs[i];
+                var eqIdx = part.indexOf("=");
+                if (eqIdx === -1) continue;
+                var key = part.slice(0, eqIdx).trim();
+                if (!/^[a-z0-9_-]+_csrftoken$/i.test(key)) continue;
+                var rawVal = part.slice(eqIdx + 1).trim();
+                var decoded = rawVal;
+                try {
+                    decoded = decodeURIComponent(rawVal);
+                } catch (e) { /* keep rawVal */ }
+                var cleanVal = _cleanCsrfToken(decoded);
+                if (!cleanVal) continue;
+                var lowerKey = key.toLowerCase();
+                if (!matchedNames[lowerKey]) {
+                    matchedNames[lowerKey] = true;
+                    matchedList.push(cleanVal);
+                }
+            }
+            if (matchedList.length === 1) {
+                return matchedList[0];
+            }
+        }
+
         return "";
     }
 
@@ -315,6 +463,7 @@
 
     function TauriBridgeClient() {
         this.socket = null;
+        this._activeSocket = null;             // authoritative socket reference guarding all async callbacks
         this.connectionLock = "IDLE"; // IDLE | CONNECTING | OPEN
         this._transportMode = "none"; // none | native | websocket
         this._nativeAdapterSocket = null;
@@ -343,7 +492,10 @@
         this._personaQueryTimer = null;        // enclave persona list query timeout
         this._personaQueryActive = false;      // waiting on an enclave persona list response
         this._isSwitchingPersona = false;      // in-flight mutex lock for /api/auth/persona-switch/
+        this._manualPersonaSwitch = false;     // true only when user explicitly clicked a persona in dropdown
         this._lastSwitchedProfileId = null;    // frame deduplication cache
+        this._pendingSwitchProfile = null;     // unsolicited enclave profile differing from CURRENT_SESSION_DID
+        this._personaSwitchNotice = null;      // inline status/error notice inside persona dropdown
         this._remoteDeckCache = new Map();     // in-memory cache for mobile/remote by-did lookups
         this._remoteDeckInFlight = new Map();  // single-flight dedupe for remote by-did lookups
         this._visibilityReconnectBound = false;
@@ -408,6 +560,38 @@
         }
         if (this.isMobileTouchDevice()) return "MOBILE_HANDOFF";
         return "DESKTOP_OFFLINE";
+    };
+
+    TauriBridgeClient.prototype._hasSovereignSession = function () {
+        if (this.isManagedTierSession()) return false;
+        var sessionDid = (typeof window !== "undefined" && typeof window.CURRENT_SESSION_DID === "string")
+            ? window.CURRENT_SESSION_DID.trim()
+            : "";
+        if (sessionDid.indexOf("did:key:") === 0) return true;
+        var wrapper = (typeof document !== "undefined" && document && typeof document.getElementById === "function")
+            ? document.getElementById("persona-switcher-container")
+            : null;
+        if (wrapper && typeof wrapper.getAttribute === "function") {
+            var domDid = String(wrapper.getAttribute("data-session-did") || "").trim();
+            if (domDid.indexOf("did:key:") === 0) return true;
+            var tierAttr = String(wrapper.getAttribute("data-account-tier") || "").trim().toLowerCase();
+            if (tierAttr === "sovereign" && domDid) return true;
+        }
+        return false;
+    };
+
+    TauriBridgeClient.prototype._autoConnectDesktopIfSovereign = function () {
+        if (this.isManagedTierSession()) {
+            this._setBridgeStatusPill("MANAGED_CLOUD");
+            return;
+        }
+        if (this.isNativeBridgeAvailable()) {
+            this.connect();
+            return;
+        }
+        if (!this.isMobileTouchDevice() && this._hasSovereignSession()) {
+            this.connect();
+        }
     };
 
     TauriBridgeClient.prototype._bindVisibilityReconnect = function () {
@@ -1037,9 +1221,13 @@
         this._setBridgeStatusPill("CONNECTING");
         try {
             var socket = new WebSocket(bridgeUrl);
+            this._activeSocket = socket;
             var connected = false;
             var connectTimeout = setTimeout(function () {
+                if (self._activeSocket !== socket) return;
                 if (!connected) {
+                    self._activeSocket = null;
+                    self.socket = null;
                     self.connectionLock = "IDLE";
                     try { socket.close(); } catch (x) { /* ignore */ }
                     self._rejectOpenWaiters(new Error("Bridge WebSocket connection timed out"));
@@ -1049,6 +1237,7 @@
             }, CONNECTION_TIMEOUT);
 
             socket.onopen = function () {
+                if (self._activeSocket !== socket) return;
                 connected = true;
                 clearTimeout(connectTimeout);
                 self._transportMode = "websocket";
@@ -1061,15 +1250,23 @@
                     window.updateMobileBridgeHealth(true);
                 }
                 if (self.pendingSignedPayload) return;
-                socket.send(JSON.stringify({ type: "get_profile" }));
-                self.queryVaultPersonas();
+                try {
+                    socket.send(JSON.stringify({ type: "get_profile" }));
+                } catch (e) { /* ignore */ }
+                // Force-dispatch list_profiles/LIST_PERSONAS even if queryVaultPersonas()
+                // already set _personaQueryActive = true before socket opened.
+                self.queryVaultPersonas({ force: true });
             };
             socket.onmessage = function (event) {
+                if (self._activeSocket !== socket) return;
                 self._handleMessage(event.data);
             };
             socket.onerror = function () {
+                if (self._activeSocket !== socket) return;
                 clearTimeout(connectTimeout);
                 if (!connected) {
+                    self._activeSocket = null;
+                    self.socket = null;
                     self.connectionLock = "IDLE";
                     self._rejectOpenWaiters(new Error("Bridge WebSocket connection error"));
                     if (self._personaQueryActive) self.markPersonaBridgeOffline();
@@ -1078,7 +1275,9 @@
                 }
             };
             socket.onclose = function () {
+                if (self._activeSocket !== socket) return;
                 clearTimeout(connectTimeout);
+                self._activeSocket = null;
                 self.socket = null;
                 window.activeFeedSocket = null;
                 self.connectionLock = "IDLE";
@@ -1092,6 +1291,7 @@
                 if (self._personaQueryActive) self.markPersonaBridgeOffline();
             };
         } catch (err) {
+            this._activeSocket = null;
             this.connectionLock = "IDLE";
             this._rejectOpenWaiters(err);
             if (this._personaQueryActive) self.markPersonaBridgeOffline();
@@ -1122,16 +1322,29 @@
 
         if (this.socket && typeof WebSocket !== "undefined" && this.socket.readyState === WebSocket.OPEN) {
             this._setBridgeStatusPill("DESKTOP_BRIDGE");
+            try {
+                this.socket.send(JSON.stringify({ type: "get_profile" }));
+            } catch (e) { /* ignore */ }
+            this.queryVaultPersonas({ force: true, silent: !!options.silent });
             return Promise.resolve(this.socket);
         }
 
-        if (this.socket && typeof this.socket.close === "function") {
-            try { this.socket.close(); } catch (e) { /* ignore */ }
-        }
+        var oldSocket = this.socket || this._activeSocket;
+        this._activeSocket = null;
         this.socket = null;
         this.connectionLock = "IDLE";
-        this._personaQueryActive = !options.silent;
-        this.renderConnectingCard();
+        if (oldSocket && typeof oldSocket.close === "function") {
+            try { oldSocket.close(); } catch (e) { /* ignore */ }
+        }
+        this._personaQueryActive = false;
+        if (this._personaQueryTimer) {
+            clearTimeout(this._personaQueryTimer);
+            this._personaQueryTimer = null;
+        }
+        var hasPopulatedPersonas = !!(typeof window !== "undefined" && Array.isArray(window.enclavePersonas) && window.enclavePersonas.length > 0);
+        if (!options.silent || !hasPopulatedPersonas) {
+            this.renderConnectingCard();
+        }
         this._setBridgeStatusPill("CONNECTING");
 
         var self = this;
@@ -1140,7 +1353,9 @@
                 return sock;
             })
             .catch(function () {
-                self.markPersonaBridgeOffline();
+                if (!self.isBridgeConnected()) {
+                    self.markPersonaBridgeOffline();
+                }
                 return null;
             });
     };
@@ -1159,6 +1374,14 @@
 
     TauriBridgeClient.prototype.updateActivePersonaUI = function (profile) {
         if (!profile) return;
+        // Zero Split-Brain Invariant: never repaint the Layer 1 header to a different DID
+        // while Django's server-rendered session is still anchored to CURRENT_SESSION_DID.
+        var sessionDid = (typeof window !== "undefined" && typeof window.CURRENT_SESSION_DID === "string")
+            ? window.CURRENT_SESSION_DID.trim()
+            : "";
+        if (sessionDid && profile.did && String(profile.did).trim() !== sessionDid) {
+            return;
+        }
         if (profile && profile.did) {
             try {
                 localStorage.setItem(OMNI_ACTIVE_PERSONA_KEY, JSON.stringify({
@@ -1215,78 +1438,204 @@
     };
 
     /**
-     * Realign the Django session with the enclave's newly-activated persona.
-     * Fires whenever the bridge reports a persona whose DID diverges from the
-     * server-rendered session DID (`window.CURRENT_SESSION_DID`). On success the
-     * session is re-anchored to the persona's isolated link deck; the page is
-     * refreshed except on the dashboard, which self-heals via the
-     * `persona:session-reanchored` event so the bridge socket is never dropped.
+     * Realign the Django session with a cryptographically verified 2-step
+     * Ed25519 challenge-response against the active satellite backend:
+     *   1. POST /api/auth/persona-switch/challenge/ (CSRF-protected)
+     *   2. Sign returned nonce with target DID via :9001 / __IYOU_NATIVE_BRIDGE__
+     *   3. POST /api/auth/persona-switch/ with signed VP/signature (CSRF-protected)
+     *   4. Clear stale client caches and reload page cleanly on 200 OK.
+     *
+     * Zero Split-Brain Invariant: never repaints the header to `profile.did`
+     * before the backend verifies the signature and flushes/swaps the session.
      */
-    TauriBridgeClient.prototype.handlePersonaChanged = function (profile) {
-        if (!profile) return;
-        var did = profile.did || profile.active_did || "";
-        var sessionDid = (typeof window.CURRENT_SESSION_DID === "string") ? window.CURRENT_SESSION_DID : "";
-        if (!did || !sessionDid || did === sessionDid) return;
+    TauriBridgeClient.prototype._setPersonaSwitchNotice = function (message, isError) {
+        this._personaSwitchNotice = message ? { message: String(message), isError: !!isError } : null;
+        if (typeof window !== "undefined" && Array.isArray(window.enclavePersonas) && window.enclavePersonas.length > 0) {
+            this.renderPersonaDropdownList(window.enclavePersonas);
+        } else {
+            var container = (typeof document !== "undefined" && document && typeof document.getElementById === "function")
+                ? document.getElementById("persona-list-container")
+                : null;
+            if (container && message) {
+                var tone = isError
+                    ? "bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200"
+                    : "bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200";
+                container.innerHTML =
+                    '<div id="persona-switch-notice" class="mx-2 my-1.5 px-2.5 py-2 rounded-lg border text-[11px] font-mono ' + tone + '">' +
+                    escapeHtml(message) +
+                    '</div>';
+            }
+        }
+    };
+
+    TauriBridgeClient.prototype.confirmPendingPersonaSwitch = function () {
+        if (!this._pendingSwitchProfile) return Promise.resolve(null);
+        return this.handlePersonaChanged(this._pendingSwitchProfile, { manualSwitch: true });
+    };
+
+    TauriBridgeClient.prototype.handlePersonaChanged = function (profile, options) {
+        options = options || {};
+        if (!profile) return Promise.resolve(null);
+        var did = String(profile.did || profile.active_did || "").trim();
+        var sessionDid = (typeof window !== "undefined" && typeof window.CURRENT_SESSION_DID === "string")
+            ? window.CURRENT_SESSION_DID.trim()
+            : "";
+        if (!did || !sessionDid || did === sessionDid) {
+            this._pendingSwitchProfile = null;
+            return Promise.resolve(null);
+        }
+
+        var isManual = !!options.manualSwitch;
+        if (!isManual) {
+            // Unsolicited profile_sync (e.g. switched in another tab or iyou_home tray):
+            // keep the header truthful to CURRENT_SESSION_DID and offer a 1-tap Sync pill.
+            this._pendingSwitchProfile = profile;
+            if (typeof window !== "undefined" && Array.isArray(window.enclavePersonas) && window.enclavePersonas.length > 0) {
+                this.renderPersonaDropdownList(window.enclavePersonas);
+            }
+            return Promise.resolve({ pendingConfirmation: true, did: did });
+        }
 
         if (this._isSwitchingPersona) {
             console.warn("[Bridge] Persona switch already in flight, ignoring duplicate event");
-            return;
+            return Promise.resolve(null);
         }
         var profileId = profile.profile_id || profile.id || did;
         if (this._lastSwitchedProfileId && profileId === this._lastSwitchedProfileId) {
-            return;
+            return Promise.resolve(null);
         }
+
         this._isSwitchingPersona = true;
         this._lastSwitchedProfileId = profileId;
+        this._personaSwitchNotice = null;
 
-        var name = profile.name || profile.profile_name || profile.label || "";
+        var name = profile.display_name || profile.profile_name || profile.name || profile.label || "";
         var level = profile.level !== undefined ? profile.level : (profile.derivation_index || 1);
         if (typeof level === "string") level = parseInt(level, 10) || 1;
+        if (!level || level < 1) level = 1;
 
-        var payload = {
-            did: did,
-            persona_name: String(name),
-            level: level
-        };
-        var csrfToken = (typeof getCsrfToken === "function")
-            ? getCsrfToken()
-            : ((typeof getCookie === "function") ? getCookie("csrftoken") : "");
-
+        var csrfToken = getCsrfToken();
         var self = this;
-        try {
-            fetch("/api/auth/persona-switch/", {
-                method: "POST",
-                credentials: "same-origin",
-                headers: {
-                    "Content-Type": "application/json",
-                    "X-CSRFToken": csrfToken
-                },
-                body: JSON.stringify(payload)
-            }).then(function (res) {
-                return res.json().catch(function () { return null; });
-            }).then(function (data) {
-                if (data && data.success) {
-                    window.CURRENT_SESSION_DID = did;
-                    window.dispatchEvent(new CustomEvent("persona:session-reanchored", { detail: data }));
-                    var label = data.handle ? "@" + String(data.handle).replace(/^@/, "") : (name || did);
-                    if (typeof showToast === "function") {
-                        showToast("Session re-anchored to " + label);
-                    }
-                    if (window.location.pathname !== "/dashboard") {
-                        window.location.reload();
-                    }
-                } else {
-                    console.warn("Persona re-anchor rejected:", data && data.error ? data.error : "unknown response");
+
+        if (typeof fetch !== "function") {
+            this._isSwitchingPersona = false;
+            this._lastSwitchedProfileId = null;
+            return Promise.resolve(null);
+        }
+
+        // Step 1: Request single-use cryptographic challenge from satellite backend
+        return fetch("/api/auth/persona-switch/challenge/", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-CSRFToken": csrfToken
+            },
+            body: JSON.stringify({
+                target_did: did,
+                level: level
+            })
+        })
+            .then(function (res) {
+                if (res.status === 404) {
+                    var err404 = new Error("Sign in again to switch personas on this app.");
+                    err404.status = 404;
+                    throw err404;
                 }
-            }).catch(function (err) {
-                console.error("Persona re-anchor failed:", err);
-            }).finally(function () {
+                return res.json().catch(function () { return null; }).then(function (data) {
+                    if (!res.ok || !data || !data.challenge) {
+                        var msg = (data && (data.message || data.error)) || ("Persona switch challenge failed (HTTP " + res.status + ").");
+                        var err = new Error(msg);
+                        err.status = res.status;
+                        throw err;
+                    }
+                    return data;
+                });
+            })
+            .then(function (challengeData) {
+                // Step 2: Sign challenge nonce with target DID via :9001 / native mobile bridge
+                var signOpts = {
+                    extra: profileId ? { profile_id: profileId } : {}
+                };
+                return self.signChallenge(challengeData.challenge, signOpts).then(function (signedRes) {
+                    return { challenge: challengeData.challenge, signed: signedRes };
+                });
+            })
+            .then(function (bundle) {
+                // Step 3: Submit signed VP / Ed25519 proof to swap and flush Django session
+                var signed = bundle.signed || {};
+                var vp = signed.vp || signed.verifiablePresentation || (signed.proof ? signed : null);
+                var sigVal = signed.signature || (vp && vp.proof && (vp.proof.proofValue || vp.proof.signatureValue)) || "";
+                return fetch("/api/auth/persona-switch/", {
+                    method: "POST",
+                    credentials: "same-origin",
+                    headers: {
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "X-CSRFToken": getCsrfToken() || csrfToken
+                    },
+                    body: JSON.stringify({
+                        target_did: did,
+                        did: did,
+                        level: level,
+                        persona_name: String(name),
+                        challenge: bundle.challenge,
+                        vp: vp,
+                        proof: vp,
+                        signature: sigVal
+                    })
+                }).then(function (res) {
+                    return res.json().catch(function () { return null; }).then(function (data) {
+                        if (!res.ok || !data || !data.success) {
+                            var msg = (data && (data.message || data.error)) || ("Persona switch rejected (HTTP " + res.status + ").");
+                            var err = new Error(msg);
+                            err.status = res.status;
+                            throw err;
+                        }
+                        return data;
+                    });
+                });
+            })
+            .then(function (data) {
+                self._pendingSwitchProfile = null;
+                self._personaSwitchNotice = null;
+                self._lastSwitchedProfileId = null;
+                self.clearAliasCache();
+                if (typeof window !== "undefined" && window.trustLens && typeof window.trustLens.reset === "function") {
+                    window.trustLens.reset();
+                }
+                try {
+                    localStorage.removeItem(OMNI_ACTIVE_PERSONA_KEY);
+                } catch (e) { /* ignore */ }
+                if (typeof window !== "undefined") {
+                    window.CURRENT_SESSION_DID = did;
+                    if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+                        window.dispatchEvent(new CustomEvent("persona:session-reanchored", { detail: data }));
+                    }
+                }
+                var label = data.handle ? "@" + String(data.handle).replace(/^@/, "") : (name || did);
+                if (typeof showToast === "function") {
+                    showToast("Session re-anchored to " + label);
+                }
+                if (typeof window !== "undefined" && window.location && typeof window.location.reload === "function") {
+                    window.location.reload();
+                }
+                return data;
+            })
+            .catch(function (err) {
+                self._lastSwitchedProfileId = null;
+                var msg = (err && err.message) ? err.message : "Persona switch failed.";
+                console.warn("Persona re-anchor failed:", msg);
+                self._setPersonaSwitchNotice(msg, true);
+                if (typeof showToast === "function") {
+                    showToast(msg, true);
+                }
+                return { success: false, error: msg, status: err && err.status };
+            })
+            .finally(function () {
                 self._isSwitchingPersona = false;
             });
-        } catch (e) {
-            this._isSwitchingPersona = false;
-            console.warn("Persona switch failed with exception:", e.message || e);
-        }
     };
 
     /**
@@ -1297,7 +1646,10 @@
      * - CONNECTING / DESKTOP_BRIDGE / NATIVE_MOBILE_BRIDGE: queries live personas and
      *   degrades cleanly to DESKTOP_OFFLINE after timeout if :9001 does not answer.
      */
-    TauriBridgeClient.prototype.queryVaultPersonas = function () {
+    TauriBridgeClient.prototype.queryVaultPersonas = function (options) {
+        options = options || {};
+        var force = !!options.force;
+        var silent = !!options.silent;
         var self = this;
 
         if (this.isManagedTierSession()) {
@@ -1313,10 +1665,13 @@
             return;
         }
 
-        if (this._personaQueryActive) return;
+        if (this._personaQueryActive && !force) return;
         this._personaQueryActive = true;
 
-        this.renderConnectingCard();
+        var hasPopulatedPersonas = !!(typeof window !== "undefined" && Array.isArray(window.enclavePersonas) && window.enclavePersonas.length > 0);
+        if (!silent && !hasPopulatedPersonas) {
+            this.renderConnectingCard();
+        }
 
         if (this.isNativeBridgeAvailable()) {
             if (this.connectionLock !== "OPEN") {
@@ -1339,8 +1694,10 @@
             var socket = this.socket;
             if (socket && typeof WebSocket !== "undefined" && socket.readyState === WebSocket.OPEN) {
                 this._setBridgeStatusPill("DESKTOP_BRIDGE");
-                socket.send(JSON.stringify({ type: "list_profiles" }));
-                socket.send(JSON.stringify({ type: "LIST_PERSONAS" }));
+                try {
+                    socket.send(JSON.stringify({ type: "list_profiles" }));
+                    socket.send(JSON.stringify({ type: "LIST_PERSONAS" }));
+                } catch (e) { /* timeout will handle */ }
             } else {
                 this._setBridgeStatusPill("CONNECTING");
                 this.connect();
@@ -1350,7 +1707,12 @@
         if (this._personaQueryTimer) clearTimeout(this._personaQueryTimer);
         this._personaQueryTimer = setTimeout(function () {
             self._personaQueryTimer = null;
-            if (self._personaQueryActive) self.markPersonaBridgeOffline();
+            if (self._personaQueryActive && !self.isBridgeConnected()) {
+                self.markPersonaBridgeOffline();
+            } else if (self._personaQueryActive) {
+                // Socket is OPEN but enclave hasn't replied yet; clear active latch without painting offline
+                self._personaQueryActive = false;
+            }
         }, PERSONA_QUERY_TIMEOUT_MS);
     };
 
@@ -1736,6 +2098,17 @@
             this._setBridgeStatusPill("NATIVE_MOBILE_BRIDGE");
             return;
         }
+        if (this.isManagedTierSession()) {
+            this._personaQueryActive = false;
+            this.renderManagedCloudCard();
+            this._setBridgeStatusPill("MANAGED_CLOUD");
+            return;
+        }
+        // Guard against stale timers: never overwrite a live OPEN WebSocket with OFFLINE.
+        if (this.isBridgeConnected()) {
+            this._setBridgeStatusPill("DESKTOP_BRIDGE");
+            return;
+        }
         this._personaQueryActive = false;
         if (this._personaQueryTimer) {
             clearTimeout(this._personaQueryTimer);
@@ -1744,11 +2117,6 @@
 
         var self = this;
         var identity = this._readSessionIdentityFromDOM();
-        if (this.isManagedTierSession()) {
-            this.renderManagedCloudCard(identity);
-            this._setBridgeStatusPill("MANAGED_CLOUD");
-            return;
-        }
 
         var isMobile = this.isMobileTouchDevice();
         if (isMobile) {
@@ -1805,14 +2173,47 @@
             return;
         }
 
+        var sessionDid = (typeof window !== "undefined" && typeof window.CURRENT_SESSION_DID === "string")
+            ? window.CURRENT_SESSION_DID.trim()
+            : "";
         var activePk = window.activeProfile ? (window.activeProfile.nostr_pubkey_hex || window.activeProfile.pubkey_hex || window.activeProfile.pubkey) : null;
         var activeId = window.activeProfile ? (window.activeProfile.id || window.activeProfile.profile_id) : null;
 
         var html = "";
+
+        // Inline status/error notice from persona-switch attempts (e.g. 404 or 403)
+        if (this._personaSwitchNotice && this._personaSwitchNotice.message) {
+            var noticeTone = this._personaSwitchNotice.isError
+                ? "bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200"
+                : "bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200";
+            html += '<div id="persona-switch-notice" class="mx-2 mb-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-mono leading-snug ' + noticeTone + '">' +
+                escapeHtml(this._personaSwitchNotice.message) +
+                '</div>';
+        }
+
+        // Unsolicited enclave persona mismatch pill: 1-tap verified sync without surprise reload
+        if (this._pendingSwitchProfile && this._pendingSwitchProfile.did && sessionDid && String(this._pendingSwitchProfile.did).trim() !== sessionDid) {
+            var pend = this._pendingSwitchProfile;
+            var pendLabel = pend.handle
+                ? ("@" + String(pend.handle).replace(/^@/, ""))
+                : (pend.display_name || pend.profile_name || pend.name || truncateIdentityValue(pend.did, 14, 6));
+            html += '<div id="persona-sync-pending-banner" class="mx-2 mb-1.5 p-2 rounded-lg border border-violet-200 dark:border-violet-800/80 bg-violet-50/80 dark:bg-violet-950/40 space-y-1.5">' +
+                '<div class="text-[10px] font-mono text-violet-800 dark:text-violet-200 leading-snug">Enclave active persona changed to <strong>' + escapeHtml(pendLabel) + '</strong>.</div>' +
+                '<button type="button" id="sync-session-persona-btn" data-sync-did="' + escapeAttr(pend.did) + '" ' +
+                'onclick="window.bridgeClient && window.bridgeClient.confirmPendingPersonaSwitch()" ' +
+                'class="w-full px-2.5 py-1.5 rounded-md bg-violet-600 hover:bg-violet-500 text-white font-mono text-[10px] font-semibold transition">' +
+                '[ Sync Session to ' + escapeHtml(pendLabel) + ' ]' +
+                '</button>' +
+                '</div>';
+        }
+
         profiles.forEach(function (p) {
             var pId = p.id || p.profile_id || p.nostr_pubkey_hex || "";
             var pPk = p.nostr_pubkey_hex || p.pubkey_hex || p.pubkey || "";
-            var isActive = (activeId && pId && String(activeId) === String(pId)) || (activePk && pPk && String(activePk).toLowerCase() === String(pPk).toLowerCase());
+            var pDid = p.did ? String(p.did).trim() : "";
+            var isActive = sessionDid
+                ? (!!pDid && pDid === sessionDid)
+                : ((activeId && pId && String(activeId) === String(pId)) || (activePk && pPk && String(activePk).toLowerCase() === String(pPk).toLowerCase()));
 
             var name = "";
             if (p.handle) {
@@ -1892,11 +2293,26 @@
                     if (prof.nostr_pubkey_hex && isHex64(prof.nostr_pubkey_hex) && !prof.npub) {
                         prof.npub = hexToNpub(prof.nostr_pubkey_hex);
                     }
+                    var sessionDid = (typeof window !== "undefined" && typeof window.CURRENT_SESSION_DID === "string")
+                        ? window.CURRENT_SESSION_DID.trim()
+                        : "";
+                    var profDid = String(prof.did || prof.active_did || "").trim();
+                    var isSessionDivergent = !!(sessionDid && profDid && profDid !== sessionDid);
+                    var isManual = !!(this._manualPersonaSwitch || message.type === "SET_ACTIVE_PERSONA_RESPONSE");
+                    this._manualPersonaSwitch = false;
+
+                    if (isSessionDivergent) {
+                        // Zero Split-Brain Invariant: do NOT repaint header or emit meshProfileSync
+                        // for a different DID while Django is still anchored to sessionDid.
+                        this.handlePersonaChanged(prof, { manualSwitch: isManual });
+                        return;
+                    }
+
+                    this._pendingSwitchProfile = null;
                     var previousPubkey = window.activeProfile ? (window.activeProfile.nostr_pubkey_hex || window.activeProfile.pubkey_hex) : null;
                     var previousDid = window.activeProfile ? window.activeProfile.did : null;
                     window.activeProfile = prof;
                     this.updateActivePersonaUI(prof);
-                    this.handlePersonaChanged(prof);
                     if (window.enclavePersonas && window.enclavePersonas.length > 0) {
                         this.renderPersonaDropdownList(window.enclavePersonas);
                     }
@@ -1993,7 +2409,7 @@
                 return;
             }
 
-            if (message.type === "signed") {
+            if (message.type === "signed" || message.type === "signature") {
                 this._signingPending = null;
                 var signChEntry = this._takeResolver(this._signChallengeResolvers, message.req_id);
                 if (signChEntry) {
@@ -2871,19 +3287,21 @@
 
     window.switchPersona = function (profileId) {
         var client = window.bridgeClient;
+        if (client) {
+            client._manualPersonaSwitch = true;
+            client._personaSwitchNotice = null;
+        }
         if (client && client.isNativeBridgeAvailable()) {
             client.setActiveProfile(profileId).catch(function (err) {
+                client._manualPersonaSwitch = false;
                 console.warn("Native bridge persona switch failed:", err);
                 showToast("Persona switch failed in mobile enclave.", true);
             });
-            var nativeDropdown = document.getElementById('persona-switcher-dropdown');
-            if (nativeDropdown) nativeDropdown.classList.add('hidden');
-            var nativeBtn = document.getElementById('persona-switcher-btn');
-            if (nativeBtn) nativeBtn.setAttribute('aria-expanded', 'false');
             return;
         }
         var socket = window.activeFeedSocket || (client && client.socket);
         if (!socket || (typeof WebSocket !== "undefined" && socket.readyState !== WebSocket.OPEN)) {
+            if (client) client._manualPersonaSwitch = false;
             console.warn('Bridge socket not connected');
             showToast("Bridge socket not connected.", true);
             return;
@@ -2892,10 +3310,6 @@
             type: "set_active_profile",
             profile_id: profileId
         }));
-        var dropdown = document.getElementById('persona-switcher-dropdown');
-        if (dropdown) dropdown.classList.add('hidden');
-        var btn = document.getElementById('persona-switcher-btn');
-        if (btn) btn.setAttribute('aria-expanded', 'false');
     };
 
     window.copyRemoteSessionDid = function (btnEl) {
@@ -2945,6 +3359,7 @@
 
     TauriBridgeClient.prototype.hexToNpub = hexToNpub;
     TauriBridgeClient.prototype.base64UrlEncodeUtf8 = base64UrlEncodeUtf8;
+    TauriBridgeClient.prototype.getCsrfToken = getCsrfToken;
 
     // ---------- Public API ----------
 
@@ -2952,20 +3367,12 @@
     window.bridgeClient = new TauriBridgeClient();
     window.tauriBridge = window.bridgeClient;
     window.bridgeClient.hydrateCachedPersona();
-    if (window.bridgeClient.isManagedTierSession()) {
-        window.bridgeClient._setBridgeStatusPill("MANAGED_CLOUD");
-    } else if (window.bridgeClient.isNativeBridgeAvailable()) {
-        window.bridgeClient.connect();
-    }
+    window.bridgeClient._autoConnectDesktopIfSovereign();
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', function () {
             if (window.bridgeClient) {
                 window.bridgeClient.hydrateCachedPersona();
-                if (window.bridgeClient.isManagedTierSession()) {
-                    window.bridgeClient._setBridgeStatusPill("MANAGED_CLOUD");
-                } else if (window.bridgeClient.isNativeBridgeAvailable()) {
-                    window.bridgeClient.connect();
-                }
+                window.bridgeClient._autoConnectDesktopIfSovereign();
             }
         });
     }
