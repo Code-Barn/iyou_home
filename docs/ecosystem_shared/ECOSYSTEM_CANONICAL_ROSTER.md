@@ -30,13 +30,13 @@ Protocol order, all 31 registered satellites:
 | 3 | wun | iyou_wun | https://wun.iyou.me | nucleus | ACTIVE | violet | SOCIAL HUB | Social Hub & Sovereign Profile Space |
 | 4 | chat | iyou_chat | https://chat.iyou.me | nucleus | ACTIVE | blue | MESSENGER HUB | Sovereign Messenger Hub, MAM Archive & Standalone Dock |
 | 5 | meet | iyou_meet | https://meet.iyou.me | nucleus | ACTIVE | emerald | VIDEO & RENDEZVOUS | Sovereign Video Conferencing & Physical Meetup Orchestration |
-| 6 | poly | iyou_poly | https://poly.iyou.me | ring1 | ACTIVE | purple | CONSENSUS ENGINE | Stateless Consensus Engine & Governance Ledger |
-| 7 | name | iyou_name | https://name.iyou.me | ring1 | ACTIVE | teal | GENEALOGY REGISTRY | Kinship Graph & Lineage Provenance Ledger |
-| 8 | hive | iyou_hive | https://hive.iyou.me | ring1 | BETA | orange | LEGAL VAULT | Communal Vaults & Legal Proofs |
-| 9 | show | iyou_show | https://show.iyou.me | ring2 (N) | ACTIVE | rose | VIDEO INDEX | Zero-Custody Video Channel Indexer & Multi-Source Player |
-| 10 | hear | iyou_hear | https://hear.iyou.me | ring2 (E) | ACTIVE | amber | AUDIO & V4V | Sovereign Audio, Podcast & Value-for-Value Stream Router |
-| 11 | clar | iyou_clar | https://clar.iyou.me | ring2 (S) | ACTIVE | emerald | DIRECTORY LEDGER | Curated Ledger of Authority & Ranking |
-| 12 | muse | iyou_muse | https://muse.iyou.me | ring2 (W) | ACTIVE | indigo | EXHIBITION | Attribution-First Public Exhibition Gallery |
+| 6 | poly | iyou_poly | https://poly.iyou.me | pillar | ACTIVE | purple | CONSENSUS ENGINE | Stateless Consensus Engine & Governance Ledger |
+| 7 | name | iyou_name | https://name.iyou.me | pillar | ACTIVE | teal | GENEALOGY REGISTRY | Kinship Graph & Lineage Provenance Ledger |
+| 8 | hive | iyou_hive | https://hive.iyou.me | pillar | BETA | orange | LEGAL VAULT | Communal Vaults & Legal Proofs |
+| 9 | show | iyou_show | https://show.iyou.me | zodiac (Cancer / N) | ACTIVE | rose | VIDEO INDEX | Zero-Custody Video Channel Indexer & Multi-Source Player |
+| 10 | hear | iyou_hear | https://hear.iyou.me | zodiac (Aries / E) | ACTIVE | amber | AUDIO & V4V | Sovereign Audio, Podcast & Value-for-Value Stream Router |
+| 11 | clar | iyou_clar | https://clar.iyou.me | zodiac (Capricorn / S) | ACTIVE | emerald | DIRECTORY LEDGER | Curated Ledger of Authority & Ranking |
+| 12 | muse | iyou_muse | https://muse.iyou.me | zodiac (Libra / W) | ACTIVE | indigo | EXHIBITION | Attribution-First Public Exhibition Gallery |
 | 13 | ride | iyou_ride | https://ride.iyou.me | ring3 | DEV_WIP | lime | TRANSIT AUCTION | Sovereign Transport & Auction Dispatch |
 | 14 | dctech | iyou_dctech | https://dctech.iyou.me | ring3 | DEV_WIP | indigo | CORPORATE SITE | Corporate Portal & Security Hardening |
 | 15 | safe | iyou_safe | https://safe.iyou.me | ring3 | DEV_WIP | rose | CRISIS TRIAGE | Key Escrow & Emergency Recovery |
@@ -53,9 +53,9 @@ Protocol order, all 31 registered satellites:
 | 26 | baba | iyou_baba | https://baba.iyou.me | ring3 | INCUBATING | blue | STICKER VAULT | Sovereign Sticker Vault & Curation Foundry |
 | 27 | dine | iyou_dine | https://dine.iyou.me | ring3 | INCUBATING | amber | RESTAURANT OS | Sovereign Restaurant Operating System, 0% Take-Rate Settlement & Line-to-Floor Telemetry |
 | 28 | peer | iyou_peer | https://peer.iyou.me | ring3 | INCUBATING | emerald | P2P MESH | Autonomous Peer-to-Peer Mesh & Gossip Federation |
-| 29 | noti | iyou_noti | https://noti.iyou.me | ring3 | ACTIVE | blue | NOTIFICATIONS | Cross-Ecosystem Notification Orchestrator & Focus Engine |
-| 30 | file | iyou_file | https://file.iyou.me | ring3 | ACTIVE | cyan | Sovereign File Vault | Zero-Knowledge Sovereign File Vault & Encrypted Transfer |
-| 31 | snap | iyou_snap | https://snap.iyou.me | ring3 | ACTIVE | yellow | STORIES & SHORTS | Sovereign Ephemeral Stories, Vertical Shorts & Quick Captures on Blossom & Nostr |
+| 29 | noti | iyou_noti | https://noti.iyou.me | core_util | ACTIVE | blue | NOTIFICATIONS | Cross-Ecosystem Notification Orchestrator & Focus Engine |
+| 30 | file | iyou_file | https://file.iyou.me | core_util | ACTIVE | cyan | Sovereign File Vault | Zero-Knowledge Sovereign File Vault & Encrypted Transfer |
+| 31 | snap | iyou_snap | https://snap.iyou.me | core_util | ACTIVE | yellow | STORIES & SHORTS | Sovereign Ephemeral Stories, Vertical Shorts & Quick Captures on Blossom & Nostr |
 
 ## §3 Gatehouse & Native Enclaves Table
 
