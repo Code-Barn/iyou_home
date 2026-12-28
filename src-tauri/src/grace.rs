@@ -443,6 +443,31 @@ pub fn evaluate_signing_policy(
     target_profile: &crate::vault::Profile,
     request: &SigningRequestKind<'_>,
 ) -> PolicyDecision {
+    evaluate_signing_policy_with_options(
+        enclave_locked,
+        grace_window_minutes,
+        grace_remaining_secs,
+        verified_origin,
+        target_profile,
+        request,
+        false,
+    )
+}
+
+/// Extended signing policy evaluator supporting `force_manual_approval`.
+///
+/// Any signing request that arrived while the enclave was locked MUST pass
+/// `force_manual_approval = true` so `GraceSession::AutoApprove` is bypassed
+/// unconditionally and the operator explicitly reviews the request in `WsSignPopup`.
+pub fn evaluate_signing_policy_with_options(
+    enclave_locked: bool,
+    grace_window_minutes: u32,
+    grace_remaining_secs: Option<u64>,
+    verified_origin: Option<&str>,
+    target_profile: &crate::vault::Profile,
+    request: &SigningRequestKind<'_>,
+    force_manual_approval: bool,
+) -> PolicyDecision {
     // 1. Enclave lock invariant: fail closed immediately.
     if enclave_locked {
         return PolicyDecision::Deny {
@@ -516,7 +541,14 @@ pub fn evaluate_signing_policy(
         SigningRequestKind::SignHandleClaim => {}
     }
 
-    // 4. Verified Origin check: only trusted first-party https://*.iyou.me origins may auto-sign.
+    // 4. Requests held while locked MUST ALWAYS require explicit operator review.
+    if force_manual_approval {
+        return PolicyDecision::RequireExplicitConfirmation {
+            reason: "arrived_while_locked",
+        };
+    }
+
+    // 5. Verified Origin check: only trusted first-party https://*.iyou.me origins may auto-sign.
     let origin_trusted = verified_origin
         .map(is_trusted_first_party_origin)
         .unwrap_or(false);
@@ -526,7 +558,7 @@ pub fn evaluate_signing_policy(
         };
     }
 
-    // 5. Opt-in grace preference and active in-memory session check.
+    // 6. Opt-in grace preference and active in-memory session check.
     if clamp_grace_minutes(grace_window_minutes) == 0 {
         return PolicyDecision::RequireExplicitConfirmation {
             reason: "grace_disabled",

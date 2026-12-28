@@ -23,7 +23,6 @@ import { useSimpleMode } from "../context/SimpleModeContext";
 
 interface BaseSignRequest {
   profile_id?: string;
-  wasQueued?: boolean;
   conn_id?: number | null;
   req_id?: string | null;
   origin?: string | null;
@@ -138,6 +137,14 @@ export function getExplicitConfirmationNotice(
     };
   }
 
+  if (reason === "arrived_while_locked") {
+    return {
+      title: "Explicit Confirmation Required — Held While Locked",
+      detail:
+        "This request arrived while iyou_home was locked and always requires manual review after unlock.",
+    };
+  }
+
   if (reason === "high_risk_challenge") {
     return {
       title: "Explicit Confirmation Required — Sensitive Action",
@@ -229,9 +236,6 @@ export default function WsSignPopup({
   ) => {
     const activeReq = targetReqArg || request;
     if (!activeReq) return;
-    if (activeReq.wasQueued) {
-      activeReq.wasQueued = false;
-    }
     setIsProcessing(true);
 
     let effectiveProfileId =
@@ -444,9 +448,8 @@ export default function WsSignPopup({
       }
 
       if (isAppLockedRef.current) {
-        const queuedReq: SignRequest = { ...incomingReq, wasQueued: true };
-        pendingRequestRef.current = queuedReq;
-        setPendingRequest(queuedReq);
+        pendingRequestRef.current = incomingReq;
+        setPendingRequest(incomingReq);
         return;
       }
 
@@ -484,9 +487,8 @@ export default function WsSignPopup({
   useEffect(() => {
     if (!prevIsAppLockedRef.current && isAppLocked) {
       if (request) {
-        const queuedReq: SignRequest = { ...request, wasQueued: true };
-        pendingRequestRef.current = queuedReq;
-        setPendingRequest(queuedReq);
+        pendingRequestRef.current = request;
+        setPendingRequest(request);
         setRequest(null);
       }
     }

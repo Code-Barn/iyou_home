@@ -213,4 +213,123 @@ describe("AppLockOverlay lock modes, native biometrics & Master Seed recovery", 
       expect(onUnlock).toHaveBeenCalledTimes(1);
     });
   });
+
+  it("renders contextual unlock banner when a satellite request is waiting and cancels via cancel_locked_waiters", async () => {
+    const onCancelPendingUnlock = vi.fn();
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "cancel_locked_waiters") return Promise.resolve(1);
+      return Promise.resolve(true);
+    });
+
+    render(
+      <AppLockOverlay
+        pinHash={null}
+        prfHash={null}
+        autoLockMinutes={15}
+        lockMode="passphrase_only"
+        pendingUnlockRequest={{
+          origin: "https://wun.iyou.me",
+          action: "switch persona",
+          pendingCount: 2,
+          nonce: 1,
+        }}
+        onCancelPendingUnlock={onCancelPendingUnlock}
+        onUnlock={vi.fn()}
+      />,
+    );
+
+    const banner = screen.getByTestId("unlock-request-banner");
+    expect(banner).toHaveTextContent(
+      /https:\/\/wun\.iyou\.me is waiting for you to unlock iyou_home to switch persona/i,
+    );
+    expect(banner).toHaveTextContent(/\+1 more waiting/i);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("cancel-unlock-request-btn"));
+    });
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("cancel_locked_waiters");
+      expect(onCancelPendingUnlock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("auto-triggers native biometrics at most once per wake event without looping on cancel", async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "verify_biometric_auth") {
+        return Promise.reject(new Error("ERR_BIOMETRIC_CANCELLED: User cancelled"));
+      }
+      return Promise.resolve(true);
+    });
+
+    const { rerender } = render(
+      <AppLockOverlay
+        pinHash={null}
+        prfHash="native_biometrics_enrolled"
+        autoLockMinutes={15}
+        lockMode="biometric_only"
+        pendingUnlockRequest={{
+          origin: "https://wun.iyou.me",
+          action: "sign event",
+          pendingCount: 1,
+          nonce: 1,
+        }}
+        onUnlock={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("app-lock-error")).toHaveTextContent(/cancelled/i);
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("verify_biometric_auth", {
+      reason: "Unlock iyou_home App Lock",
+    });
+    expect(
+      mockInvoke.mock.calls.filter(([cmd]) => cmd === "verify_biometric_auth"),
+    ).toHaveLength(1);
+
+    // Re-rendering with the same wake nonce MUST NOT re-trigger biometrics
+    rerender(
+      <AppLockOverlay
+        pinHash={null}
+        prfHash="native_biometrics_enrolled"
+        autoLockMinutes={15}
+        lockMode="biometric_only"
+        pendingUnlockRequest={{
+          origin: "https://wun.iyou.me",
+          action: "sign event",
+          pendingCount: 1,
+          nonce: 1,
+        }}
+        onUnlock={vi.fn()}
+      />,
+    );
+
+    expect(
+      mockInvoke.mock.calls.filter(([cmd]) => cmd === "verify_biometric_auth"),
+    ).toHaveLength(1);
+
+    // A brand new wake event (nonce: 2) triggers biometrics once more
+    rerender(
+      <AppLockOverlay
+        pinHash={null}
+        prfHash="native_biometrics_enrolled"
+        autoLockMinutes={15}
+        lockMode="biometric_only"
+        pendingUnlockRequest={{
+          origin: "https://poly.iyou.me",
+          action: "sign governance ballot",
+          pendingCount: 1,
+          nonce: 2,
+        }}
+        onUnlock={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        mockInvoke.mock.calls.filter(([cmd]) => cmd === "verify_biometric_auth"),
+      ).toHaveLength(2);
+    });
+  });
 });

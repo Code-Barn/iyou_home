@@ -19,6 +19,13 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { sha256Hex } from "../../lib/appLock";
 
+export interface PendingUnlockRequest {
+  origin: string | null;
+  action: string;
+  pendingCount: number;
+  nonce?: number;
+}
+
 interface AppLockOverlayProps {
   /** SHA-256 of the registered 6-digit PIN, or null when unset. */
   pinHash: string | null;
@@ -28,6 +35,10 @@ interface AppLockOverlayProps {
   autoLockMinutes: number;
   /** Anti-coercion lock mode: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase". */
   lockMode?: "biometric_only" | "passphrase_only" | "biometric_plus_passphrase";
+  /** Optional browser/bridge request currently waiting for unlock. */
+  pendingUnlockRequest?: PendingUnlockRequest | null;
+  /** Invoked when the user cancels pending locked requests. */
+  onCancelPendingUnlock?: () => void;
   /** Invoked once the user authenticates successfully. */
   onUnlock: () => void;
 }
@@ -54,12 +65,15 @@ export default function AppLockOverlay({
   prfHash,
   autoLockMinutes,
   lockMode = "biometric_only",
+  pendingUnlockRequest = null,
+  onCancelPendingUnlock,
   onUnlock,
 }: AppLockOverlayProps) {
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [biometricBusy, setBiometricBusy] = useState(false);
+  const [cancelBusy, setCancelBusy] = useState(false);
   const [biometricPassed2FA, setBiometricPassed2FA] = useState(false);
   const [showPinFallback, setShowPinFallback] = useState(false);
 
@@ -69,6 +83,8 @@ export default function AppLockOverlay({
   const [seedError, setSeedError] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const biometricBusyRef = useRef(false);
+  const lastAutoTriggeredWakeRef = useRef<string | null>(null);
 
   const isPassphraseOnly = lockMode === "passphrase_only";
   const isTwoFactor = lockMode === "biometric_plus_passphrase";
@@ -124,7 +140,8 @@ export default function AppLockOverlay({
   };
 
   const handleBiometric = async () => {
-    if (biometricBusy || isPassphraseOnly) return;
+    if (biometricBusy || biometricBusyRef.current || isPassphraseOnly) return;
+    biometricBusyRef.current = true;
     setBiometricBusy(true);
     setError(null);
     try {
@@ -154,7 +171,39 @@ export default function AppLockOverlay({
     } catch (err: unknown) {
       setError(formatNativeBiometricError(err));
     } finally {
+      biometricBusyRef.current = false;
       setBiometricBusy(false);
+    }
+  };
+
+  // Auto-trigger native biometrics at most once per `enclave://unlock-requested`
+  // wake event when biometrics are available (strictly guarded against loops).
+  useEffect(() => {
+    if (!pendingUnlockRequest || pendingUnlockRequest.pendingCount <= 0) {
+      lastAutoTriggeredWakeRef.current = null;
+      return;
+    }
+    if (!biometricAvailable) return;
+    if (isTwoFactor && biometricPassed2FA) return;
+    const wakeKey =
+      pendingUnlockRequest.nonce !== undefined
+        ? `nonce:${pendingUnlockRequest.nonce}`
+        : `req:${pendingUnlockRequest.origin ?? ""}:${pendingUnlockRequest.action}`;
+    if (lastAutoTriggeredWakeRef.current === wakeKey) return;
+    lastAutoTriggeredWakeRef.current = wakeKey;
+    void handleBiometric();
+  }, [pendingUnlockRequest, biometricAvailable, isTwoFactor, biometricPassed2FA]);
+
+  const handleCancelPendingRequests = async () => {
+    if (cancelBusy) return;
+    setCancelBusy(true);
+    try {
+      await invoke("cancel_locked_waiters");
+      onCancelPendingUnlock?.();
+    } catch {
+      onCancelPendingUnlock?.();
+    } finally {
+      setCancelBusy(false);
     }
   };
 
@@ -221,13 +270,71 @@ export default function AppLockOverlay({
           style={{
             fontSize: "0.85rem",
             color: "#a5b4fc",
-            margin: "0 0 1.5rem 0",
+            margin: "0 0 1.25rem 0",
           }}
         >
           {autoLockMinutes > 0
             ? `Auto-locks after ${autoLockMinutes} minute${autoLockMinutes === 1 ? "" : "s"} of inactivity.`
             : "Unlock to continue."}
         </p>
+
+        {/* Contextual Banner when a satellite tab is waiting on unlock */}
+        {pendingUnlockRequest && pendingUnlockRequest.pendingCount > 0 && (
+          <div
+            data-testid="unlock-request-banner"
+            role="status"
+            style={{
+              marginBottom: "1.15rem",
+              padding: "0.8rem 0.9rem",
+              borderRadius: "10px",
+              background:
+                "linear-gradient(135deg, rgba(245, 158, 11, 0.18) 0%, rgba(139, 92, 246, 0.18) 100%)",
+              border: "1px solid rgba(251, 191, 36, 0.45)",
+              textAlign: "left",
+              color: "#fef3c7",
+              fontSize: "0.82rem",
+              lineHeight: 1.45,
+            }}
+          >
+            <div style={{ marginBottom: "0.55rem" }}>
+              <strong style={{ color: "#fde68a" }}>
+                {pendingUnlockRequest.origin?.trim() || "A connected app"}
+              </strong>{" "}
+              is waiting for you to unlock iyou_home to{" "}
+              <strong style={{ color: "#fff" }}>{pendingUnlockRequest.action}</strong>
+              {pendingUnlockRequest.pendingCount > 1 && (
+                <span
+                  style={{
+                    marginLeft: "0.4rem",
+                    fontSize: "0.72rem",
+                    color: "#c7d2fe",
+                  }}
+                >
+                  (+{pendingUnlockRequest.pendingCount - 1} more waiting)
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              data-testid="cancel-unlock-request-btn"
+              onClick={handleCancelPendingRequests}
+              disabled={cancelBusy}
+              style={{
+                background: "rgba(15, 23, 42, 0.55)",
+                border: "1px solid rgba(251, 191, 36, 0.45)",
+                color: "#fde68a",
+                borderRadius: "6px",
+                padding: "0.3rem 0.65rem",
+                fontSize: "0.75rem",
+                fontWeight: 600,
+                cursor: cancelBusy ? "not-allowed" : "pointer",
+                opacity: cancelBusy ? 0.6 : 1,
+              }}
+            >
+              {cancelBusy ? "Cancelling…" : "Cancel Request"}
+            </button>
+          </div>
+        )}
 
         {/* Primary Biometric Action for biometric_only & Step 1 of biometric_plus_passphrase */}
         {biometricAvailable && (!isTwoFactor || !biometricPassed2FA) && (

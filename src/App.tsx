@@ -22,7 +22,7 @@ import type { ChatPeerTarget, PersonaProfile, UserPreferences, VaultStatus } fro
 import { DEFAULT_USER_PREFERENCES } from "./lib/types";
 import { inactivityMinutesToMs, loadUserPreferences, saveUserPreferences } from "./lib/appLock";
 import { checkAndBootstrapSponsor } from "./lib/authBridge";
-import AppLockOverlay from "./components/auth/AppLockOverlay";
+import AppLockOverlay, { type PendingUnlockRequest } from "./components/auth/AppLockOverlay";
 import FirstRunSeedGate from "./components/auth/FirstRunSeedGate";
 import FirstRunGateway from "./components/onboarding/FirstRunGateway";
 import GlobalStatusBar from "./components/GlobalStatusBar";
@@ -144,6 +144,7 @@ function App() {
   // mid-ceremony. Cleared by `handleInitialized` after services start.
   const [gatewayActive, setGatewayActive] = useState(false);
   const [isAppLocked, setIsAppLocked] = useState(false);
+  const [pendingUnlockRequest, setPendingUnlockRequest] = useState<PendingUnlockRequest | null>(null);
   const [pendingEncryptedShareOpen, setPendingEncryptedShareOpen] = useState(false);
   const [shareOpenNonce, setShareOpenNonce] = useState(0);
   const isAppLockedRef = useRef(isAppLocked);
@@ -198,13 +199,19 @@ function App() {
   const handleVaultWiped = useCallback(async () => {
     setActiveProfile(null);
     setIsAppLocked(false);
+    setPendingUnlockRequest(null);
     setActiveTab("enclave");
     await checkVaultStatus();
   }, [checkVaultStatus]);
 
   const unlockApp = useCallback(() => {
     lastActivityRef.current = Date.now();
+    setPendingUnlockRequest(null);
     setIsAppLocked(false);
+  }, []);
+
+  const handleCancelPendingUnlock = useCallback(() => {
+    setPendingUnlockRequest(null);
   }, []);
 
   const handleSeedConfirmed = useCallback(() => {
@@ -392,6 +399,7 @@ function App() {
     let unlistenEnclaveLocked: (() => void) | undefined;
     let unlistenEnclaveUnlocked: (() => void) | undefined;
     let unlistenStatusChanged: (() => void) | undefined;
+    let unlistenUnlockRequested: (() => void) | undefined;
 
     const handleLock = () => {
       setIsAppLocked(true);
@@ -399,6 +407,7 @@ function App() {
 
     const handleUnlock = () => {
       lastActivityRef.current = Date.now();
+      setPendingUnlockRequest(null);
       setIsAppLocked(false);
     };
 
@@ -420,6 +429,7 @@ function App() {
           setIsAppLocked(true);
         } else {
           lastActivityRef.current = Date.now();
+          setPendingUnlockRequest(null);
           setIsAppLocked(false);
         }
       }
@@ -427,11 +437,32 @@ function App() {
       unlistenStatusChanged = fn;
     }).catch(() => {});
 
+    listen<{ origin?: string | null; action?: string | null; pending_count?: number }>(
+      "enclave://unlock-requested",
+      (event) => {
+        const count = event.payload?.pending_count ?? 0;
+        const action = event.payload?.action?.trim();
+        if (count <= 0 || !action) {
+          setPendingUnlockRequest(null);
+          return;
+        }
+        setPendingUnlockRequest((prev) => ({
+          origin: event.payload?.origin ?? null,
+          action,
+          pendingCount: count,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+      },
+    ).then((fn) => {
+      unlistenUnlockRequested = fn;
+    }).catch(() => {});
+
     return () => {
       unlistenLock?.();
       unlistenEnclaveLocked?.();
       unlistenEnclaveUnlocked?.();
       unlistenStatusChanged?.();
+      unlistenUnlockRequested?.();
     };
   }, []);
 
@@ -654,6 +685,8 @@ function App() {
             prfHash={prefs?.app_lock_prf_hash ?? null}
             autoLockMinutes={prefs?.inactivity_timeout_minutes ?? 15}
             lockMode={prefs?.enclave_lock_mode ?? "biometric_only"}
+            pendingUnlockRequest={pendingUnlockRequest}
+            onCancelPendingUnlock={handleCancelPendingUnlock}
             onUnlock={unlockApp}
           />
         )}
@@ -777,6 +810,8 @@ function App() {
           prfHash={prefs?.app_lock_prf_hash ?? null}
           autoLockMinutes={prefs?.inactivity_timeout_minutes ?? 15}
           lockMode={prefs?.enclave_lock_mode ?? "biometric_only"}
+          pendingUnlockRequest={pendingUnlockRequest}
+          onCancelPendingUnlock={handleCancelPendingUnlock}
           onUnlock={unlockApp}
         />
       )}

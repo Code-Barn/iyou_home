@@ -172,3 +172,14 @@ void register_macos_sleep_observer(sleep_callback_t callback) {
         }
     });
 }
+
+void activate_macos_app_foreground(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            [[NSRunningApplication currentApplication]
+                activateWithOptions:(NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps)];
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    });
+}

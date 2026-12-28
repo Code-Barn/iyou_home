@@ -291,6 +291,23 @@ impl Default for UserPreferences {
     }
 }
 
+/// Bounded in-memory entry holding a gated `:9001` request that arrived while
+/// `enclave_locked == true` until the operator unlocks `iyou_home`, cancels,
+/// disconnects, or the 60s TTL elapses. Never touches vault/key material while
+/// locked; upon unlock, signing frames are re-dispatched with
+/// `force_manual_approval = true` so `WsSignPopup` always prompts explicitly.
+#[derive(Debug, Clone)]
+pub struct LockedWaiter {
+    pub waiter_id: u64,
+    pub conn_id: u64,
+    pub req_id: Option<String>,
+    pub origin: String,
+    pub action: String,
+    pub raw_frame: serde_json::Value,
+    pub created_at: std::time::Instant,
+    pub arrived_while_locked: bool,
+}
+
 pub struct WsState {
     pub response_sender: Mutex<Option<mpsc::UnboundedSender<Message>>>,
     pub client_senders: Mutex<HashMap<u64, mpsc::UnboundedSender<Message>>>,
@@ -307,6 +324,11 @@ pub struct WsState {
     pub challenge_channel: Mutex<Option<tauri::ipc::Channel<String>>>,
     pub pending_messages: Mutex<Vec<String>>,
     pub popup_active: Mutex<bool>,
+    /// Bounded queue (max 4 entries, 60s TTL) holding gated `:9001` requests
+    /// that arrived while the enclave was locked.
+    pub locked_waiters: Mutex<Vec<LockedWaiter>>,
+    /// Monotonic id allocator for `locked_waiters` expiry tracking.
+    pub next_waiter_id: std::sync::atomic::AtomicU64,
 }
 
 /// Short-lived cache for the graduation transit handshake. The client's
@@ -376,6 +398,8 @@ impl Default for WsState {
             challenge_channel: Mutex::new(None),
             pending_messages: Mutex::new(Vec::new()),
             popup_active: Mutex::new(false),
+            locked_waiters: Mutex::new(Vec::new()),
+            next_waiter_id: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -556,13 +580,24 @@ fn spawn_manifest_sync_if_paired(app: &AppHandle) {
 }
 
 /// Fail-closed payload returned to bridge callers while the enclave is
-/// locked. Shape matches the satellite contract `ERR_ENCLAVE_LOCKED`.
-pub fn enclave_locked_error() -> serde_json::Value {
-    serde_json::json!({
+/// locked, optionally echoing `req_id` to prevent cross-queue error
+/// contamination in `bridge_client.js`.
+pub fn enclave_locked_error_with_req_id(req_id: Option<&str>) -> serde_json::Value {
+    let mut err = serde_json::json!({
         "type": "error",
         "code": "ERR_ENCLAVE_LOCKED",
         "message": "Enclave is locked. Unlock iyou_home to authorize signing."
-    })
+    });
+    if let Some(rid) = req_id.map(str::trim).filter(|s| !s.is_empty()) {
+        err["req_id"] = serde_json::Value::String(rid.to_string());
+    }
+    err
+}
+
+/// Fail-closed payload returned to bridge callers while the enclave is
+/// locked. Shape matches the satellite contract `ERR_ENCLAVE_LOCKED`.
+pub fn enclave_locked_error() -> serde_json::Value {
+    enclave_locked_error_with_req_id(None)
 }
 
 /// Constant-time comparison of two byte slices to prevent timing leaks on PIN
@@ -768,6 +803,7 @@ async fn enclave_unlock(
     let _ = app.emit("enclave-unlocked", ());
     emit_enclave_status_changed(&app);
     bridge::broadcast_enclave_lock_state(&app, false, grace_remaining_secs);
+    bridge::drain_locked_waiters_on_unlock(&app);
     // Guarantee the persistent sync mesh listener is running post-unlock.
     ensure_pairing_mesh_listener(&app, &state);
     // Fresh kind-30078 snapshot for paired companions (no-op if none paired).
@@ -832,6 +868,7 @@ fn enclave_unlock_with_seed(
     let _ = app.emit("enclave-unlocked", ());
     emit_enclave_status_changed(&app);
     bridge::broadcast_enclave_lock_state(&app, false, grace_remaining_secs);
+    bridge::drain_locked_waiters_on_unlock(&app);
     ensure_pairing_mesh_listener(&app, &state);
     spawn_manifest_sync_if_paired(&app);
 
@@ -2544,10 +2581,18 @@ fn broadcast_moderation_tombstone(
     Ok(1)
 }
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn activate_macos_app_foreground();
+}
+
 pub fn focus_main_window(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     {
         let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+        unsafe {
+            activate_macos_app_foreground();
+        }
     }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -2556,9 +2601,26 @@ pub fn focus_main_window(app: &AppHandle) {
     }
 }
 
+/// Wake and focus the main window when a locked-enclave `:9001` request
+/// requires operator unlock, additionally requesting critical OS user
+/// attention so `iyou_home` surfaces reliably from behind a browser.
+pub fn focus_main_window_for_unlock(app: &AppHandle) {
+    focus_main_window(app);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Critical));
+    }
+}
+
 #[tauri::command]
 fn show_main_window(app: AppHandle) {
     focus_main_window(&app);
+}
+
+#[tauri::command]
+fn cancel_locked_waiters(app: AppHandle, ws_state: State<'_, WsState>) -> usize {
+    let cancelled = bridge::cancel_all_locked_waiters_in_state(&ws_state);
+    bridge::emit_unlock_requested_snapshot(&app, &ws_state);
+    cancelled
 }
 
 #[tauri::command]
@@ -2615,7 +2677,11 @@ async fn submit_ws_response(
     // Enclave lock gate: an approval arriving while the app is locked must
     // not produce a signature. Fail closed with the satellite contract frame.
     if crate::enclave_is_locked(&app) {
-        let _ = sender.send(Message::Text(crate::enclave_locked_error().to_string().into()));
+        let _ = sender.send(Message::Text(
+            crate::enclave_locked_error_with_req_id(req_id.as_deref())
+                .to_string()
+                .into(),
+        ));
         return Ok(());
     }
 
@@ -2670,7 +2736,11 @@ async fn submit_ws_event_response(
 
     // Enclave lock gate (see submit_ws_response).
     if crate::enclave_is_locked(&app) {
-        let _ = sender.send(Message::Text(crate::enclave_locked_error().to_string().into()));
+        let _ = sender.send(Message::Text(
+            crate::enclave_locked_error_with_req_id(req_id.as_deref())
+                .to_string()
+                .into(),
+        ));
         return Ok(());
     }
 
@@ -2885,7 +2955,11 @@ async fn submit_ws_credential_response(
 
     // Enclave lock gate (see submit_ws_response).
     if crate::enclave_is_locked(&app) {
-        let _ = sender.send(Message::Text(crate::enclave_locked_error().to_string().into()));
+        let _ = sender.send(Message::Text(
+            crate::enclave_locked_error_with_req_id(req_id.as_deref())
+                .to_string()
+                .into(),
+        ));
         return Ok(());
     }
 
@@ -3102,7 +3176,11 @@ async fn submit_ws_credential_presentation(
 
     // Enclave lock gate (see submit_ws_response).
     if crate::enclave_is_locked(&app) {
-        let _ = sender.send(Message::Text(crate::enclave_locked_error().to_string().into()));
+        let _ = sender.send(Message::Text(
+            crate::enclave_locked_error_with_req_id(req_id.as_deref())
+                .to_string()
+                .into(),
+        ));
         guard.release();
         return Ok(());
     }
@@ -3164,7 +3242,11 @@ async fn submit_ws_offline_challenge_response(
     }
 
     if crate::enclave_is_locked(&app) {
-        let _ = sender.send(Message::Text(crate::enclave_locked_error().to_string().into()));
+        let _ = sender.send(Message::Text(
+            crate::enclave_locked_error_with_req_id(req_id.as_deref())
+                .to_string()
+                .into(),
+        ));
         return Ok(());
     }
 
@@ -3218,7 +3300,11 @@ async fn submit_ws_omni_sign_response(
     }
 
     if crate::enclave_is_locked(&app) {
-        let _ = sender.send(Message::Text(crate::enclave_locked_error().to_string().into()));
+        let _ = sender.send(Message::Text(
+            crate::enclave_locked_error_with_req_id(req_id.as_deref())
+                .to_string()
+                .into(),
+        ));
         return Ok(());
     }
 
@@ -3291,7 +3377,11 @@ async fn submit_ws_handle_claim_response(
     }
 
     if crate::enclave_is_locked(&app) {
-        let _ = sender.send(Message::Text(crate::enclave_locked_error().to_string().into()));
+        let _ = sender.send(Message::Text(
+            crate::enclave_locked_error_with_req_id(req_id.as_deref())
+                .to_string()
+                .into(),
+        ));
         return Ok(());
     }
 
@@ -6354,6 +6444,7 @@ pub fn run() {
             submit_ws_omni_sign_response,
             submit_ws_handle_claim_response,
             show_main_window,
+            cancel_locked_waiters,
             register_challenge_pipe,
             get_auto_start_settings,
             set_auto_start,

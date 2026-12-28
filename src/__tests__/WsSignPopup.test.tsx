@@ -565,6 +565,14 @@ describe("WsSignPopup - Persona Selection, Origin Badge & Explicit Confirmation"
           type: "sign",
           challenge: "normal-nonce",
           origin: "https://wun.iyou.me",
+          confirmation_reason: "arrived_while_locked",
+        })?.title,
+      ).toMatch(/Held While Locked/i);
+      expect(
+        getExplicitConfirmationNotice({
+          type: "sign",
+          challenge: "normal-nonce",
+          origin: "https://wun.iyou.me",
         }),
       ).toBeNull();
     });

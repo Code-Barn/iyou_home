@@ -40,6 +40,14 @@ use crate::WsState;
 /// Upper bound on keys per RESOLVE_PEER_ALIASES frame (harvesting guard).
 const MAX_RESOLVE_KEYS: usize = 256;
 
+/// Maximum number of gated `:9001` requests held in `WsState.locked_waiters`
+/// while `enclave_locked == true`.
+pub const MAX_LOCKED_WAITERS: usize = 4;
+
+/// Time-to-live (in seconds) for each held request in `WsState.locked_waiters`
+/// before expiring with `ERR_ENCLAVE_LOCKED`.
+pub const LOCKED_WAITER_TTL_SECS: u64 = 60;
+
 /// Public view of a stored persona profile exposed over the bridge. Deliberately
 /// excludes `credentials` (which may contain raw W3C payloads) and any private
 /// key material — only identity metadata crosses the wire.
@@ -221,6 +229,343 @@ pub(crate) fn send_signing_pending_to_conn(
         }
     }
     false
+}
+
+/// Push the initial `enclave_lock_state` snapshot directly to a newly
+/// connected Port 9001 WebSocket sender so satellite tabs immediately know
+/// whether `iyou_home` is locked without waiting for a state transition.
+pub(crate) fn send_initial_enclave_lock_state_to_sender(
+    sender: &mpsc::UnboundedSender<Message>,
+    locked: bool,
+    grace_remaining_secs: u64,
+) -> bool {
+    let serialized = build_enclave_lock_state_frame(locked, grace_remaining_secs).to_string();
+    sender.send(Message::Text(serialized.into())).is_ok()
+}
+
+/// Build the targeted `signing_pending` push frame sent when a gated `:9001`
+/// request arrives while `enclave_locked == true` and is held in
+/// `WsState.locked_waiters` pending operator unlock.
+pub(crate) fn build_locked_signing_pending_frame(
+    req_id: Option<&str>,
+    action: &str,
+    timeout_ms: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "signing_pending",
+        "req_id": req_id,
+        "requires_unlock": true,
+        "requires_approval": true,
+        "action": action,
+        "reason": "enclave_locked",
+        "timeout_ms": timeout_ms,
+    })
+}
+
+/// Classify a gated `:9001` request frame that should be held while locked
+/// and return its human-readable action label for `signing_pending` and
+/// `enclave://unlock-requested`.
+pub(crate) fn locked_waiter_action_for_frame(json: &serde_json::Value) -> Option<&'static str> {
+    let msg_type = json.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let msg_action = json.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    match (msg_type, msg_action) {
+        ("set_active_profile" | "SET_ACTIVE_PROFILE" | "SET_ACTIVE_PERSONA" | "switch_persona", _) => {
+            Some("switch persona")
+        }
+        ("sign" | "sign_raw", _) | (_, "sign" | "sign_raw") => Some("sign login challenge"),
+        ("sign_event", _) | (_, "sign_event") => Some("sign event"),
+        ("OMNI_SIGN_REQUEST", _) => Some("sign governance ballot"),
+        ("POLY_CREDENTIAL_REQUEST" | "POLLY_CREDENTIAL_REQUEST", _) => Some("share credential"),
+        ("SIGN_HANDLE_CLAIM" | "sign_handle_claim", _) => Some("sign handle claim"),
+        ("OFFLINE_CHALLENGE_VERIFY", _) | (_, "OFFLINE_CHALLENGE_VERIFY") => {
+            Some("verify offline challenge")
+        }
+        ("sign_credential", _) => Some("sign credential"),
+        _ => None,
+    }
+}
+
+/// Prune expired or disconnected entries from `WsState.locked_waiters`.
+/// Sends `ERR_ENCLAVE_LOCKED` (echoing `req_id`) to any expired waiter whose
+/// connection is still live.
+pub(crate) fn prune_locked_waiters_in_state(
+    ws_state: &WsState,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+) -> usize {
+    let expired_to_notify: Vec<(u64, Option<String>)> = {
+        let live_senders = ws_state.client_senders.lock().unwrap();
+        let mut waiters = ws_state.locked_waiters.lock().unwrap();
+        let mut notify = Vec::new();
+        let mut i = 0;
+        while i < waiters.len() {
+            let is_connected = live_senders.contains_key(&waiters[i].conn_id);
+            let is_expired = now.saturating_duration_since(waiters[i].created_at) >= ttl;
+            if !is_connected {
+                waiters.remove(i);
+            } else if is_expired {
+                let removed = waiters.remove(i);
+                notify.push((removed.conn_id, removed.req_id));
+            } else {
+                i += 1;
+            }
+        }
+        notify
+    };
+
+    let notified = expired_to_notify.len();
+    if notified > 0 {
+        let senders = ws_state.client_senders.lock().unwrap();
+        for (conn_id, req_id) in expired_to_notify {
+            if let Some(tx) = senders.get(&conn_id) {
+                let err = crate::enclave_locked_error_with_req_id(req_id.as_deref());
+                let _ = tx.send(Message::Text(err.to_string().into()));
+            }
+        }
+    }
+    notified
+}
+
+/// Enqueue a gated `:9001` request into `WsState.locked_waiters` after pruning
+/// expired/disconnected entries. Returns `Ok((waiter_id, pending_count))` on
+/// success or `Err(())` when at `MAX_LOCKED_WAITERS` capacity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_locked_waiter_in_state(
+    ws_state: &WsState,
+    conn_id: u64,
+    req_id: Option<String>,
+    origin: String,
+    action: String,
+    raw_frame: serde_json::Value,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+) -> Result<(u64, usize), ()> {
+    let _ = prune_locked_waiters_in_state(ws_state, now, ttl);
+    let mut waiters = ws_state.locked_waiters.lock().unwrap();
+    if waiters.len() >= MAX_LOCKED_WAITERS {
+        return Err(());
+    }
+    let waiter_id = ws_state
+        .next_waiter_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    waiters.push(crate::LockedWaiter {
+        waiter_id,
+        conn_id,
+        req_id,
+        origin,
+        action,
+        raw_frame,
+        created_at: now,
+        arrived_while_locked: true,
+    });
+    Ok((waiter_id, waiters.len()))
+}
+
+/// Expire a specific `waiter_id` if still pending, immediately notifying its
+/// originating connection with `ERR_ENCLAVE_LOCKED` (echoing `req_id`).
+pub(crate) fn expire_locked_waiter_in_state(
+    ws_state: &WsState,
+    waiter_id: u64,
+) -> Option<crate::LockedWaiter> {
+    let removed = {
+        let mut waiters = ws_state.locked_waiters.lock().unwrap();
+        let pos = waiters.iter().position(|w| w.waiter_id == waiter_id)?;
+        waiters.remove(pos)
+    };
+    if let Ok(senders) = ws_state.client_senders.lock() {
+        if let Some(tx) = senders.get(&removed.conn_id) {
+            let err = crate::enclave_locked_error_with_req_id(removed.req_id.as_deref());
+            let _ = tx.send(Message::Text(err.to_string().into()));
+        }
+    }
+    Some(removed)
+}
+
+/// Cancel and drain every pending entry in `WsState.locked_waiters`, notifying
+/// each live waiting tab with `ERR_ENCLAVE_LOCKED` (echoing `req_id`).
+pub(crate) fn cancel_all_locked_waiters_in_state(ws_state: &WsState) -> usize {
+    let drained: Vec<crate::LockedWaiter> = {
+        let mut waiters = ws_state.locked_waiters.lock().unwrap();
+        waiters.drain(..).collect()
+    };
+    let count = drained.len();
+    if count > 0 {
+        if let Ok(senders) = ws_state.client_senders.lock() {
+            for waiter in drained {
+                if let Some(tx) = senders.get(&waiter.conn_id) {
+                    let err = crate::enclave_locked_error_with_req_id(waiter.req_id.as_deref());
+                    let _ = tx.send(Message::Text(err.to_string().into()));
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Evict any pending `locked_waiters` associated with a disconnected `conn_id`.
+pub(crate) fn evict_locked_waiters_for_conn(ws_state: &WsState, conn_id: u64) -> usize {
+    let mut waiters = ws_state.locked_waiters.lock().unwrap();
+    let before = waiters.len();
+    waiters.retain(|w| w.conn_id != conn_id);
+    before.saturating_sub(waiters.len())
+}
+
+/// Drain all unexpired, still-connected `locked_waiters` on unlock. Expired
+/// entries whose sockets are still connected receive `ERR_ENCLAVE_LOCKED`.
+pub(crate) fn drain_live_locked_waiters_in_state(
+    ws_state: &WsState,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+) -> Vec<(crate::LockedWaiter, mpsc::UnboundedSender<Message>)> {
+    let drained: Vec<crate::LockedWaiter> = {
+        let mut waiters = ws_state.locked_waiters.lock().unwrap();
+        waiters.drain(..).collect()
+    };
+    let senders = ws_state.client_senders.lock().unwrap();
+    let mut live = Vec::new();
+    for waiter in drained {
+        let Some(tx) = senders.get(&waiter.conn_id).cloned() else {
+            continue;
+        };
+        if now.saturating_duration_since(waiter.created_at) >= ttl {
+            let err = crate::enclave_locked_error_with_req_id(waiter.req_id.as_deref());
+            let _ = tx.send(Message::Text(err.to_string().into()));
+            continue;
+        }
+        live.push((waiter, tx));
+    }
+    live
+}
+
+/// Emit the current `enclave://unlock-requested` snapshot to React so
+/// `AppLockOverlay` accurately reflects pending browser requests (or clears
+/// its contextual banner when `pending_count == 0`).
+pub(crate) fn emit_unlock_requested_snapshot(app: &AppHandle, ws_state: &WsState) {
+    let payload = {
+        let waiters = ws_state.locked_waiters.lock().unwrap();
+        if let Some(latest) = waiters.last() {
+            serde_json::json!({
+                "origin": if latest.origin.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(latest.origin.clone()) },
+                "action": latest.action,
+                "pending_count": waiters.len(),
+            })
+        } else {
+            serde_json::json!({
+                "origin": serde_json::Value::Null,
+                "action": serde_json::Value::Null,
+                "pending_count": 0,
+            })
+        }
+    };
+    let _ = app.emit("enclave://unlock-requested", payload);
+}
+
+/// Hold a gated `:9001` frame while `enclave_locked == true` without touching
+/// vault/key material, wake `iyou_home`, emit `enclave://unlock-requested`,
+/// notify the requesting tab with `signing_pending { requires_unlock: true }`,
+/// and arm a 60s expiry timer. Fails closed immediately with
+/// `ERR_ENCLAVE_LOCKED` if `locked_waiters` is at capacity.
+fn hold_locked_request_or_reject(
+    app_handle: &AppHandle,
+    response_tx: &mpsc::UnboundedSender<Message>,
+    conn_id: u64,
+    conn_origin: &str,
+    action: &str,
+    json: serde_json::Value,
+) {
+    let req_id = extract_req_id(&json);
+    let ws_state = app_handle.state::<WsState>();
+    let now = std::time::Instant::now();
+    let ttl = std::time::Duration::from_secs(LOCKED_WAITER_TTL_SECS);
+
+    match enqueue_locked_waiter_in_state(
+        &ws_state,
+        conn_id,
+        req_id.clone(),
+        conn_origin.to_string(),
+        action.to_string(),
+        json,
+        now,
+        ttl,
+    ) {
+        Ok((waiter_id, pending_count)) => {
+            println!(
+                "DEBUG: Held locked bridge request '{}' (conn={}, waiter={}, pending={})",
+                action, conn_id, waiter_id, pending_count
+            );
+            let pending_frame = build_locked_signing_pending_frame(
+                req_id.as_deref(),
+                action,
+                LOCKED_WAITER_TTL_SECS * 1000,
+            );
+            let _ = response_tx.send(Message::Text(pending_frame.to_string().into()));
+            crate::focus_main_window_for_unlock(app_handle);
+            let _ = app_handle.emit(
+                "enclave://unlock-requested",
+                serde_json::json!({
+                    "origin": if conn_origin.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(conn_origin.to_string()) },
+                    "action": action,
+                    "pending_count": pending_count,
+                }),
+            );
+            let expiry_app = app_handle.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(ttl).await;
+                if let Some(ws) = expiry_app.try_state::<WsState>() {
+                    if expire_locked_waiter_in_state(&ws, waiter_id).is_some() {
+                        emit_unlock_requested_snapshot(&expiry_app, &ws);
+                    }
+                }
+            });
+        }
+        Err(()) => {
+            println!(
+                "DEBUG: Rejected locked bridge request '{}' — locked_waiters at capacity ({})",
+                action, MAX_LOCKED_WAITERS
+            );
+            crate::focus_main_window_for_unlock(app_handle);
+            let err = crate::enclave_locked_error_with_req_id(req_id.as_deref());
+            let _ = response_tx.send(Message::Text(err.to_string().into()));
+        }
+    }
+}
+
+/// Drain all live unexpired `locked_waiters` immediately upon enclave unlock
+/// and re-dispatch them with `force_manual_approval = true` so signing frames
+/// always prompt explicitly in `WsSignPopup` (never auto-approving via grace).
+pub(crate) fn drain_locked_waiters_on_unlock(app: &AppHandle) {
+    let Some(ws_state) = app.try_state::<WsState>() else {
+        return;
+    };
+    let live = drain_live_locked_waiters_in_state(
+        &ws_state,
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(LOCKED_WAITER_TTL_SECS),
+    );
+    emit_unlock_requested_snapshot(app, &ws_state);
+    if live.is_empty() {
+        return;
+    }
+    let replay_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for (waiter, tx) in live {
+            if crate::enclave_is_locked(&replay_app) {
+                let err = crate::enclave_locked_error_with_req_id(waiter.req_id.as_deref());
+                let _ = tx.send(Message::Text(err.to_string().into()));
+                continue;
+            }
+            dispatch_ws_json_frame(
+                waiter.raw_frame,
+                &replay_app,
+                &tx,
+                waiter.conn_id,
+                &waiter.origin,
+                waiter.arrived_while_locked,
+            )
+            .await;
+        }
+    });
 }
 
 /// Best-effort fan-out of a `profile_sync` frame to every active Port 9001
@@ -762,7 +1107,8 @@ fn extract_header(http_request: &str, header_name: &str) -> Option<String> {
 }
 
 /// Remove a disconnected connection from the client_senders and client_origins
-/// maps, and only clear response_sender if there are no remaining live connections.
+/// maps, evict any held `locked_waiters` for that connection, and only clear
+/// response_sender if there are no remaining live connections.
 pub fn unregister_client(ws_state: &WsState, conn_id: u64) {
     let mut clients = ws_state.client_senders.lock().unwrap();
     clients.remove(&conn_id);
@@ -772,6 +1118,8 @@ pub fn unregister_client(ws_state: &WsState, conn_id: u64) {
     } else if let Some(last_sender) = clients.values().next() {
         *ws_state.response_sender.lock().unwrap() = Some(last_sender.clone());
     }
+    drop(clients);
+    let _ = evict_locked_waiters_for_conn(ws_state, conn_id);
 }
 
 fn evaluate_connection_policy(
@@ -779,6 +1127,7 @@ fn evaluate_connection_policy(
     conn_id: u64,
     target_profile: &crate::vault::Profile,
     request: &crate::grace::SigningRequestKind<'_>,
+    force_manual_approval: bool,
 ) -> crate::grace::PolicyDecision {
     let locked = crate::enclave_is_locked(app);
     let prefs = crate::load_preferences(app);
@@ -800,13 +1149,14 @@ fn evaluate_connection_policy(
         .try_state::<WsState>()
         .and_then(|ws| ws.client_origins.lock().ok().and_then(|m| m.get(&conn_id).cloned()));
 
-    crate::grace::evaluate_signing_policy(
+    crate::grace::evaluate_signing_policy_with_options(
         locked,
         prefs.signing_grace_period_minutes,
         grace_remaining,
         verified_origin.as_deref(),
         target_profile,
         request,
+        force_manual_approval,
     )
 }
 
@@ -958,6 +1308,21 @@ where
             .push((conn_id, response_tx.clone()));
     }
 
+    // Push initial enclave lock state immediately on WS connect so satellite
+    // tabs never display a stale green "Bridge Connected" pill while locked.
+    {
+        let locked = crate::enclave_is_locked(&app_handle);
+        let grace_remaining_secs = if locked {
+            0
+        } else {
+            app_handle
+                .try_state::<crate::ServiceState>()
+                .and_then(|s| crate::grace::active_grace_remaining_secs(&s.grace_session))
+                .unwrap_or(0)
+        };
+        let _ = send_initial_enclave_lock_state_to_sender(&response_tx, locked, grace_remaining_secs);
+    }
+
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
 
     let app_clone = app_handle.clone();
@@ -1025,6 +1390,7 @@ where
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         let ws_state = app_clone.state::<WsState>();
         unregister_client(&ws_state, conn_id);
+        emit_unlock_requested_snapshot(&app_clone, &ws_state);
         ws_state
             .broadcast_clients
             .lock()
@@ -1039,11 +1405,49 @@ where
             println!("Received Message: {:?}", text);
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                 println!("DEBUG: Received JSON: {}", json);
+                dispatch_ws_json_frame(json, &app_handle, &response_tx, conn_id, &conn_origin, false).await;
+            }
+        } else if msg.is_pong() {
+            println!("Heartbeat Pong received");
+        } else if msg.is_close() {
+            println!("DEBUG: WebSocket Close frame received from peer");
+            break;
+        }
+    }
+    println!("DEBUG: WebSocket Read Loop Exited");
 
-                if json["type"] == "ping" {
+    // Allow in-flight responses and popup unmounting frame cycles to flush cleanly over TLS
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let ws_state = app_handle.state::<WsState>();
+    unregister_client(&ws_state, conn_id);
+    emit_unlock_requested_snapshot(&app_handle, &ws_state);
+}
+
+async fn dispatch_ws_json_frame(
+    json: serde_json::Value,
+    app_handle: &AppHandle,
+    response_tx: &mpsc::UnboundedSender<Message>,
+    conn_id: u64,
+    conn_origin: &str,
+    force_manual_approval: bool,
+) {
+    // Hold gated frames when locked BEFORE touching vault.json or key material.
+    if crate::enclave_is_locked(app_handle) {
+        if let Some(action) = locked_waiter_action_for_frame(&json) {
+            hold_locked_request_or_reject(app_handle, response_tx, conn_id, conn_origin, action, json);
+            return;
+        }
+    }
+
+    let text = json.to_string();
+    let app_handle = app_handle.clone();
+    let conn_origin = conn_origin.to_string();
+    let frame_req_id = extract_req_id(&json);
+
+    if json["type"] == "ping" {
                     println!("DEBUG: Ping received, sending pong via response_tx");
                     let _ = response_tx.send(Message::Text("{\"type\":\"pong\"}".into()));
-                    continue;
+                    return;
                 } else if json["type"] == "ENCLAVE_ATTESTATION_REQUEST"
                     || json["action"] == "ENCLAVE_ATTESTATION_REQUEST"
                 {
@@ -1079,7 +1483,7 @@ where
                         resp["req_id"] = serde_json::Value::String(rid.clone());
                     }
                     let _ = response_tx.send(Message::Text(resp.to_string().into()));
-                    continue;
+                    return;
                 } else if json["type"] == "ENCLAVE_DIAGNOSTIC_QUERY"
                     || json["type"] == "DIAGNOSTIC_PROBE"
                     || json["type"] == "get_diagnostics"
@@ -1087,7 +1491,7 @@ where
                     println!("DEBUG: ENCLAVE_DIAGNOSTIC_QUERY request received");
                     let diag = build_enclave_diagnostics(&app_handle);
                     let _ = response_tx.send(Message::Text(diag.to_string().into()));
-                    continue;
+                    return;
                 } else if json["type"] == "get_profile" {
                     println!("DEBUG: get_profile request received");
                     match crate::vault::load_vault(&app_handle) {
@@ -1118,7 +1522,7 @@ where
                             ));
                         }
                     }
-                    continue;
+                    return;
                 } else if json["type"] == "set_profile_metadata"
                     || json["type"] == "SET_PROFILE_METADATA"
                 {
@@ -1154,11 +1558,13 @@ where
                     // fail closed while the app-lock screen is active.
                     if crate::enclave_is_locked(&app_handle) {
                         println!("DEBUG: Rejected SET_PROFILE_METADATA — enclave locked");
-                        crate::focus_main_window(&app_handle);
+                        crate::focus_main_window_for_unlock(&app_handle);
                         let _ = response_tx.send(Message::Text(
-                            crate::enclave_locked_error().to_string().into(),
+                            crate::enclave_locked_error_with_req_id(frame_req_id.as_deref())
+                                .to_string()
+                                .into(),
                         ));
-                        continue;
+                        return;
                     }
 
                     match crate::vault::load_vault(&app_handle) {
@@ -1178,7 +1584,7 @@ where
                                             .to_string()
                                             .into(),
                                         ));
-                                        continue;
+                                        return;
                                     }
                                 };
                             let target_id = target.profile_id.clone();
@@ -1212,7 +1618,7 @@ where
                                         .to_string()
                                         .into(),
                                     ));
-                                    continue;
+                                    return;
                                 }
                             };
 
@@ -1232,7 +1638,7 @@ where
                                     .to_string()
                                     .into(),
                                 ));
-                                continue;
+                                return;
                             }
 
                             // Broadcast to every satellite (requester included,
@@ -1258,7 +1664,7 @@ where
                             ));
                         }
                     }
-                    continue;
+                    return;
                 } else if json["type"] == "SIGN_HANDLE_CLAIM"
                     || json["type"] == "sign_handle_claim"
                 {
@@ -1267,11 +1673,13 @@ where
                     // Enclave lock gate: signing handle claims requires unlocked enclave.
                     if crate::enclave_is_locked(&app_handle) {
                         println!("DEBUG: Rejected SIGN_HANDLE_CLAIM — enclave locked");
-                        crate::focus_main_window(&app_handle);
+                        crate::focus_main_window_for_unlock(&app_handle);
                         let _ = response_tx.send(Message::Text(
-                            crate::enclave_locked_error().to_string().into(),
+                            crate::enclave_locked_error_with_req_id(frame_req_id.as_deref())
+                                .to_string()
+                                .into(),
                         ));
-                        continue;
+                        return;
                     }
 
                     let req_id = extract_req_id(&json);
@@ -1323,7 +1731,7 @@ where
                                 Ok(p) => p,
                                 Err(err_json) => {
                                     let _ = response_tx.send(Message::Text(err_json.to_string().into()));
-                                    continue;
+                                    return;
                                 }
                             };
 
@@ -1332,6 +1740,7 @@ where
                                 conn_id,
                                 &target,
                                 &crate::grace::SigningRequestKind::SignHandleClaim,
+                                force_manual_approval,
                             ) {
                                 crate::grace::PolicyDecision::AutoApprove => {
                                     match handle_sign_handle_claim(&vault, &json) {
@@ -1361,7 +1770,7 @@ where
                                     if let Err(err_json) = handle_sign_handle_claim(&vault, &json) {
                                         let _ = response_tx
                                             .send(Message::Text(err_json.to_string().into()));
-                                        continue;
+                                        return;
                                     }
                                     let app = app_handle.clone();
                                     let origin_str = conn_origin.clone();
@@ -1410,7 +1819,7 @@ where
                             ));
                         }
                     }
-                    continue;
+                    return;
                 } else if json["type"] == "RESOLVE_PEER_ALIASES" {
                     println!("DEBUG: RESOLVE_PEER_ALIASES request received");
                     // Privacy safeguards: exact-match resolution only. The
@@ -1457,7 +1866,7 @@ where
                             ));
                         }
                     }
-                    continue;
+                    return;
                 } else if json["type"] == "list_profiles" || json["type"] == "LIST_PERSONAS" {
                     println!("DEBUG: list_profiles / LIST_PERSONAS request received");
                     match crate::vault::load_vault(&app_handle) {
@@ -1483,7 +1892,7 @@ where
                             ));
                         }
                     }
-                    continue;
+                    return;
                 } else if json["type"] == "set_active_profile"
                     || json["type"] == "SET_ACTIVE_PROFILE"
                     || json["type"] == "SET_ACTIVE_PERSONA"
@@ -1495,11 +1904,13 @@ where
                     // active signer — fail closed while locked.
                     if crate::enclave_is_locked(&app_handle) {
                         println!("DEBUG: Rejected set_active_profile — enclave locked");
-                        crate::focus_main_window(&app_handle);
+                        crate::focus_main_window_for_unlock(&app_handle);
                         let _ = response_tx.send(Message::Text(
-                            crate::enclave_locked_error().to_string().into(),
+                            crate::enclave_locked_error_with_req_id(frame_req_id.as_deref())
+                                .to_string()
+                                .into(),
                         ));
-                        continue;
+                        return;
                     }
 
                     let profile_id = json
@@ -1519,7 +1930,7 @@ where
                         let _ = response_tx.send(Message::Text(
                             "{\"type\":\"error\",\"message\":\"missing_profile_id_or_did\"}".into(),
                         ));
-                        continue;
+                        return;
                     }
 
                     // Fail-open to clean errors (never panic) if the vault cannot load.
@@ -1533,7 +1944,7 @@ where
                                     "message": format!("Failed to load vault: {}", e)
                                 }).to_string().into(),
                             ));
-                            continue;
+                            return;
                         }
                     };
 
@@ -1544,7 +1955,7 @@ where
                             let _ = response_tx.send(Message::Text(
                                 "{\"type\":\"error\",\"message\":\"Access denied: Level 0 identity is air-gapped from external activation\"}".into(),
                             ));
-                            continue;
+                            return;
                         }
                     } else {
                         let _ = response_tx.send(Message::Text(
@@ -1556,7 +1967,7 @@ where
                                 )
                             }).to_string().into(),
                         ));
-                        continue;
+                        return;
                     }
 
                     let active_profile = match crate::vault::activate_persona(&mut vault, &profile_id) {
@@ -1569,7 +1980,7 @@ where
                                     "message": e
                                 }).to_string().into(),
                             ));
-                            continue;
+                            return;
                         }
                     };
 
@@ -1581,7 +1992,7 @@ where
                                 "message": format!("Failed to persist vault: {}", e)
                             }).to_string().into(),
                         ));
-                        continue;
+                        return;
                     }
 
                     // Update in-memory active DID and preferences.
@@ -1604,7 +2015,7 @@ where
                         "profile": crate::vault::PublicProfileProjection::from(&active_profile)
                     });
                     broadcast_profile_sync(&app_handle, &sync_payload);
-                    continue;
+                    return;
                 }
 
                 if json["type"] == "OFFLINE_CHALLENGE_VERIFY"
@@ -1612,11 +2023,13 @@ where
                 {
                     if crate::enclave_is_locked(&app_handle) {
                         println!("DEBUG: Rejected OFFLINE_CHALLENGE_VERIFY — enclave locked");
-                        crate::focus_main_window(&app_handle);
+                        crate::focus_main_window_for_unlock(&app_handle);
                         let _ = response_tx.send(Message::Text(
-                            crate::enclave_locked_error().to_string().into(),
+                            crate::enclave_locked_error_with_req_id(frame_req_id.as_deref())
+                                .to_string()
+                                .into(),
                         ));
-                        continue;
+                        return;
                     }
 
                     let req_id = extract_req_id(&json);
@@ -1665,7 +2078,7 @@ where
                                         })
                                     });
                                 let _ = response_tx.send(Message::Text(err.to_string().into()));
-                                continue;
+                                return;
                             };
 
                             if challenge_str.trim().is_empty()
@@ -1682,7 +2095,7 @@ where
                                         })
                                     });
                                 let _ = response_tx.send(Message::Text(err.to_string().into()));
-                                continue;
+                                return;
                             }
 
                             match evaluate_connection_policy(
@@ -1692,6 +2105,7 @@ where
                                 &crate::grace::SigningRequestKind::OfflineChallengeVerify {
                                     ttl_secs: crate::grace::MAX_OFFLINE_CHALLENGE_TTL_SECS,
                                 },
+                                force_manual_approval,
                             ) {
                                 crate::grace::PolicyDecision::AutoApprove => {
                                     let mut resp = match handle_offline_challenge_verify(&vault, &json) {
@@ -1759,7 +2173,7 @@ where
                             ));
                         }
                     }
-                    continue;
+                    return;
                 }
 
                 let raw_profile_id = json
@@ -1794,7 +2208,7 @@ where
                         .to_string()
                         .into(),
                     ));
-                    continue;
+                    return;
                 }
 
                 // Enclave lock gate: while the app-lock / auto-lock screen is
@@ -1814,21 +2228,25 @@ where
                     || json["action"] == "OFFLINE_CHALLENGE_VERIFY";
                 if is_signing_frame && crate::enclave_is_locked(&app_handle) {
                     println!("DEBUG: Rejected bridge signing request — enclave locked");
-                    crate::focus_main_window(&app_handle);
+                    crate::focus_main_window_for_unlock(&app_handle);
                     let _ = response_tx.send(Message::Text(
-                        crate::enclave_locked_error().to_string().into(),
+                        crate::enclave_locked_error_with_req_id(frame_req_id.as_deref())
+                            .to_string()
+                            .into(),
                     ));
-                    continue;
+                    return;
                 }
 
                 if json["type"] == "DERIVE_EPHEMERAL_BURNER" {
                     if crate::enclave_is_locked(&app_handle) {
                         println!("DEBUG: Rejected DERIVE_EPHEMERAL_BURNER — enclave locked");
-                        crate::focus_main_window(&app_handle);
+                        crate::focus_main_window_for_unlock(&app_handle);
                         let _ = response_tx.send(Message::Text(
-                            crate::enclave_locked_error().to_string().into(),
+                            crate::enclave_locked_error_with_req_id(frame_req_id.as_deref())
+                                .to_string()
+                                .into(),
                         ));
-                        continue;
+                        return;
                     }
                     let challenge = json["challenge"].as_str().map(|s| s.to_string());
                     let app_handle_clone = app_handle.clone();
@@ -1889,7 +2307,7 @@ where
                             }
                         }
                     });
-                    continue;
+                    return;
                 }
 
                 if is_sign && (json["challenge"].is_string() || json["data"].is_string() || json["message"].is_string()) {
@@ -1914,6 +2332,7 @@ where
                                 &crate::grace::SigningRequestKind::SignChallenge {
                                     challenge: &challenge,
                                 },
+                                force_manual_approval,
                             );
                             (target, d)
                         });
@@ -2018,6 +2437,7 @@ where
                                         kind: event_kind,
                                         tags: &event_tags,
                                     },
+                                    force_manual_approval,
                                 );
                                 (target, d)
                             });
@@ -2176,7 +2596,7 @@ where
                         let _ = response_tx.send(Message::Text(
                             "{\"status\":\"error\",\"reason\":\"missing_required_fields\"}".into(),
                         ));
-                        continue;
+                        return;
                     }
                     println!("Triggering Credential Presentation for type: {}", required_type);
                     let app_handle = app_handle.clone();
@@ -2198,7 +2618,15 @@ where
                         );
                     });
                 } else if json["type"] == "OMNI_SIGN_REQUEST" {
-                    handle_omni_sign_request(json, &app_handle, &response_tx, conn_id, &conn_origin).await;
+                    handle_omni_sign_request(
+                        json,
+                        &app_handle,
+                        response_tx,
+                        conn_id,
+                        &conn_origin,
+                        force_manual_approval,
+                    )
+                    .await;
                 } else if json["type"] == "SYNC_TO_HOME_REQUEST" {
                     // Sync-to-Home: batch-ingest Nostr events and mirror blobs
                     let events = json["events"]
@@ -2224,7 +2652,7 @@ where
                                     "message": format!("Sync failed: {}", e)
                                 }).to_string().into(),
                             ));
-                            continue;
+                            return;
                         }
                     };
 
@@ -2281,20 +2709,6 @@ where
                 } else {
                     println!("DEBUG: Received unknown JSON structure: {}", text);
                 }
-            }
-        } else if msg.is_pong() {
-            println!("Heartbeat Pong received");
-        } else if msg.is_close() {
-            println!("DEBUG: WebSocket Close frame received from peer");
-            break;
-        }
-    }
-    println!("DEBUG: WebSocket Read Loop Exited");
-
-    // Allow in-flight responses and popup unmounting frame cycles to flush cleanly over TLS
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    let ws_state = app_handle.state::<WsState>();
-    unregister_client(&ws_state, conn_id);
 }
 
 async fn handle_connection<S>(mut stream: S, app_handle: AppHandle)
@@ -2471,12 +2885,16 @@ async fn handle_omni_sign_request(
     response_tx: &mpsc::UnboundedSender<Message>,
     conn_id: u64,
     conn_origin: &str,
+    force_manual_approval: bool,
 ) {
+    let req_id = extract_req_id(&json);
     if crate::enclave_is_locked(app_handle) {
         println!("DEBUG: Rejected OMNI_SIGN_REQUEST — enclave locked");
-        crate::focus_main_window(app_handle);
+        crate::focus_main_window_for_unlock(app_handle);
         let _ = response_tx.send(Message::Text(
-            crate::enclave_locked_error().to_string().into(),
+            crate::enclave_locked_error_with_req_id(req_id.as_deref())
+                .to_string()
+                .into(),
         ));
         return;
     }
@@ -2519,7 +2937,6 @@ async fn handle_omni_sign_request(
         .unwrap_or("")
         .trim()
         .to_string();
-    let req_id = extract_req_id(&json);
     let protocol_out = protocol.to_string();
 
     // Governance votes (POLY_V2 Kind 1112 ballots) ALWAYS require explicit
@@ -2552,6 +2969,7 @@ async fn handle_omni_sign_request(
         conn_id,
         &target,
         &crate::grace::SigningRequestKind::OmniGovernanceBallot,
+        force_manual_approval,
     ) {
         crate::grace::PolicyDecision::Deny { code, reason } => {
             let _ = response_tx.send(Message::Text(
@@ -4255,6 +4673,253 @@ mod tests {
                 reason: "non_routine_nostr_kind",
             }
         );
+    }
+
+    #[test]
+    fn test_initial_enclave_lock_state_push_on_ws_connect_locked_and_unlocked() {
+        // 1. Locked enclave pushes locked=true, grace_active=false, grace_remaining_secs=0
+        let (tx_locked, mut rx_locked) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        assert!(send_initial_enclave_lock_state_to_sender(&tx_locked, true, 900));
+        let locked_frame: serde_json::Value = match rx_locked.try_recv().unwrap() {
+            Message::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("unexpected frame: {:?}", other),
+        };
+        assert_eq!(locked_frame["type"], "enclave_lock_state");
+        assert_eq!(locked_frame["locked"], true);
+        assert_eq!(locked_frame["grace_active"], false);
+        assert_eq!(locked_frame["grace_remaining_secs"], 0);
+
+        // 2. Unlocked enclave with active grace pushes locked=false, grace_active=true
+        let (tx_unlocked, mut rx_unlocked) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        assert!(send_initial_enclave_lock_state_to_sender(&tx_unlocked, false, 600));
+        let unlocked_frame: serde_json::Value = match rx_unlocked.try_recv().unwrap() {
+            Message::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("unexpected frame: {:?}", other),
+        };
+        assert_eq!(unlocked_frame["type"], "enclave_lock_state");
+        assert_eq!(unlocked_frame["locked"], false);
+        assert_eq!(unlocked_frame["grace_active"], true);
+        assert_eq!(unlocked_frame["grace_remaining_secs"], 600);
+    }
+
+    #[test]
+    fn test_enclave_locked_error_with_req_id_correlation() {
+        let with_id = crate::enclave_locked_error_with_req_id(Some("req-switch-99"));
+        assert_eq!(with_id["type"], "error");
+        assert_eq!(with_id["code"], "ERR_ENCLAVE_LOCKED");
+        assert_eq!(with_id["req_id"], "req-switch-99");
+
+        let without_id = crate::enclave_locked_error();
+        assert_eq!(without_id["type"], "error");
+        assert_eq!(without_id["code"], "ERR_ENCLAVE_LOCKED");
+        assert!(without_id.get("req_id").is_none());
+
+        let blank_id = crate::enclave_locked_error_with_req_id(Some("   "));
+        assert!(blank_id.get("req_id").is_none());
+    }
+
+    #[test]
+    fn test_locked_waiters_capacity_expiry_disconnect_cancel_and_manual_review_override() {
+        let ws_state = WsState::default();
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        {
+            let mut senders = ws_state.client_senders.lock().unwrap();
+            senders.insert(1, tx1);
+            senders.insert(2, tx2);
+        }
+
+        // Action classification: gated frames held, read-only frames never held
+        assert_eq!(
+            locked_waiter_action_for_frame(&serde_json::json!({ "type": "set_active_profile", "profile_id": "burner_1" })),
+            Some("switch persona")
+        );
+        assert_eq!(
+            locked_waiter_action_for_frame(&serde_json::json!({ "type": "sign", "challenge": "abc" })),
+            Some("sign login challenge")
+        );
+        assert_eq!(
+            locked_waiter_action_for_frame(&serde_json::json!({ "type": "sign_event", "event": { "kind": 1 } })),
+            Some("sign event")
+        );
+        assert_eq!(
+            locked_waiter_action_for_frame(&serde_json::json!({ "type": "OMNI_SIGN_REQUEST" })),
+            Some("sign governance ballot")
+        );
+        assert_eq!(
+            locked_waiter_action_for_frame(&serde_json::json!({ "type": "get_profile" })),
+            None
+        );
+        assert_eq!(
+            locked_waiter_action_for_frame(&serde_json::json!({ "type": "list_profiles" })),
+            None
+        );
+        assert_eq!(
+            locked_waiter_action_for_frame(&serde_json::json!({ "type": "ping" })),
+            None
+        );
+
+        // Signing-pending locked frame shape
+        let pending_frame = build_locked_signing_pending_frame(
+            Some("req-1"),
+            "sign event",
+            LOCKED_WAITER_TTL_SECS * 1000,
+        );
+        assert_eq!(pending_frame["type"], "signing_pending");
+        assert_eq!(pending_frame["req_id"], "req-1");
+        assert_eq!(pending_frame["requires_unlock"], true);
+        assert_eq!(pending_frame["requires_approval"], true);
+        assert_eq!(pending_frame["action"], "sign event");
+        assert_eq!(pending_frame["reason"], "enclave_locked");
+        assert_eq!(pending_frame["timeout_ms"], 60000);
+
+        // 1. Bounded capacity (MAX_LOCKED_WAITERS == 4)
+        let t0 = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(LOCKED_WAITER_TTL_SECS);
+        let mut ids = Vec::new();
+        for idx in 0..MAX_LOCKED_WAITERS {
+            let conn = if idx < 2 { 1 } else { 2 };
+            let (wid, count) = enqueue_locked_waiter_in_state(
+                &ws_state,
+                conn,
+                Some(format!("req-{}", idx)),
+                "https://wun.iyou.me".to_string(),
+                "sign event".to_string(),
+                serde_json::json!({ "type": "sign_event", "req_id": format!("req-{}", idx) }),
+                t0,
+                ttl,
+            )
+            .expect("enqueue within capacity");
+            assert_eq!(count, idx + 1);
+            ids.push(wid);
+        }
+        // 5th entry fails closed immediately when at capacity
+        assert!(
+            enqueue_locked_waiter_in_state(
+                &ws_state,
+                1,
+                Some("req-overflow".to_string()),
+                "https://wun.iyou.me".to_string(),
+                "sign event".to_string(),
+                serde_json::json!({ "type": "sign_event", "req_id": "req-overflow" }),
+                t0,
+                ttl,
+            )
+            .is_err()
+        );
+
+        // 2. Expiry emits ERR_ENCLAVE_LOCKED with matching req_id and frees capacity
+        let expired = expire_locked_waiter_in_state(&ws_state, ids[0]).expect("waiter 0 expired");
+        assert_eq!(expired.req_id.as_deref(), Some("req-0"));
+        let err_frame: serde_json::Value = match rx1.try_recv().unwrap() {
+            Message::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("unexpected frame: {:?}", other),
+        };
+        assert_eq!(err_frame["type"], "error");
+        assert_eq!(err_frame["code"], "ERR_ENCLAVE_LOCKED");
+        assert_eq!(err_frame["req_id"], "req-0");
+
+        // 3. Disconnect cleanup evicts remaining waiters for conn 1 without touching conn 2
+        unregister_client(&ws_state, 1);
+        {
+            let remaining = ws_state.locked_waiters.lock().unwrap();
+            assert_eq!(remaining.len(), 2);
+            assert!(remaining.iter().all(|w| w.conn_id == 2));
+        }
+
+        // 4. 60s TTL expiration during prune sends ERR_ENCLAVE_LOCKED with req_id to conn 2
+        let notified = prune_locked_waiters_in_state(
+            &ws_state,
+            t0 + std::time::Duration::from_secs(LOCKED_WAITER_TTL_SECS),
+            ttl,
+        );
+        assert_eq!(notified, 2);
+        let exp2: serde_json::Value = match rx2.try_recv().unwrap() {
+            Message::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("unexpected frame: {:?}", other),
+        };
+        let exp3: serde_json::Value = match rx2.try_recv().unwrap() {
+            Message::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("unexpected frame: {:?}", other),
+        };
+        assert_eq!(exp2["code"], "ERR_ENCLAVE_LOCKED");
+        assert_eq!(exp2["req_id"], "req-2");
+        assert_eq!(exp3["code"], "ERR_ENCLAVE_LOCKED");
+        assert_eq!(exp3["req_id"], "req-3");
+        assert!(ws_state.locked_waiters.lock().unwrap().is_empty());
+
+        // 5. Cancel drains all waiters and sends ERR_ENCLAVE_LOCKED with req_id
+        enqueue_locked_waiter_in_state(
+            &ws_state,
+            2,
+            Some("req-cancel-7".to_string()),
+            "https://wun.iyou.me".to_string(),
+            "switch persona".to_string(),
+            serde_json::json!({ "type": "set_active_profile", "req_id": "req-cancel-7" }),
+            t0,
+            ttl,
+        )
+        .unwrap();
+        assert_eq!(cancel_all_locked_waiters_in_state(&ws_state), 1);
+        let cancel_frame: serde_json::Value = match rx2.try_recv().unwrap() {
+            Message::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("unexpected frame: {:?}", other),
+        };
+        assert_eq!(cancel_frame["code"], "ERR_ENCLAVE_LOCKED");
+        assert_eq!(cancel_frame["req_id"], "req-cancel-7");
+
+        // 6. force_manual_approval = true unconditionally bypasses GraceSession::AutoApprove
+        let vault = crypto_test_vault();
+        let l1 = vault.public_persona().expect("L1 persona");
+        let l0 = vault.profiles.iter().find(|p| p.is_anchor()).expect("L0 anchor");
+        for routine in [
+            crate::grace::SigningRequestKind::SignChallenge { challenge: "oidc-login-nonce" },
+            crate::grace::SigningRequestKind::NostrEvent { kind: 1, tags: &[] },
+            crate::grace::SigningRequestKind::SignHandleClaim,
+            crate::grace::SigningRequestKind::OfflineChallengeVerify { ttl_secs: 300 },
+        ] {
+            // Normal unlocked request with active grace auto-approves
+            assert_eq!(
+                crate::grace::evaluate_signing_policy_with_options(
+                    false,
+                    30,
+                    Some(1200),
+                    Some("https://wun.iyou.me"),
+                    l1,
+                    &routine,
+                    false,
+                ),
+                crate::grace::PolicyDecision::AutoApprove
+            );
+            // Same request re-dispatched after unlock with force_manual_approval=true MUST prompt
+            assert_eq!(
+                crate::grace::evaluate_signing_policy_with_options(
+                    false,
+                    30,
+                    Some(1200),
+                    Some("https://wun.iyou.me"),
+                    l1,
+                    &routine,
+                    true,
+                ),
+                crate::grace::PolicyDecision::RequireExplicitConfirmation {
+                    reason: "arrived_while_locked",
+                }
+            );
+        }
+        // Level 0 Anchor remains denied even with force_manual_approval=true
+        assert!(matches!(
+            crate::grace::evaluate_signing_policy_with_options(
+                false,
+                30,
+                Some(1200),
+                Some("https://wun.iyou.me"),
+                l0,
+                &crate::grace::SigningRequestKind::NostrEvent { kind: 1, tags: &[] },
+                true,
+            ),
+            crate::grace::PolicyDecision::Deny { code: "ERR_AIR_GAP_VIOLATION", .. }
+        ));
     }
 }
 
