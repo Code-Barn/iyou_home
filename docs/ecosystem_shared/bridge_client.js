@@ -480,6 +480,10 @@
         this._enclaveLocked = false;           // latest enclave_lock_state push frame
         this._enclaveLockState = null;         // normalized lock-state metadata
         this._signingPending = null;           // active signing_pending push frame metadata
+        this._signingPendingBannerEl = null;   // active non-blocking wake+hold banner element
+        this._signingPendingBannerText = null; // active wake+hold banner text (accessible in headless tests)
+        this._signingPendingBannerTimer = null;// auto-dismiss timer for wake+hold banner
+        this._pendingSwitchRequest = null;     // in-flight set_active_profile { reqId, profileId, timer, timeoutMs }
         this.SOCKET_OPEN_TIMEOUT = SOCKET_OPEN_TIMEOUT;
         this.OMNI_SIGN_TIMEOUT_MS = OMNI_SIGN_TIMEOUT_MS;
         // Project Zero Trust Lens alias store (strictly in-memory Map, never persisted)
@@ -640,6 +644,74 @@
         return state === "NATIVE_MOBILE_BRIDGE" || state === "DESKTOP_BRIDGE";
     };
 
+    TauriBridgeClient.prototype._formatPendingProfileLabel = function (profile) {
+        if (!profile) return "another persona";
+        if (profile.handle) return "@" + String(profile.handle).replace(/^@/, "");
+        return profile.display_name || profile.profile_name || profile.name || profile.label ||
+            (profile.did ? truncateIdentityValue(profile.did, 14, 6) : "another persona");
+    };
+
+    TauriBridgeClient.prototype._applyCrossTabDriftDot = function (dotEl, pendingProfile) {
+        if (!dotEl || !pendingProfile) return;
+        var label = this._formatPendingProfileLabel(pendingProfile);
+        var tip = "Enclave switched to " + label + " — click to sync session";
+        dotEl.className = "w-2 h-2 rounded-full bg-amber-500 ring-2 ring-amber-400/60 animate-pulse inline-block";
+        dotEl.title = tip;
+        if (typeof dotEl.setAttribute === "function") {
+            dotEl.setAttribute("data-session-drift", "true");
+        }
+    };
+
+    TauriBridgeClient.prototype._updateCrossTabDriftIndicator = function (pendingProfile) {
+        var doc = (typeof document !== "undefined" && document && typeof document.getElementById === "function") ? document : null;
+        var btnEl = doc ? doc.getElementById("persona-switcher-btn") : null;
+        var dotEl = doc ? doc.getElementById("active-persona-dot") : null;
+
+        var sessionDid = (typeof window !== "undefined" && typeof window.CURRENT_SESSION_DID === "string")
+            ? window.CURRENT_SESSION_DID.trim()
+            : "";
+        var pendingDid = (pendingProfile && (pendingProfile.did || pendingProfile.active_did))
+            ? String(pendingProfile.did || pendingProfile.active_did).trim()
+            : "";
+        var isDrifted = !!(pendingDid && sessionDid && pendingDid !== sessionDid);
+
+        if (isDrifted) {
+            var label = this._formatPendingProfileLabel(pendingProfile);
+            var tip = "Enclave switched to " + label + " — click to sync session";
+            if (btnEl) {
+                btnEl.title = tip;
+                if (typeof btnEl.setAttribute === "function") {
+                    btnEl.setAttribute("data-session-drift", "true");
+                }
+                if (btnEl.classList && typeof btnEl.classList.add === "function") {
+                    btnEl.classList.add("ring-2", "ring-amber-400/70", "border-amber-400");
+                }
+            }
+            if (dotEl && !this._enclaveLocked) {
+                this._applyCrossTabDriftDot(dotEl, pendingProfile);
+            }
+            return;
+        }
+
+        if (btnEl) {
+            if (typeof btnEl.removeAttribute === "function") {
+                btnEl.removeAttribute("data-session-drift");
+            }
+            if (btnEl.classList && typeof btnEl.classList.remove === "function") {
+                btnEl.classList.remove("ring-2", "ring-amber-400/70", "border-amber-400");
+            }
+            if (typeof btnEl.title === "string" && btnEl.title.indexOf("Enclave switched to ") === 0) {
+                btnEl.title = "";
+            }
+        }
+        if (dotEl) {
+            if (typeof dotEl.removeAttribute === "function") {
+                dotEl.removeAttribute("data-session-drift");
+            }
+            this._updateHeaderPersonaDot(this._enclaveLocked ? "locked" : this.getConnectionState());
+        }
+    };
+
     TauriBridgeClient.prototype._updateHeaderPersonaDot = function (state) {
         var dotEl = (typeof document !== "undefined" && document && typeof document.getElementById === "function")
             ? document.getElementById("active-persona-dot")
@@ -648,6 +720,18 @@
         if (state === "MANAGED_CLOUD" || state === "managed") {
             dotEl.className = "w-2 h-2 rounded-full bg-amber-500 inline-block";
             dotEl.title = "Managed Account · Tier 1 (did:web)";
+            return;
+        }
+        if (state === "locked" || state === "LOCKED" || state === "ENCLAVE_LOCKED") {
+            dotEl.className = "w-2 h-2 rounded-full bg-amber-500 inline-block";
+            dotEl.title = "Enclave Locked — Unlock iyou_home";
+            return;
+        }
+        if (this._pendingSwitchProfile && this._pendingSwitchProfile.did &&
+            typeof window !== "undefined" && typeof window.CURRENT_SESSION_DID === "string" &&
+            window.CURRENT_SESSION_DID.trim() &&
+            String(this._pendingSwitchProfile.did).trim() !== window.CURRENT_SESSION_DID.trim()) {
+            this._applyCrossTabDriftDot(dotEl, this._pendingSwitchProfile);
             return;
         }
         if (state === "CONNECTING" || state === "connecting") {
@@ -715,9 +799,13 @@
             }
             return;
         }
-        if (normalized === "locked") {
+        if (normalized === "locked" || normalized === "LOCKED" || normalized === "ENCLAVE_LOCKED") {
             pill.textContent = "Enclave Locked";
             pill.className = "text-amber-500 font-normal";
+            if (typeof pill.setAttribute === "function") {
+                pill.setAttribute("data-bridge-mode", "locked");
+                pill.setAttribute("title", "Enclave Locked — Unlock iyou_home");
+            }
             return;
         }
         if (normalized === "MOBILE_HANDOFF" || normalized === "mobile_handoff") {
@@ -1432,8 +1520,14 @@
         }
 
         if (dotEl) {
-            dotEl.className = "w-2 h-2 rounded-full bg-emerald-500 animate-pulse inline-block";
-            dotEl.title = "Active: " + nameStr + " (" + levelStr + ")";
+            if (this._enclaveLocked) {
+                this._updateHeaderPersonaDot("locked");
+            } else if (this._pendingSwitchProfile && this._pendingSwitchProfile.did) {
+                this._updateCrossTabDriftIndicator(this._pendingSwitchProfile);
+            } else {
+                dotEl.className = "w-2 h-2 rounded-full bg-emerald-500 animate-pulse inline-block";
+                dotEl.title = "Active: " + nameStr + " (" + levelStr + ")";
+            }
         }
     };
 
@@ -1482,14 +1576,17 @@
             : "";
         if (!did || !sessionDid || did === sessionDid) {
             this._pendingSwitchProfile = null;
+            this._updateCrossTabDriftIndicator(null);
             return Promise.resolve(null);
         }
 
         var isManual = !!options.manualSwitch;
         if (!isManual) {
             // Unsolicited profile_sync (e.g. switched in another tab or iyou_home tray):
-            // keep the header truthful to CURRENT_SESSION_DID and offer a 1-tap Sync pill.
+            // keep the header truthful to CURRENT_SESSION_DID, surface closed-pill drift indicator,
+            // and offer a 1-tap Sync pill inside the dropdown.
             this._pendingSwitchProfile = profile;
+            this._updateCrossTabDriftIndicator(profile);
             if (typeof window !== "undefined" && Array.isArray(window.enclavePersonas) && window.enclavePersonas.length > 0) {
                 this.renderPersonaDropdownList(window.enclavePersonas);
             }
@@ -1601,14 +1698,17 @@
                 self._pendingSwitchProfile = null;
                 self._personaSwitchNotice = null;
                 self._lastSwitchedProfileId = null;
+                self._updateCrossTabDriftIndicator(null);
                 self.clearAliasCache();
                 if (typeof window !== "undefined" && window.trustLens && typeof window.trustLens.reset === "function") {
                     window.trustLens.reset();
                 }
                 try {
                     localStorage.removeItem(OMNI_ACTIVE_PERSONA_KEY);
+                    localStorage.removeItem("nostr_pubkey_hex");
                 } catch (e) { /* ignore */ }
                 if (typeof window !== "undefined") {
+                    window.pendingKeySync = null;
                     window.CURRENT_SESSION_DID = did;
                     if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
                         window.dispatchEvent(new CustomEvent("persona:session-reanchored", { detail: data }));
@@ -2181,6 +2281,14 @@
 
         var html = "";
 
+        // Enclave locked notice inside persona dropdown
+        if (this._enclaveLocked === true) {
+            html += '<div id="enclave-locked-notice" data-enclave-locked="true" class="mx-2 mb-1.5 px-2.5 py-1.5 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 text-[10px] font-mono leading-snug flex items-center gap-1.5">' +
+                '<span class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"></span>' +
+                '<span>Enclave Locked — Unlock iyou_home</span>' +
+                '</div>';
+        }
+
         // Inline status/error notice from persona-switch attempts (e.g. 404 or 403)
         if (this._personaSwitchNotice && this._personaSwitchNotice.message) {
             var noticeTone = this._personaSwitchNotice.isError
@@ -2298,8 +2406,21 @@
                         : "";
                     var profDid = String(prof.did || prof.active_did || "").trim();
                     var isSessionDivergent = !!(sessionDid && profDid && profDid !== sessionDid);
+                    var isExplicitSwitchAck = (message.type === "SET_ACTIVE_PERSONA_RESPONSE" || message.type === "profile_activated");
+                    var matchesPendingReq = !!(
+                        this._pendingSwitchRequest &&
+                        (
+                            (message.req_id && message.req_id === this._pendingSwitchRequest.reqId) ||
+                            (!sessionDid && (prof.id === this._pendingSwitchRequest.profileId || prof.profile_id === this._pendingSwitchRequest.profileId))
+                        )
+                    );
                     var isManual = !!(this._manualPersonaSwitch || message.type === "SET_ACTIVE_PERSONA_RESPONSE");
-                    this._manualPersonaSwitch = false;
+                    if (isSessionDivergent || isExplicitSwitchAck || matchesPendingReq) {
+                        this._manualPersonaSwitch = false;
+                        this._clearPendingSwitchRequest();
+                        this._signingPending = null;
+                        this._dismissSigningPendingBanner();
+                    }
 
                     if (isSessionDivergent) {
                         // Zero Split-Brain Invariant: do NOT repaint header or emit meshProfileSync
@@ -2309,6 +2430,7 @@
                     }
 
                     this._pendingSwitchProfile = null;
+                    this._updateCrossTabDriftIndicator(null);
                     var previousPubkey = window.activeProfile ? (window.activeProfile.nostr_pubkey_hex || window.activeProfile.pubkey_hex) : null;
                     var previousDid = window.activeProfile ? window.activeProfile.did : null;
                     window.activeProfile = prof;
@@ -2353,6 +2475,7 @@
 
             if (message.type === "OMNI_SIGN_RESPONSE") {
                 this._signingPending = null;
+                this._dismissSigningPendingBanner();
                 var env = message.envelope || message;
                 var did = "";
                 if (env && Array.isArray(env.tags)) {
@@ -2384,6 +2507,7 @@
 
             if (message.type === "signed_event") {
                 this._signingPending = null;
+                this._dismissSigningPendingBanner();
                 var signedEvent = message.event;
                 var signEntry = this._takeResolver(this._signResolvers, message.req_id);
                 var targetEvent = (signEntry && signEntry.event) || this.pendingEvent || signedEvent;
@@ -2411,6 +2535,7 @@
 
             if (message.type === "signed" || message.type === "signature") {
                 this._signingPending = null;
+                this._dismissSigningPendingBanner();
                 var signChEntry = this._takeResolver(this._signChallengeResolvers, message.req_id);
                 if (signChEntry) {
                     if (signChEntry.timer) clearTimeout(signChEntry.timer);
@@ -2426,6 +2551,7 @@
 
             if (message.type === "POLY_CREDENTIAL_PRESENTATION" || message.type === "POLLY_CREDENTIAL_PRESENTATION") {
                 this._signingPending = null;
+                this._dismissSigningPendingBanner();
                 var polyEntry = this._takeResolver(this._polyCredentialResolvers, message.req_id);
                 if (polyEntry) {
                     if (polyEntry.timer) clearTimeout(polyEntry.timer);
@@ -2441,36 +2567,96 @@
 
             if (message.type === "error" || message.status === "error") {
                 this._signingPending = null;
-                var errCode = message.code || message.reason || "BRIDGE_ERROR";
+                this._dismissSigningPendingBanner();
+                var errCode = message.code || message.reason || "ERR_SIGN_FAILED";
                 var errMsg = message.message || message.reason || "Bridge signing request failed.";
                 if (errCode === "ERR_ENCLAVE_LOCKED") {
                     this._onEnclaveLockState({ type: "enclave_lock_state", locked: true, reason: errCode });
                 }
                 var errObj = new Error(errMsg);
                 errObj.code = errCode;
-                var failedOmni = this._takeResolver(this._omniSignResolvers, message.req_id);
+                var errReqId = message.req_id || message.request_id || null;
+
+                if (errReqId) {
+                    // Strict req_id correlation: only pop and reject the matching request/queue
+                    // so an error on one RPC can never contaminate unrelated in-flight queues.
+                    if (this._pendingSwitchRequest && this._pendingSwitchRequest.reqId === errReqId) {
+                        this._failPendingSwitchRequest(errCode, errMsg);
+                        return;
+                    }
+                    var matchedOmni = this._takeResolver(this._omniSignResolvers, errReqId, true);
+                    if (matchedOmni) {
+                        if (matchedOmni.timer) clearTimeout(matchedOmni.timer);
+                        if (typeof matchedOmni.reject === "function") matchedOmni.reject(errObj);
+                        if (errCode === "ERR_ENCLAVE_LOCKED") {
+                            showToast("Enclave locked — unlock iyou_home to sign.", true);
+                        }
+                        return;
+                    }
+                    var matchedChallenge = this._takeResolver(this._signChallengeResolvers, errReqId, true);
+                    if (matchedChallenge) {
+                        if (matchedChallenge.timer) clearTimeout(matchedChallenge.timer);
+                        if (typeof matchedChallenge.reject === "function") matchedChallenge.reject(errObj);
+                        if (errCode === "ERR_ENCLAVE_LOCKED") {
+                            showToast("Enclave locked — unlock iyou_home to sign.", true);
+                        }
+                        return;
+                    }
+                    var matchedPoly = this._takeResolver(this._polyCredentialResolvers, errReqId, true);
+                    if (matchedPoly) {
+                        if (matchedPoly.timer) clearTimeout(matchedPoly.timer);
+                        if (typeof matchedPoly.reject === "function") matchedPoly.reject(errObj);
+                        if (errCode === "ERR_ENCLAVE_LOCKED") {
+                            showToast("Enclave locked — unlock iyou_home to sign.", true);
+                        }
+                        return;
+                    }
+                    var matchedSign = this._takeResolver(this._signResolvers, errReqId, true);
+                    if (matchedSign) {
+                        if (matchedSign.timer) clearTimeout(matchedSign.timer);
+                        if (typeof matchedSign.reject === "function") {
+                            matchedSign.reject(errObj);
+                        }
+                        if (errCode === "ERR_ENCLAVE_LOCKED") {
+                            showToast("Enclave locked — unlock iyou_home to sign.", true);
+                        }
+                        return;
+                    }
+                    if (errCode === "ERR_ENCLAVE_LOCKED") {
+                        showToast("Enclave locked — unlock iyou_home to continue.", true);
+                    }
+                    return;
+                }
+
+                // Legacy error frame without req_id
+                if (this._pendingSwitchRequest) {
+                    this._failPendingSwitchRequest(errCode, errMsg);
+                    return;
+                }
+                var failedOmni = this._takeResolver(this._omniSignResolvers, null);
                 if (failedOmni) {
                     if (failedOmni.timer) clearTimeout(failedOmni.timer);
                     if (typeof failedOmni.reject === "function") failedOmni.reject(errObj);
                 }
-                var failedChallenge = this._takeResolver(this._signChallengeResolvers, message.req_id);
+                var failedChallenge = this._takeResolver(this._signChallengeResolvers, null);
                 if (failedChallenge) {
                     if (failedChallenge.timer) clearTimeout(failedChallenge.timer);
                     if (typeof failedChallenge.reject === "function") failedChallenge.reject(errObj);
                 }
-                var failedPoly = this._takeResolver(this._polyCredentialResolvers, message.req_id);
+                var failedPoly = this._takeResolver(this._polyCredentialResolvers, null);
                 if (failedPoly) {
                     if (failedPoly.timer) clearTimeout(failedPoly.timer);
                     if (typeof failedPoly.reject === "function") failedPoly.reject(errObj);
                 }
-                var failedSign = this._takeResolver(this._signResolvers, message.req_id);
+                var failedSign = this._takeResolver(this._signResolvers, null);
                 if (failedSign) {
                     if (failedSign.timer) clearTimeout(failedSign.timer);
-                    if (typeof failedSign.resolve === "function") {
-                        failedSign.resolve(failedSign.event || this.pendingEvent || null);
-                    } else if (typeof failedSign === "function") {
-                        failedSign(this.pendingEvent || null);
+                    if (typeof failedSign.reject === "function") {
+                        failedSign.reject(errObj);
                     }
+                }
+                if (errCode === "ERR_ENCLAVE_LOCKED") {
+                    showToast("Enclave locked — unlock iyou_home to sign.", true);
                 }
                 return;
             }
@@ -2482,7 +2668,7 @@
         }
     };
 
-    TauriBridgeClient.prototype._takeResolver = function (queue, reqId) {
+    TauriBridgeClient.prototype._takeResolver = function (queue, reqId, strictMatch) {
         if (!queue || !queue.length) return null;
         if (reqId) {
             for (var i = 0; i < queue.length; i++) {
@@ -2490,8 +2676,154 @@
                     return queue.splice(i, 1)[0];
                 }
             }
+            if (strictMatch) return null;
         }
         return queue.shift();
+    };
+
+    TauriBridgeClient.prototype._clearPendingSwitchRequest = function () {
+        if (this._pendingSwitchRequest) {
+            if (this._pendingSwitchRequest.timer) {
+                clearTimeout(this._pendingSwitchRequest.timer);
+            }
+            this._pendingSwitchRequest = null;
+        }
+    };
+
+    TauriBridgeClient.prototype._armPendingSwitchRequest = function (reqId, profileId, timeoutMs) {
+        this._clearPendingSwitchRequest();
+        var self = this;
+        var limit = (typeof timeoutMs === "number" && timeoutMs > 0) ? timeoutMs : SIGN_EVENT_TIMEOUT_MS;
+        var entry = {
+            reqId: reqId,
+            profileId: profileId,
+            timeoutMs: limit,
+            timer: null
+        };
+        entry.timer = setTimeout(function () {
+            if (self._pendingSwitchRequest === entry) {
+                self._pendingSwitchRequest = null;
+                self._manualPersonaSwitch = false;
+                var timeoutMsg = "Persona switch timed out — check iyou_home and try again.";
+                self._setPersonaSwitchNotice(timeoutMsg, true);
+                showToast(timeoutMsg, true);
+            }
+        }, limit);
+        this._pendingSwitchRequest = entry;
+        return entry;
+    };
+
+    TauriBridgeClient.prototype._failPendingSwitchRequest = function (errCode, errMsg) {
+        this._clearPendingSwitchRequest();
+        this._manualPersonaSwitch = false;
+        this._isSwitchingPersona = false;
+        this._lastSwitchedProfileId = null;
+        var displayMsg = (errCode === "ERR_ENCLAVE_LOCKED")
+            ? "Unlock iyou_home to switch personas"
+            : (errMsg || "Persona switch failed.");
+        this._setPersonaSwitchNotice(displayMsg, true);
+        showToast(displayMsg, true);
+    };
+
+    TauriBridgeClient.prototype._syncDropdownLockedNotice = function () {
+        if (typeof window !== "undefined" && Array.isArray(window.enclavePersonas) && window.enclavePersonas.length > 0) {
+            this.renderPersonaDropdownList(window.enclavePersonas);
+            return;
+        }
+        var doc = (typeof document !== "undefined" && document && typeof document.getElementById === "function") ? document : null;
+        if (!doc) return;
+        var existing = doc.getElementById("enclave-locked-notice");
+        if (this._enclaveLocked === true) {
+            if (existing) return;
+            var dropdown = doc.getElementById("persona-switcher-dropdown");
+            var listContainer = doc.getElementById("persona-list-container");
+            if (dropdown && typeof doc.createElement === "function" && typeof dropdown.insertBefore === "function") {
+                var el = doc.createElement("div");
+                el.id = "enclave-locked-notice";
+                if (typeof el.setAttribute === "function") el.setAttribute("data-enclave-locked", "true");
+                el.className = "mx-2 my-1.5 px-2.5 py-1.5 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 text-[10px] font-mono leading-snug flex items-center gap-1.5";
+                el.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"></span><span>Enclave Locked — Unlock iyou_home</span>';
+                if (listContainer && listContainer.parentNode === dropdown) {
+                    dropdown.insertBefore(el, listContainer);
+                } else if (typeof dropdown.appendChild === "function") {
+                    dropdown.appendChild(el);
+                }
+            } else if (listContainer) {
+                var noticeHtml = '<div id="enclave-locked-notice" data-enclave-locked="true" class="mx-2 mb-1.5 px-2.5 py-1.5 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200 text-[10px] font-mono leading-snug flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0"></span><span>Enclave Locked — Unlock iyou_home</span></div>';
+                listContainer.innerHTML = noticeHtml + (listContainer.innerHTML || "");
+            }
+        } else if (existing) {
+            if (typeof existing.remove === "function") {
+                existing.remove();
+            } else if (existing.parentNode && typeof existing.parentNode.removeChild === "function") {
+                existing.parentNode.removeChild(existing);
+            }
+        } else {
+            var lc = doc.getElementById("persona-list-container");
+            if (lc && typeof lc.innerHTML === "string" && lc.innerHTML.indexOf('id="enclave-locked-notice"') !== -1) {
+                lc.innerHTML = lc.innerHTML.replace(/<div id="enclave-locked-notice"[\s\S]*?<\/div>/, "");
+            }
+        }
+    };
+
+    TauriBridgeClient.prototype._showSigningPendingBanner = function (messageText, timeoutMs) {
+        var text = String(messageText || "Unlock iyou_home to continue");
+        if (this._signingPendingBannerTimer) {
+            clearTimeout(this._signingPendingBannerTimer);
+            this._signingPendingBannerTimer = null;
+        }
+        this._signingPendingBannerText = text;
+        var doc = (typeof document !== "undefined" && document) ? document : null;
+        if (doc) {
+            var banner = (typeof doc.getElementById === "function")
+                ? doc.getElementById("iyou-signing-pending-banner")
+                : null;
+            if (!banner && doc.body && typeof doc.createElement === "function" && typeof doc.body.appendChild === "function") {
+                banner = doc.createElement("div");
+                banner.id = "iyou-signing-pending-banner";
+                if (typeof banner.setAttribute === "function") {
+                    banner.setAttribute("role", "status");
+                    banner.setAttribute("aria-live", "polite");
+                    banner.setAttribute("data-signing-pending", "true");
+                }
+                banner.className = "fixed bottom-4 right-4 z-[9999] max-w-sm px-4 py-2.5 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/95 dark:bg-slate-900/95 text-amber-900 dark:text-amber-200 shadow-xl font-mono text-xs flex items-center gap-2";
+                doc.body.appendChild(banner);
+            }
+            if (banner) {
+                banner.textContent = text;
+                if (banner.classList && typeof banner.classList.remove === "function") {
+                    banner.classList.remove("hidden");
+                }
+                this._signingPendingBannerEl = banner;
+            }
+        }
+        var self = this;
+        var dismissAfter = (typeof timeoutMs === "number" && timeoutMs > 0) ? timeoutMs : OMNI_SIGN_TIMEOUT_MS;
+        this._signingPendingBannerTimer = setTimeout(function () {
+            self._dismissSigningPendingBanner();
+        }, dismissAfter);
+    };
+
+    TauriBridgeClient.prototype._dismissSigningPendingBanner = function () {
+        if (this._signingPendingBannerTimer) {
+            clearTimeout(this._signingPendingBannerTimer);
+            this._signingPendingBannerTimer = null;
+        }
+        this._signingPendingBannerText = null;
+        var el = this._signingPendingBannerEl ||
+            ((typeof document !== "undefined" && document && typeof document.getElementById === "function")
+                ? document.getElementById("iyou-signing-pending-banner")
+                : null);
+        this._signingPendingBannerEl = null;
+        if (el) {
+            if (typeof el.remove === "function") {
+                el.remove();
+            } else if (el.parentNode && typeof el.parentNode.removeChild === "function") {
+                el.parentNode.removeChild(el);
+            } else if (el.classList && typeof el.classList.add === "function") {
+                el.classList.add("hidden");
+            }
+        }
     };
 
     TauriBridgeClient.prototype._onEnclaveLockState = function (message) {
@@ -2514,8 +2846,14 @@
         if (isLocked) {
             this._setBridgeStatusPill("locked");
         } else {
+            this._signingPending = null;
+            this._dismissSigningPendingBanner();
             this._setBridgeStatusPill(this.isNativeBridgeAvailable() ? "native" : "websocket");
+            if (this._pendingSwitchProfile && this._pendingSwitchProfile.did) {
+                this._updateCrossTabDriftIndicator(this._pendingSwitchProfile);
+            }
         }
+        this._syncDropdownLockedNotice();
         if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
             window.dispatchEvent(new CustomEvent("enclave:lock_state", { detail: this._enclaveLockState }));
             window.dispatchEvent(new CustomEvent("bridge:enclave_lock_state", { detail: this._enclaveLockState }));
@@ -2524,10 +2862,10 @@
 
     TauriBridgeClient.prototype._extendPendingSignTimeout = function (reqId, timeoutMs) {
         var targetMs = (typeof timeoutMs === "number" && timeoutMs > 0)
-            ? Math.max(timeoutMs, OMNI_SIGN_TIMEOUT_MS)
+            ? timeoutMs
             : OMNI_SIGN_TIMEOUT_MS;
         var self = this;
-        var extendEntry = function (list, isOmni) {
+        var extendEntry = function (list, mode) {
             if (!list || !list.length) return;
             var entry = null;
             if (reqId) {
@@ -2538,7 +2876,7 @@
                     }
                 }
             }
-            if (!entry && list.length === 1) {
+            if (!entry && !reqId && list.length === 1) {
                 entry = list[0];
             }
             if (!entry || typeof entry !== "object") return;
@@ -2547,9 +2885,17 @@
             entry.timer = setTimeout(function () {
                 var idx = list.indexOf(entry);
                 if (idx !== -1) list.splice(idx, 1);
-                if (isOmni) {
+                if (mode === "omni") {
                     if (typeof entry.reject === "function") {
                         entry.reject(new Error("Enclave bridge OMNI_SIGN_REQUEST timed out."));
+                    }
+                } else if (mode === "challenge") {
+                    if (typeof entry.reject === "function") {
+                        entry.reject(new Error("Enclave bridge sign request timed out."));
+                    }
+                } else if (mode === "poly") {
+                    if (typeof entry.reject === "function") {
+                        entry.reject(new Error("Enclave bridge POLY_CREDENTIAL_REQUEST timed out."));
                     }
                 } else {
                     if (self.isProcessing) self.showFallbackModal();
@@ -2559,21 +2905,51 @@
                 }
             }, targetMs);
         };
-        extendEntry(this._signResolvers, false);
-        extendEntry(this._omniSignResolvers, true);
+        extendEntry(this._signResolvers, "sign_event");
+        extendEntry(this._signChallengeResolvers, "challenge");
+        extendEntry(this._omniSignResolvers, "omni");
+        extendEntry(this._polyCredentialResolvers, "poly");
+
+        if (this._pendingSwitchRequest && (!reqId || this._pendingSwitchRequest.reqId === reqId)) {
+            var pendingSw = this._pendingSwitchRequest;
+            if (pendingSw.timer) clearTimeout(pendingSw.timer);
+            pendingSw.timeoutMs = targetMs;
+            pendingSw.timer = setTimeout(function () {
+                if (self._pendingSwitchRequest === pendingSw) {
+                    self._pendingSwitchRequest = null;
+                    self._manualPersonaSwitch = false;
+                    var timeoutMsg = "Persona switch timed out — check iyou_home and try again.";
+                    self._setPersonaSwitchNotice(timeoutMsg, true);
+                    showToast(timeoutMsg, true);
+                }
+            }, targetMs);
+        }
     };
 
     TauriBridgeClient.prototype._onSigningPending = function (message) {
+        var reqId = message.req_id || message.request_id || null;
+        var action = message.action || message.request_type || null;
+        var requiresUnlock = !!(message.requires_unlock || message.requiresUnlock);
+        var timeoutMs = (typeof message.timeout_ms === "number" && message.timeout_ms > 0)
+            ? message.timeout_ms
+            : OMNI_SIGN_TIMEOUT_MS;
         var pendingDetail = {
-            req_id: message.req_id || message.request_id || null,
-            action: message.action || message.request_type || null,
+            req_id: reqId,
+            action: action,
+            requires_unlock: requiresUnlock,
             reason: message.reason || message.confirmation_reason || null,
-            message: message.message || "Confirm signing request in iyou_home.",
-            timeout_ms: typeof message.timeout_ms === "number" ? message.timeout_ms : OMNI_SIGN_TIMEOUT_MS,
+            message: message.message || (requiresUnlock
+                ? ("Unlock iyou_home to continue" + (action ? " (" + action + ")" : ""))
+                : "Confirm signing request in iyou_home."),
+            timeout_ms: timeoutMs,
             raw: message
         };
         this._signingPending = pendingDetail;
         this._extendPendingSignTimeout(pendingDetail.req_id, pendingDetail.timeout_ms);
+        if (requiresUnlock) {
+            var bannerText = "Unlock iyou_home to continue" + (action ? " (" + action + ")" : "");
+            this._showSigningPendingBanner(bannerText, pendingDetail.timeout_ms);
+        }
         if (typeof window !== "undefined" && typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
             window.dispatchEvent(new CustomEvent("enclave:signing_pending", { detail: pendingDetail }));
             window.dispatchEvent(new CustomEvent("bridge:signing_pending", { detail: pendingDetail }));
@@ -2581,6 +2957,25 @@
     };
 
     TauriBridgeClient.prototype.signEvent = function (event, options) {
+        // Fail-Closed Cross-Tab Signing Guard (Option 2):
+        // Never sign an event with User B's active enclave key while this tab's
+        // Django session is still anchored to User A.
+        var sessionDid = (typeof window !== "undefined" && typeof window.CURRENT_SESSION_DID === "string")
+            ? window.CURRENT_SESSION_DID.trim()
+            : "";
+        var pendingDid = (this._pendingSwitchProfile && (this._pendingSwitchProfile.did || this._pendingSwitchProfile.active_did))
+            ? String(this._pendingSwitchProfile.did || this._pendingSwitchProfile.active_did).trim()
+            : "";
+        if (pendingDid && sessionDid && pendingDid !== sessionDid) {
+            var mismatchMsg = "Active enclave persona differs from this tab's session. Sync session before signing.";
+            var mismatchErr = new Error(mismatchMsg);
+            mismatchErr.code = "PERSONA_SESSION_MISMATCH";
+            mismatchErr.sessionDid = sessionDid;
+            mismatchErr.enclaveDid = pendingDid;
+            showToast(mismatchMsg, true);
+            return Promise.reject(mismatchErr);
+        }
+
         this.pendingEvent = event;
         var self = this;
         var isGovernanceBallot = !!(
@@ -2595,14 +2990,16 @@
 
         var entry = {
             resolve: null,
+            reject: null,
             timer: null,
             event: event,
             reqId: reqId,
             timeoutMs: responseTimeoutMs
         };
 
-        var promise = new Promise(function (resolve) {
+        var promise = new Promise(function (resolve, reject) {
             entry.resolve = resolve;
+            entry.reject = reject;
             self._signResolvers = self._signResolvers || [];
             self._signResolvers.push(entry);
             entry.timer = setTimeout(function () {
@@ -2623,6 +3020,13 @@
                     if (entry.timer) clearTimeout(entry.timer);
                     if (err && err.code === "ERR_ENCLAVE_LOCKED") {
                         self._onEnclaveLockState({ type: "enclave_lock_state", locked: true, reason: err.code });
+                        showToast("Enclave locked — unlock iyou_home to sign.", true);
+                        entry.reject(err);
+                        return;
+                    }
+                    if (err && (err.code === "ERR_USER_REJECTED" || err.code === "ERR_SIGN_FAILED")) {
+                        entry.reject(err);
+                        return;
                     }
                     if (self.isProcessing) self.showFallbackModal();
                     entry.resolve(self.pendingEvent || event);
@@ -2876,10 +3280,11 @@
      * routing through `window.__IYOU_NATIVE_BRIDGE__` when present or :9001
      * WebSocket otherwise.
      */
-    TauriBridgeClient.prototype.setActiveProfile = function (profileId) {
+    TauriBridgeClient.prototype.setActiveProfile = function (profileId, reqId) {
         var payload = {
             type: "set_active_profile",
-            profile_id: profileId
+            profile_id: profileId,
+            req_id: reqId || uuidv4()
         };
         if (this.isNativeBridgeAvailable()) {
             return this._sendNativeRequest(payload);
@@ -2889,7 +3294,7 @@
             return Promise.reject(new Error("Bridge socket not connected."));
         }
         socket.send(JSON.stringify(payload));
-        return Promise.resolve({ dispatched: true, profile_id: profileId });
+        return Promise.resolve({ dispatched: true, profile_id: profileId, req_id: payload.req_id });
     };
 
     /**
@@ -2902,7 +3307,7 @@
         }
         var type = String(payload.type || "");
         if (this.isNativeBridgeAvailable()) {
-            if (type === "sign_event" && payload.event) {
+            if ((type === "sign_event" || type === "sign_nostr_event") && payload.event) {
                 return this.signEvent(payload.event, options);
             }
             if (type === "OMNI_SIGN_REQUEST") {
@@ -2922,11 +3327,11 @@
             }
             return this._sendNativeRequest(payload, options);
         }
-        if (type === "sign_event" && payload.event) return this.signEvent(payload.event, options);
+        if ((type === "sign_event" || type === "sign_nostr_event") && payload.event) return this.signEvent(payload.event, options);
         if (type === "OMNI_SIGN_REQUEST") return this.omniSignRequest(payload, options);
         if (type === "sign") return this.signChallenge(payload.challenge, Object.assign({}, options, { req_id: payload.req_id, extra: payload }));
         if (type === "POLY_CREDENTIAL_REQUEST") return this.requestPolyCredential(payload, options);
-        if (type === "set_active_profile") return this.setActiveProfile(payload.profile_id);
+        if (type === "set_active_profile") return this.setActiveProfile(payload.profile_id, payload.req_id);
         return this._whenSocketOpen(SOCKET_OPEN_TIMEOUT).then(function (socket) {
             socket.send(JSON.stringify(payload));
             return { dispatched: true, type: type };
@@ -3287,28 +3692,36 @@
 
     window.switchPersona = function (profileId) {
         var client = window.bridgeClient;
+        var reqId = uuidv4();
         if (client) {
             client._manualPersonaSwitch = true;
             client._personaSwitchNotice = null;
         }
         if (client && client.isNativeBridgeAvailable()) {
-            client.setActiveProfile(profileId).catch(function (err) {
-                client._manualPersonaSwitch = false;
+            client._armPendingSwitchRequest(reqId, profileId);
+            client.setActiveProfile(profileId, reqId).catch(function (err) {
                 console.warn("Native bridge persona switch failed:", err);
-                showToast("Persona switch failed in mobile enclave.", true);
+                client._failPendingSwitchRequest(err && err.code, (err && err.message) || "Persona switch failed in mobile enclave.");
             });
             return;
         }
         var socket = window.activeFeedSocket || (client && client.socket);
         if (!socket || (typeof WebSocket !== "undefined" && socket.readyState !== WebSocket.OPEN)) {
-            if (client) client._manualPersonaSwitch = false;
+            if (client) {
+                client._clearPendingSwitchRequest();
+                client._manualPersonaSwitch = false;
+            }
             console.warn('Bridge socket not connected');
             showToast("Bridge socket not connected.", true);
             return;
         }
+        if (client) {
+            client._armPendingSwitchRequest(reqId, profileId);
+        }
         socket.send(JSON.stringify({
             type: "set_active_profile",
-            profile_id: profileId
+            profile_id: profileId,
+            req_id: reqId
         }));
     };
 
