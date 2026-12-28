@@ -55,8 +55,10 @@ const mockProfiles: Profile[] = [
   },
 ];
 
+const mockOpenExternalUrl = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+
 const mockInvoke = vi.hoisted(() =>
-  vi.fn((cmd: string, args?: Record<string, unknown>) => {
+  vi.fn((cmd: string, _args?: Record<string, unknown>) => {
     switch (cmd) {
       case "list_roles":
         return Promise.resolve([]);
@@ -64,22 +66,8 @@ const mockInvoke = vi.hoisted(() =>
         return Promise.resolve([]);
       case "set_active_profile":
         return Promise.resolve();
-      case "set_profile_metadata": {
-        const rawHandle = String(args?.handle ?? "dcbyers13");
-        const nip05Local = rawHandle.replace(/[[\]]+/g, "_").replace(/_+$/, "");
-        return Promise.resolve({
-          profile_id: args?.profileId ?? "primary",
-          profile_name: "Primary Persona",
-          derivation_index: 1,
-          did: "did:key:z6MkPrimary11111111111111111111111111",
-          level: 1,
-          is_system_reserved: false,
-          handle: rawHandle,
-          nip05: `${nip05Local}@iyou.me`,
-        });
-      }
       case "reconcile_profile_handles":
-        return Promise.resolve({ checked: 2, updated: 1, updated_profiles: [] });
+        return Promise.resolve({ checked: 2, updated: 1, cleared: 0, updated_profiles: [] });
       default:
         return Promise.resolve();
     }
@@ -94,9 +82,14 @@ vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({
   writeText: vi.fn().mockResolvedValue(undefined),
 }));
 
+vi.mock("../lib/externalLauncher", () => ({
+  openExternalUrl: mockOpenExternalUrl,
+}));
+
 describe("PersonaMatrix - Active Persona Visual Clarity", () => {
   beforeEach(() => {
     mockInvoke.mockClear();
+    mockOpenExternalUrl.mockClear();
   });
 
   it("renders active card with glowing border ring-2 ring-emerald-500 and ACTIVE IDENTITY badge", async () => {
@@ -180,7 +173,7 @@ describe("PersonaMatrix - Active Persona Visual Clarity", () => {
     });
   });
 
-  it("renders @handle and nip05 badges on Level 1/2+ cards, invokes set_profile_metadata on save, and never offers handle editing on Level 0", async () => {
+  it("renders read-only @handle/nip05 or Unclaimed state, routes claims to iyou_link, blocks local handle edits, and keeps Level 0 air-gapped", async () => {
     const onRefresh = vi.fn();
     const onSetActive = vi.fn();
     const profilesWithHandle: Profile[] = [
@@ -202,40 +195,39 @@ describe("PersonaMatrix - Active Persona Visual Clarity", () => {
       />,
     );
 
-    // L1 displays existing @handle and nip05 badges
+    // L1 displays existing @handle and nip05 badges read-only
     expect(screen.getByTestId("persona-handle-badge-primary")).toHaveTextContent("@dcbyers13");
     expect(screen.getByTestId("persona-nip05-badge-primary")).toHaveTextContent("dcbyers13@iyou.me");
+    expect(screen.queryByTestId("persona-handle-unclaimed-primary")).not.toBeInTheDocument();
 
-    // Level 0 Anchor must NEVER have a handle editor or handle badge
-    expect(screen.queryByTestId("edit-handle-btn-anchor")).not.toBeInTheDocument();
+    // Unclaimed L2 displays explicit "Unclaimed" badge
+    expect(screen.getByTestId("persona-handle-unclaimed-burner_one")).toHaveTextContent("Unclaimed");
+    expect(screen.queryByTestId("persona-handle-badge-burner_one")).not.toBeInTheDocument();
+
+    // Free-form local handle editors must NOT exist (preventing local handle forgery)
+    expect(screen.queryByTestId("edit-handle-btn-primary")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("edit-handle-btn-burner_one")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("handle-input-primary")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("handle-input-burner_one")).not.toBeInTheDocument();
+    expect(screen.queryByText("Set @Handle")).not.toBeInTheDocument();
+    expect(screen.queryByText("Edit @Handle")).not.toBeInTheDocument();
+
+    // Level 0 Anchor must NEVER show handle badges, Unclaimed, or claim actions
     expect(screen.queryByTestId("persona-handle-badge-anchor")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("persona-handle-unclaimed-anchor")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("claim-handle-link-btn-anchor")).not.toBeInTheDocument();
 
-    // Open inline editor on L2 burner_one ("Set @Handle") and save a new handle
-    const setBtn = screen.getByTestId("edit-handle-btn-burner_one");
-    expect(setBtn).toHaveTextContent("Set @Handle");
-    fireEvent.click(setBtn);
-
-    const input = screen.getByTestId("handle-input-burner_one");
-    fireEvent.change(input, { target: { value: "@burner_handle" } });
-
+    // Claim / Manage on iyou_link opens https://link.iyou.me/manager via externalLauncher
+    const claimBtn = screen.getByTestId("claim-handle-link-btn-burner_one");
+    expect(claimBtn).toHaveTextContent("Claim / Manage on iyou_link ↗");
     await act(async () => {
-      fireEvent.click(screen.getByTestId("save-handle-btn-burner_one"));
+      fireEvent.click(claimBtn);
     });
-
-    await waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith("set_profile_metadata", {
-        profileId: "burner_one",
-        handle: "burner_handle",
-        displayName: null,
-        avatarUrl: null,
-        bio: null,
-      });
-    });
-
-    expect(onRefresh).toHaveBeenCalled();
+    expect(mockOpenExternalUrl).toHaveBeenCalledWith("https://link.iyou.me/manager");
+    expect(mockInvoke).not.toHaveBeenCalledWith("set_profile_metadata", expect.anything());
   });
 
-  it("validates [N] collision handles, renders DNS-safe nip05, and invokes reconcile_profile_handles on Sync from iyou_link", async () => {
+  it("renders [N] collision handles with DNS-safe nip05 and invokes reconcile_profile_handles on Sync from iyou_link (including cleared handles)", async () => {
     const onRefresh = vi.fn();
     const onSetActive = vi.fn();
     const profilesWithCollision: Profile[] = [
@@ -261,26 +253,6 @@ describe("PersonaMatrix - Active Persona Visual Clarity", () => {
     expect(screen.getByTestId("persona-handle-badge-primary")).toHaveTextContent("@dcbyers13[1]");
     expect(screen.getByTestId("persona-nip05-badge-primary")).toHaveTextContent("dcbyers13_1@iyou.me");
 
-    // Save a new [N] collision handle on L2 burner_one
-    fireEvent.click(screen.getByTestId("edit-handle-btn-burner_one"));
-    fireEvent.change(screen.getByTestId("handle-input-burner_one"), {
-      target: { value: "  @DCByers13[2] " },
-    });
-    await act(async () => {
-      fireEvent.click(screen.getByTestId("save-handle-btn-burner_one"));
-    });
-
-    await waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith("set_profile_metadata", {
-        profileId: "burner_one",
-        handle: "dcbyers13[2]",
-        displayName: null,
-        avatarUrl: null,
-        bio: null,
-      });
-    });
-    expect(await screen.findByText(/Saved @dcbyers13\[2\] \(dcbyers13_2@iyou\.me\)/)).toBeInTheDocument();
-
     // Sync from iyou_link button appears only on non-L0 profiles (primary + burner_one = 2)
     const syncBtns = screen.getAllByTestId("sync-handle-registrar-btn");
     expect(syncBtns.length).toBe(2);
@@ -293,5 +265,17 @@ describe("PersonaMatrix - Active Persona Visual Clarity", () => {
       expect(mockInvoke).toHaveBeenCalledWith("reconcile_profile_handles");
     });
     expect(await screen.findByText(/Synced 1 handle from iyou_link/i)).toBeInTheDocument();
+    expect(onRefresh).toHaveBeenCalled();
+
+    // When authoritative 404 clears an unverified handle, report the clear clearly
+    mockInvoke.mockImplementationOnce(() =>
+      Promise.resolve({ checked: 2, updated: 1, cleared: 1, updated_profiles: [] }),
+    );
+    await act(async () => {
+      fireEvent.click(syncBtns[1]);
+    });
+    expect(
+      await screen.findByText(/Cleared 1 unverified handle not claimed on iyou_link/i),
+    ).toBeInTheDocument();
   });
 });

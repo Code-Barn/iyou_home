@@ -20,7 +20,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Profile, RoleProfile, BusinessProfile } from "../../lib/types";
 import { useSimpleMode } from "../../context/SimpleModeContext";
+import { openExternalUrl } from "../../lib/externalLauncher";
 import InfoTooltip from "../ui/InfoTooltip";
+
+const IYOU_LINK_MANAGER_URL = "https://link.iyou.me/manager";
 
 interface PersonaMatrixProps {
   profiles: Profile[];
@@ -65,9 +68,6 @@ export default function PersonaMatrix({
   const [breakGlassModalOpen, setBreakGlassModalOpen] = useState<boolean>(false);
   const [rotationConfirmText, setRotationConfirmText] = useState<string>("");
   const [rotationInProgress, setRotationInProgress] = useState<boolean>(false);
-  const [editingHandleProfileId, setEditingHandleProfileId] = useState<string | null>(null);
-  const [handleDraft, setHandleDraft] = useState<string>("");
-  const [savingHandle, setSavingHandle] = useState<boolean>(false);
   const [syncingHandles, setSyncingHandles] = useState<boolean>(false);
 
   // Accordion state: Level 0 collapsed by default for zero shoulder-surfing exposure;
@@ -318,77 +318,33 @@ export default function PersonaMatrix({
     }
   };
 
-  const openHandleEditor = (profile: Profile) => {
-    // Air-gap guard: Level 0 Master Root Anchor must never edit public metadata
-    if (profile.level === 0 || profile.derivation_index === 0 || profile.is_system_reserved) {
-      return;
-    }
-    setActionError(null);
-    setActionSuccess(null);
-    setEditingHandleProfileId(profile.profile_id);
-    setHandleDraft(profile.handle ? `@${profile.handle.replace(/^@+/, "")}` : "");
-  };
-
-  const handleSaveProfileHandle = async (profile: Profile) => {
-    // Air-gap guard: Level 0 Master Root Anchor must never mutate public metadata
-    if (profile.level === 0 || profile.derivation_index === 0 || profile.is_system_reserved) {
-      setActionError("Level 0 Master Root Anchor is air-gapped from public profile handles.");
-      return;
-    }
-
-    const normalizedInput = handleDraft.trim().replace(/^@+/, "").toLowerCase();
-    if (
-      normalizedInput.length > 48 ||
-      !/^[a-z0-9_-]{3,32}(\[[1-9][0-9]*\])?$/.test(normalizedInput)
-    ) {
-      setActionError(
-        "Handle must be 3–32 lowercase characters (letters, numbers, _, -) with optional [N] suffix (max 48 chars).",
-      );
-      return;
-    }
-
-    setSavingHandle(true);
-    setActionError(null);
-    setActionSuccess(null);
-    try {
-      const updated = await invoke<Profile>("set_profile_metadata", {
-        profileId: profile.profile_id,
-        handle: normalizedInput,
-        displayName: profile.display_name ?? null,
-        avatarUrl: profile.avatar_url ?? null,
-        bio: profile.bio ?? null,
-      });
-      if (updated && updated.did === activeDid && onSetActiveProfile) {
-        onSetActiveProfile(updated);
-      }
-      const resolvedNip05 = updated?.nip05 || deriveNip05(normalizedInput);
-      setEditingHandleProfileId(null);
-      setHandleDraft("");
-      setActionSuccess(`Saved @${normalizedInput} (${resolvedNip05})`);
-      await onRefresh();
-      setTimeout(() => setActionSuccess(null), 3500);
-    } catch (err: any) {
-      setActionError(`Failed to save handle: ${err?.message || String(err)}`);
-    } finally {
-      setSavingHandle(false);
-    }
-  };
-
   const handleSyncFromRegistrar = async () => {
     setSyncingHandles(true);
     setActionError(null);
     setActionSuccess(null);
     try {
-      const res = await invoke<{ checked?: number; updated?: number }>(
+      const res = await invoke<{ checked?: number; updated?: number; cleared?: number }>(
         "reconcile_profile_handles",
       );
       await onRefresh();
       const updatedCount = res?.updated ?? 0;
-      setActionSuccess(
-        updatedCount > 0
-          ? `Synced ${updatedCount} handle${updatedCount === 1 ? "" : "s"} from iyou_link`
-          : "Handles are up to date with iyou_link",
-      );
+      const clearedCount = res?.cleared ?? 0;
+      const hydratedCount = Math.max(0, updatedCount - clearedCount);
+      if (clearedCount > 0 && hydratedCount > 0) {
+        setActionSuccess(
+          `Synced ${hydratedCount} handle${hydratedCount === 1 ? "" : "s"} and cleared ${clearedCount} unverified handle${clearedCount === 1 ? "" : "s"} from iyou_link`,
+        );
+      } else if (clearedCount > 0) {
+        setActionSuccess(
+          `Cleared ${clearedCount} unverified handle${clearedCount === 1 ? "" : "s"} not claimed on iyou_link`,
+        );
+      } else if (updatedCount > 0) {
+        setActionSuccess(
+          `Synced ${updatedCount} handle${updatedCount === 1 ? "" : "s"} from iyou_link`,
+        );
+      } else {
+        setActionSuccess("Handles are up to date with iyou_link");
+      }
       setTimeout(() => setActionSuccess(null), 3500);
     } catch (err: any) {
       setActionError(`Failed to sync handles from iyou_link: ${err?.message || String(err)}`);
@@ -402,26 +358,43 @@ export default function PersonaMatrix({
       return null;
     }
     const clean = p.handle ? p.handle.replace(/^@+/, "").trim().toLowerCase() : "";
-    const nip05 = p.nip05 || (clean ? deriveNip05(clean) : "");
+    const nip05 = clean ? p.nip05 || deriveNip05(clean) : "";
+    if (!clean) {
+      return (
+        <span
+          data-testid={`persona-handle-unclaimed-${p.profile_id}`}
+          title="No verified @handle claimed on iyou_link"
+          style={{
+            fontSize: "0.72rem",
+            color: "var(--text-muted)",
+            background: "var(--surface-sunken)",
+            padding: "0.1rem 0.45rem",
+            borderRadius: "999px",
+            border: "1px dashed var(--border-card)",
+            fontWeight: 600,
+          }}
+        >
+          Unclaimed
+        </span>
+      );
+    }
     return (
       <>
-        {clean && (
-          <span
-            data-testid={`persona-handle-badge-${p.profile_id}`}
-            className="font-mono"
-            style={{
-              fontSize: "0.75rem",
-              color: "var(--accent-violet-light)",
-              background: "var(--color-anchor-bg)",
-              padding: "0.1rem 0.45rem",
-              borderRadius: "999px",
-              border: "1px solid rgba(124, 58, 237, 0.3)",
-              fontWeight: 600,
-            }}
-          >
-            @{clean}
-          </span>
-        )}
+        <span
+          data-testid={`persona-handle-badge-${p.profile_id}`}
+          className="font-mono"
+          style={{
+            fontSize: "0.75rem",
+            color: "var(--accent-violet-light)",
+            background: "var(--color-anchor-bg)",
+            padding: "0.1rem 0.45rem",
+            borderRadius: "999px",
+            border: "1px solid rgba(124, 58, 237, 0.3)",
+            fontWeight: 600,
+          }}
+        >
+          @{clean}
+        </span>
         {!simpleMode && nip05 && (
           <span
             data-testid={`persona-nip05-badge-${p.profile_id}`}
@@ -442,136 +415,51 @@ export default function PersonaMatrix({
     );
   };
 
-  const renderHandleEditor = (p: Profile) => {
+  const renderHandleActions = (p: Profile) => {
     if (p.level === 0 || p.derivation_index === 0 || p.is_system_reserved) {
       return null;
     }
-    const isEditing = editingHandleProfileId === p.profile_id;
-    const hasHandle = Boolean(p.handle && p.handle.trim());
-
-    if (!isEditing) {
-      return (
-        <>
-          <button
-            type="button"
-            data-testid={`edit-handle-btn-${p.profile_id}`}
-            onClick={() => openHandleEditor(p)}
-            style={{
-              padding: "0.25rem 0.6rem",
-              fontSize: "0.75rem",
-              background: "var(--surface-subtle)",
-              color: "var(--text-primary)",
-              border: "1px solid var(--border-card)",
-              borderRadius: "6px",
-              fontWeight: 600,
-              cursor: "pointer",
-            }}
-          >
-            {hasHandle ? "Edit @Handle" : "Set @Handle"}
-          </button>
-          <button
-            type="button"
-            data-testid="sync-handle-registrar-btn"
-            disabled={syncingHandles}
-            onClick={() => void handleSyncFromRegistrar()}
-            title="Pull claimed @handle from iyou_link registrar"
-            style={{
-              padding: "0.25rem 0.6rem",
-              fontSize: "0.75rem",
-              background: "var(--surface-subtle)",
-              color: "var(--text-secondary)",
-              border: "1px solid var(--border-card)",
-              borderRadius: "6px",
-              fontWeight: 600,
-              cursor: syncingHandles ? "not-allowed" : "pointer",
-              opacity: syncingHandles ? 0.65 : 1,
-            }}
-          >
-            {syncingHandles ? "Syncing…" : "↻ Sync from iyou_link"}
-          </button>
-        </>
-      );
-    }
-
     return (
-      <div
-        data-testid={`handle-editor-${p.profile_id}`}
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: "0.45rem",
-          flexWrap: "wrap",
-          marginTop: "0.5rem",
-          marginBottom: "0.5rem",
-          padding: "0.55rem 0.7rem",
-          borderRadius: "8px",
-          background: "var(--surface-subtle)",
-          border: "1px solid var(--border-card)",
-        }}
-      >
-        <input
-          type="text"
-          data-testid={`handle-input-${p.profile_id}`}
-          aria-label={`Handle for ${p.profile_name}`}
-          value={handleDraft}
-          onChange={(e) => setHandleDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              void handleSaveProfileHandle(p);
-            } else if (e.key === "Escape") {
-              setEditingHandleProfileId(null);
-            }
-          }}
-          placeholder="@iyou"
+      <>
+        <button
+          type="button"
+          data-testid={`claim-handle-link-btn-${p.profile_id}`}
+          onClick={() => void openExternalUrl(IYOU_LINK_MANAGER_URL)}
+          title="Claim or manage your verified @handle on iyou_link"
           style={{
-            width: "180px",
-            padding: "0.35rem 0.55rem",
-            fontSize: "0.8rem",
-            fontFamily: "monospace",
-            background: "var(--surface-sunken)",
+            padding: "0.25rem 0.6rem",
+            fontSize: "0.75rem",
+            background: "var(--surface-subtle)",
             color: "var(--text-primary)",
             border: "1px solid var(--border-card)",
             borderRadius: "6px",
-          }}
-        />
-        <button
-          type="button"
-          data-testid={`save-handle-btn-${p.profile_id}`}
-          disabled={savingHandle}
-          onClick={() => void handleSaveProfileHandle(p)}
-          style={{
-            padding: "0.35rem 0.75rem",
-            fontSize: "0.78rem",
-            background: "var(--accent-violet)",
-            color: "#ffffff",
-            border: "none",
-            borderRadius: "6px",
             fontWeight: 600,
-            cursor: savingHandle ? "not-allowed" : "pointer",
-          }}
-        >
-          {savingHandle ? "Saving…" : "Save"}
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setEditingHandleProfileId(null);
-            setHandleDraft("");
-          }}
-          style={{
-            padding: "0.35rem 0.65rem",
-            fontSize: "0.78rem",
-            background: "var(--surface-card)",
-            color: "var(--text-secondary)",
-            border: "1px solid var(--border-card)",
-            borderRadius: "6px",
             cursor: "pointer",
           }}
         >
-          Cancel
+          Claim / Manage on iyou_link ↗
         </button>
-      </div>
+        <button
+          type="button"
+          data-testid="sync-handle-registrar-btn"
+          disabled={syncingHandles}
+          onClick={() => void handleSyncFromRegistrar()}
+          title="Pull claimed @handle from iyou_link registrar"
+          style={{
+            padding: "0.25rem 0.6rem",
+            fontSize: "0.75rem",
+            background: "var(--surface-subtle)",
+            color: "var(--text-secondary)",
+            border: "1px solid var(--border-card)",
+            borderRadius: "6px",
+            fontWeight: 600,
+            cursor: syncingHandles ? "not-allowed" : "pointer",
+            opacity: syncingHandles ? 0.65 : 1,
+          }}
+        >
+          {syncingHandles ? "Syncing…" : "↻ Sync from iyou_link"}
+        </button>
+      </>
     );
   };
 
@@ -1276,7 +1164,7 @@ export default function PersonaMatrix({
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-                  {editingHandleProfileId !== p.profile_id && renderHandleEditor(p)}
+                  {renderHandleActions(p)}
                   {!isActive && (
                     <button
                       type="button"
@@ -1317,7 +1205,6 @@ export default function PersonaMatrix({
                   )}
                 </div>
               </div>
-              {editingHandleProfileId === p.profile_id && renderHandleEditor(p)}
 
               {simpleMode && !showAdvancedKeys ? (
                 <div style={{ fontSize: "0.85rem", margin: "0.5rem 0", display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken)", padding: "0.5rem 0.75rem", borderRadius: "6px", border: "1px solid var(--border-card)" }}>
@@ -1639,7 +1526,7 @@ export default function PersonaMatrix({
                     </div>
 
                     <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
-                      {editingHandleProfileId !== p.profile_id && renderHandleEditor(p)}
+                      {renderHandleActions(p)}
                       {!isActive && (
                         <button
                           type="button"
@@ -1674,7 +1561,6 @@ export default function PersonaMatrix({
                       </button>
                     </div>
                   </div>
-                  {editingHandleProfileId === p.profile_id && renderHandleEditor(p)}
 
                   {simpleMode && !showAdvancedKeys ? (
                     <div style={{ fontSize: "0.85rem", margin: "0.5rem 0", display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--surface-sunken)", padding: "0.5rem 0.75rem", borderRadius: "6px", border: "1px solid var(--border-card)" }}>

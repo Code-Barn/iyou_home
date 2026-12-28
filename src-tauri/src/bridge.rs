@@ -886,6 +886,106 @@ pub fn is_allowed_origin_with_custom(origin: &str, custom_origin: Option<&str>) 
     is_allowed_origin_with_policy(origin, custom_origin, cfg!(debug_assertions))
 }
 
+/// Evaluate whether a WebSocket `Origin` header belongs to the authoritative
+/// `iyou_link` handle registrar (`https://link.iyou.me`, configured
+/// `IYOU_LINK_BASE_URL`, or loopback dev origins permitted at WS upgrade).
+pub(crate) fn is_iyou_link_origin(origin: &str) -> bool {
+    let Some(normalized) = normalize_origin(origin, true) else {
+        return false;
+    };
+    if normalized == "https://link.iyou.me" {
+        return true;
+    }
+    if let Ok(env_base) = std::env::var("IYOU_LINK_BASE_URL") {
+        if let Some(env_norm) = normalize_origin(&env_base, true) {
+            if normalized == env_norm {
+                return true;
+            }
+        }
+    }
+    if let Some((scheme, authority)) = normalized.split_once("://") {
+        if matches!(scheme, "http" | "https") {
+            if let Some((host, _port)) = split_authority_host_port(authority) {
+                if host == "127.0.0.1" || host == "localhost" || host == "[::1]" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Gate `handle` mutations arriving in `SET_PROFILE_METADATA` over `:9001` so
+/// `iyou_link` remains the SSOT for `@handle` claims:
+/// - Level 0 Anchor profiles always fail closed (`ERR_AIR_GAP_VIOLATION`).
+/// - Non-handle metadata (`handle: None` or echoing the existing handle) is
+///   permitted for any allowed satellite origin.
+/// - Any supplied `claim_signature` MUST verify cryptographically against
+///   `(target.did, normalized_handle, derived_nip05)` (even from `iyou_link`).
+/// - Mutating `handle` requires either a verified `claim_signature` or an
+///   authoritative `iyou_link` origin (`https://link.iyou.me`, configured
+///   `IYOU_LINK_BASE_URL`, or loopback dev origin).
+pub(crate) fn authorize_bridge_handle_update(
+    target: &crate::vault::Profile,
+    conn_origin: &str,
+    incoming_handle: Option<String>,
+    claim_signature: Option<&str>,
+) -> Result<Option<String>, (&'static str, String)> {
+    if target.derivation_index == 0 || target.level == 0 || target.is_system_reserved {
+        return Err((
+            "ERR_AIR_GAP_VIOLATION",
+            "ERR_AIR_GAP_VIOLATION: Level 0 identity is air-gapped from public profile metadata"
+                .to_string(),
+        ));
+    }
+
+    let Some(raw_handle) = incoming_handle else {
+        return Ok(None);
+    };
+    let trimmed = raw_handle.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let normalized = crate::vault::normalize_profile_handle(trimmed)
+        .map_err(|e| ("ERR_INVALID_HANDLE", e))?;
+    let derived_nip05 = crate::vault::derive_nip05(&normalized);
+
+    let sig_verified = match claim_signature.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sig) => {
+            if !crate::verify_handle_claim_signature(
+                &target.did,
+                &normalized,
+                &derived_nip05,
+                sig,
+            ) {
+                return Err((
+                    "ERR_INVALID_HANDLE_CLAIM",
+                    "ERR_INVALID_HANDLE_CLAIM: claim_signature failed Ed25519 verification for target DID"
+                        .to_string(),
+                ));
+            }
+            true
+        }
+        None => false,
+    };
+
+    // Unchanged handle echoed alongside display_name/bio/avatar updates.
+    if target.handle.as_deref() == Some(normalized.as_str()) {
+        return Ok(None);
+    }
+
+    if sig_verified || is_iyou_link_origin(conn_origin) {
+        return Ok(Some(normalized));
+    }
+
+    Err((
+        "ERR_HANDLE_AUTHORITY_REQUIRED",
+        "ERR_HANDLE_AUTHORITY_REQUIRED: @handles must be claimed via iyou_link (https://link.iyou.me/manager) or include a verified claim_signature"
+            .to_string(),
+    ))
+}
+
 /// Build an HTTP `OPTIONS` (PNA preflight) response strictly enforcing both
 /// `Host` validation (DNS rebinding defense) and the `Origin` allowlist for
 /// `port`. Disallowed or missing headers receive `403 Forbidden` with zero
@@ -1533,8 +1633,18 @@ async fn dispatch_ws_json_frame(
                         .unwrap_or("")
                         .trim()
                         .to_string();
+                    let target_did = json
+                        .get("did")
+                        .and_then(|v| if v.is_null() { None } else { v.as_str() })
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
                     let handle = json
                         .get("handle")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let claim_signature = json
+                        .get("claim_signature")
                         .and_then(|v| v.as_str())
                         .map(String::from);
                     let display_name = json
@@ -1569,9 +1679,32 @@ async fn dispatch_ws_json_frame(
 
                     match crate::vault::load_vault(&app_handle) {
                         Ok(mut vault) => {
-                            // Missing/empty/"primary" → active L1 Public
-                            // Persona; explicit ids must resolve.
-                            let target =
+                            // Prefer explicit profile_id; if empty and `did` matches a
+                            // stored profile (e.g. multi-deck iyou_link push), target
+                            // that exact persona; otherwise fall back to active L1.
+                            let target = if profile_id.is_empty() && !target_did.is_empty() {
+                                if let Some(by_did) =
+                                    vault.profiles.iter().find(|p| p.did == target_did).cloned()
+                                {
+                                    by_did
+                                } else {
+                                    match crate::vault::resolve_metadata_target(&vault, &profile_id) {
+                                        Ok(p) => p,
+                                        Err(e) => {
+                                            let _ = response_tx.send(Message::Text(
+                                                serde_json::json!({
+                                                    "type": "error",
+                                                    "code": "ERR_PROFILE_NOT_FOUND",
+                                                    "message": e
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ));
+                                            return;
+                                        }
+                                    }
+                                }
+                            } else {
                                 match crate::vault::resolve_metadata_target(&vault, &profile_id) {
                                     Ok(p) => p,
                                     Err(e) => {
@@ -1586,13 +1719,35 @@ async fn dispatch_ws_json_frame(
                                         ));
                                         return;
                                     }
-                                };
+                                }
+                            };
                             let target_id = target.profile_id.clone();
+
+                            let authorized_handle = match authorize_bridge_handle_update(
+                                &target,
+                                &conn_origin,
+                                handle,
+                                claim_signature.as_deref(),
+                            ) {
+                                Ok(h) => h,
+                                Err((code, msg)) => {
+                                    let mut err = serde_json::json!({
+                                        "type": "error",
+                                        "code": code,
+                                        "message": msg
+                                    });
+                                    if let Some(ref rid) = frame_req_id {
+                                        err["req_id"] = serde_json::Value::String(rid.clone());
+                                    }
+                                    let _ = response_tx.send(Message::Text(err.to_string().into()));
+                                    return;
+                                }
+                            };
 
                             let updated = match crate::vault::update_profile_metadata(
                                 &mut vault,
                                 &target_id,
-                                handle,
+                                authorized_handle,
                                 display_name,
                                 avatar_url,
                                 banner_url,
@@ -1649,7 +1804,9 @@ async fn dispatch_ws_json_frame(
                                 "profile": crate::vault::PublicProfileProjection::from(&updated)
                             });
                             broadcast_profile_sync(&app_handle, &sync_payload);
-                            let _ = app_handle.emit("profile://changed", &updated);
+                            let active_for_ui = crate::vault::get_active_profile(&vault)
+                                .unwrap_or_else(|_| updated.clone());
+                            let _ = app_handle.emit("profile://changed", &active_for_ui);
                             crate::pairing_transport::spawn_manifest_sync(app_handle.clone());
                         }
                         Err(e) => {
@@ -4920,6 +5077,116 @@ mod tests {
             ),
             crate::grace::PolicyDecision::Deny { code: "ERR_AIR_GAP_VIOLATION", .. }
         ));
+    }
+
+    #[test]
+    fn test_authorize_bridge_handle_update_enforces_iyou_link_ssot() {
+        let mut vault = crypto_test_vault();
+        let l0 = vault.profiles.iter().find(|p| p.is_anchor()).unwrap().clone();
+        let l1 = vault.public_persona().unwrap().clone();
+
+        // 1. Level 0 Anchor always fails closed with ERR_AIR_GAP_VIOLATION.
+        let (code, _) = authorize_bridge_handle_update(
+            &l0,
+            "https://link.iyou.me",
+            Some("anchor_try".to_string()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(code, "ERR_AIR_GAP_VIOLATION");
+
+        // 2. Authoritative iyou_link origins (https://link.iyou.me and loopback dev) succeed.
+        assert_eq!(
+            authorize_bridge_handle_update(
+                &l1,
+                "https://link.iyou.me",
+                Some("  @Alice_One ".to_string()),
+                None,
+            )
+            .unwrap(),
+            Some("alice_one".to_string())
+        );
+        assert_eq!(
+            authorize_bridge_handle_update(
+                &l1,
+                "http://127.0.0.1:8006",
+                Some("alice_dev".to_string()),
+                None,
+            )
+            .unwrap(),
+            Some("alice_dev".to_string())
+        );
+
+        // 3. Valid Ed25519 claim_signature succeeds from iyou_link or any allowed satellite.
+        let signed = crate::sign_handle_claim_in_vault(&vault, &l1.profile_id, "verified_handle")
+            .expect("sign valid handle claim");
+        assert_eq!(
+            authorize_bridge_handle_update(
+                &l1,
+                "https://link.iyou.me",
+                Some("verified_handle".to_string()),
+                Some(&signed.claim_signature),
+            )
+            .unwrap(),
+            Some("verified_handle".to_string())
+        );
+        assert_eq!(
+            authorize_bridge_handle_update(
+                &l1,
+                "https://wun.iyou.me",
+                Some("verified_handle".to_string()),
+                Some(&signed.claim_signature),
+            )
+            .unwrap(),
+            Some("verified_handle".to_string())
+        );
+
+        // 4. Forged/corrupted claim_signature fails closed EVEN from https://link.iyou.me.
+        let (bad_sig_code, _) = authorize_bridge_handle_update(
+            &l1,
+            "https://link.iyou.me",
+            Some("verified_handle".to_string()),
+            Some(&"ff".repeat(64)),
+        )
+        .unwrap_err();
+        assert_eq!(bad_sig_code, "ERR_INVALID_HANDLE_CLAIM");
+
+        // 5. Non-iyou_link origin attempting unsigned handle mutation fails closed.
+        let (unauth_code, _) = authorize_bridge_handle_update(
+            &l1,
+            "https://wun.iyou.me",
+            Some("zork".to_string()),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(unauth_code, "ERR_HANDLE_AUTHORITY_REQUIRED");
+
+        // 6. Non-iyou_link origin updating non-handle metadata (None or echoing existing handle) is allowed.
+        assert_eq!(
+            authorize_bridge_handle_update(&l1, "https://wun.iyou.me", None, None).unwrap(),
+            None
+        );
+        crate::vault::update_profile_metadata(
+            &mut vault,
+            &l1.profile_id,
+            Some("alice_one".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let l1_with_handle = vault.public_persona().unwrap().clone();
+        assert_eq!(
+            authorize_bridge_handle_update(
+                &l1_with_handle,
+                "https://wun.iyou.me",
+                Some("alice_one".to_string()),
+                None,
+            )
+            .unwrap(),
+            None
+        );
     }
 }
 

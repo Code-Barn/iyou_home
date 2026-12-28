@@ -1559,10 +1559,35 @@ fn set_profile_metadata(
     let target = vault::resolve_metadata_target(&vault, profile_id.as_deref().unwrap_or(""))?;
     let target_id = target.profile_id.clone();
 
+    // Prevent unverified local @handle forgery: iyou_link is the SSOT for handle
+    // claims. Non-handle metadata (display_name, avatar_url, banner_url, bio)
+    // remains writable locally, and echoing the already-reconciled handle is a
+    // no-op; mutating handle directly over local IPC fails closed.
+    let gated_handle = match handle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if target.is_anchor() || target.is_system_reserved {
+                return Err(
+                    "ERR_AIR_GAP_VIOLATION: Level 0 identity is air-gapped from public profile metadata"
+                        .to_string(),
+                );
+            }
+            let normalized = vault::normalize_profile_handle(raw)?;
+            if target.handle.as_deref() == Some(normalized.as_str()) {
+                None
+            } else {
+                return Err(
+                    "ERR_HANDLE_AUTHORITY_REQUIRED: @handles must be claimed on iyou_link (https://link.iyou.me/manager) and synced via reconcile_profile_handles"
+                        .to_string(),
+                );
+            }
+        }
+        None => None,
+    };
+
     let updated = vault::update_profile_metadata(
         &mut vault,
         &target_id,
-        handle,
+        gated_handle,
         display_name,
         avatar_url,
         banner_url,
@@ -1684,7 +1709,31 @@ fn sign_handle_claim(
 pub struct HandleReconcileResult {
     pub checked: usize,
     pub updated: usize,
+    pub cleared: usize,
     pub updated_profiles: Vec<vault::PublicProfileProjection>,
+}
+
+#[derive(Debug, Clone)]
+enum ReconcileOutcome {
+    Updated {
+        profile: vault::Profile,
+        signature_verified: bool,
+    },
+    Cleared {
+        profile: vault::Profile,
+        prior_handle: Option<String>,
+        prior_nip05: Option<String>,
+    },
+}
+
+impl ReconcileOutcome {
+    #[cfg(test)]
+    fn into_profile(self) -> vault::Profile {
+        match self {
+            ReconcileOutcome::Updated { profile, .. } => profile,
+            ReconcileOutcome::Cleared { profile, .. } => profile,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1725,17 +1774,22 @@ fn resolve_iyou_link_base_url() -> String {
 
 /// Core non-L0 pull reconciliation against an `iyou_link` base URL.
 /// Strictly skips Level 0 Anchor profiles (`level == 0 || derivation_index == 0 || is_system_reserved`).
-/// Enforces RFC-006 v1.3.0 §6.6.2:
+/// Enforces RFC-006 v1.3.0 §6.6.2 + authoritative 404 clearing:
+/// - Explicit HTTP `404 Not Found`: authoritative confirmation that this DID has
+///   no claimed handle on `iyou_link`. If `profile.handle` or `profile.nip05` is
+///   populated locally, clears both to `None`.
+/// - `5xx`, `429`, timeouts, or network errors: fail-open no-op so offline boots
+///   or registrar outages never wipe valid handles.
 /// - Rule A: Any non-empty `claim_signature` MUST verify against `profile.did` (`did:key:z6Mk...`);
 ///   tampered or malformed signatures fail closed without mutating the vault.
 /// - Rule B: An already-set local `profile.handle` differing from the incoming handle can ONLY
 ///   be overwritten when accompanied by a cryptographically valid `claim_signature`. Unset
 ///   (`None`) local handles may still hydrate from unsigned legacy registrar rows.
-/// Returns `(checked_count, updated_entries_with_verified_flag)` after mutating `vault` in memory.
+/// Returns `(checked_count, outcomes)` after mutating `vault` in memory.
 async fn reconcile_vault_handles_with_base_url_inner(
     vault: &mut vault::VaultStore,
     base_url: &str,
-) -> (usize, Vec<(vault::Profile, bool)>) {
+) -> (usize, Vec<ReconcileOutcome>) {
     let trimmed_base = base_url.trim().trim_end_matches('/');
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(4))
@@ -1764,7 +1818,7 @@ async fn reconcile_vault_handles_with_base_url_inner(
         .collect();
 
     let checked = eligible.len();
-    let mut updated_profiles: Vec<(vault::Profile, bool)> = Vec::new();
+    let mut outcomes: Vec<ReconcileOutcome> = Vec::new();
 
     for (profile_id, did, current_handle, current_nip05) in eligible {
         let encoded_did = percent_encode_path_segment(&did);
@@ -1785,6 +1839,34 @@ async fn reconcile_vault_handles_with_base_url_inner(
                 continue;
             }
         };
+
+        // Authoritative 404 Not Found: this DID has no claimed handle on
+        // iyou_link. Clear stale/unverified local handle & nip05 while keeping
+        // 5xx/network errors as fail-open no-ops.
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            if current_handle.is_some() || current_nip05.is_some() {
+                match vault::clear_profile_handle(vault, &profile_id) {
+                    Ok(cleared) => {
+                        eprintln!(
+                            "INFO: iyou_link returned HTTP 404 for {} ({}); cleared unverified local handle/nip05",
+                            profile_id, did
+                        );
+                        outcomes.push(ReconcileOutcome::Cleared {
+                            profile: cleared,
+                            prior_handle: current_handle,
+                            prior_nip05: current_nip05,
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "DEBUG: iyou_link 404 handle clear skipped for {}: {}",
+                            profile_id, e
+                        );
+                    }
+                }
+            }
+            continue;
+        }
 
         if !resp.status().is_success() {
             eprintln!(
@@ -1896,7 +1978,10 @@ async fn reconcile_vault_handles_with_base_url_inner(
             clean_opt(deck.banner_url),
             clean_opt(deck.bio),
         ) {
-            Ok(updated) => updated_profiles.push((updated, signature_verified)),
+            Ok(updated) => outcomes.push(ReconcileOutcome::Updated {
+                profile: updated,
+                signature_verified,
+            }),
             Err(e) => {
                 eprintln!(
                     "DEBUG: iyou_link handle reconcile vault update skipped for {}: {}",
@@ -1906,7 +1991,7 @@ async fn reconcile_vault_handles_with_base_url_inner(
         }
     }
 
-    (checked, updated_profiles)
+    (checked, outcomes)
 }
 
 /// Core non-L0 pull reconciliation against an `iyou_link` base URL.
@@ -1918,16 +2003,17 @@ async fn reconcile_vault_handles_with_base_url(
     base_url: &str,
 ) -> (usize, Vec<vault::Profile>) {
     let (checked, entries) = reconcile_vault_handles_with_base_url_inner(vault, base_url).await;
-    let profiles = entries.into_iter().map(|(p, _)| p).collect();
+    let profiles = entries.into_iter().map(ReconcileOutcome::into_profile).collect();
     (checked, profiles)
 }
 
 /// Non-blocking pull reconciler (`RFC-006` v1.3.0 §6.5.2 / §6.6.2): queries `iyou_link`
 /// (`IYOU_LINK_BASE_URL` or `https://link.iyou.me`) for non-L0 personas,
-/// verifies `claim_signature` proofs and guards existing local handles,
-/// commits any hydrated handles atomically to `vault.json`, emits
-/// `profile://changed`, and broadcasts `profile_sync` over Port `9001` when
-/// the active public persona is updated.
+/// clears unverified local handles on authoritative HTTP `404`, verifies
+/// `claim_signature` proofs and guards existing local handles, commits any
+/// changes atomically to `vault.json`, emits `profile://changed`, and
+/// broadcasts `profile_sync` over Port `9001` when the active public persona
+/// is updated or cleared.
 pub(crate) async fn reconcile_handles_with_registrar(
     app: &AppHandle,
 ) -> Result<HandleReconcileResult, String> {
@@ -1937,6 +2023,7 @@ pub(crate) async fn reconcile_handles_with_registrar(
             return Ok(HandleReconcileResult {
                 checked: 0,
                 updated: 0,
+                cleared: 0,
                 updated_profiles: vec![],
             });
         }
@@ -1950,6 +2037,7 @@ pub(crate) async fn reconcile_handles_with_registrar(
         return Ok(HandleReconcileResult {
             checked,
             updated: 0,
+            cleared: 0,
             updated_profiles: vec![],
         });
     }
@@ -1959,33 +2047,67 @@ pub(crate) async fn reconcile_handles_with_registrar(
     // the freshly reloaded handle.
     let mut fresh_vault = vault::load_vault(app).map_err(|e| e.to_string())?;
     let mut committed: Vec<vault::Profile> = Vec::new();
-    for (item, signature_verified) in reconciled {
-        if let Some(current) = fresh_vault.get_profile_by_id(&item.profile_id) {
-            if let Some(existing) = current
-                .handle
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if item.handle.as_deref() != Some(existing) && !signature_verified {
-                    eprintln!(
-                        "SECURITY WARNING: iyou_link handle reconcile commit blocked concurrent unsigned overwrite of local handle '{}' for {}",
-                        existing, item.profile_id
-                    );
-                    continue;
+    let mut cleared_count: usize = 0;
+
+    for outcome in reconciled {
+        match outcome {
+            ReconcileOutcome::Cleared {
+                profile,
+                prior_handle,
+                prior_nip05,
+            } => {
+                if let Some(current) = fresh_vault.get_profile_by_id(&profile.profile_id) {
+                    // Only clear if the profile still holds the same unverified handle/nip05
+                    // (or stale nip05 with no handle) so we never clobber a concurrent fresh claim.
+                    let unchanged_stale =
+                        current.handle == prior_handle && current.nip05 == prior_nip05;
+                    let orphaned_nip05 = prior_handle.is_none()
+                        && current.handle.is_none()
+                        && current.nip05.is_some();
+                    if (current.handle.is_some() || current.nip05.is_some())
+                        && (unchanged_stale || orphaned_nip05)
+                    {
+                        if let Ok(cleared) =
+                            vault::clear_profile_handle(&mut fresh_vault, &profile.profile_id)
+                        {
+                            cleared_count += 1;
+                            committed.push(cleared);
+                        }
+                    }
                 }
             }
-        }
-        if let Ok(updated) = vault::update_profile_metadata(
-            &mut fresh_vault,
-            &item.profile_id,
-            item.handle,
-            item.display_name,
-            item.avatar_url,
-            item.banner_url,
-            item.bio,
-        ) {
-            committed.push(updated);
+            ReconcileOutcome::Updated {
+                profile: item,
+                signature_verified,
+            } => {
+                if let Some(current) = fresh_vault.get_profile_by_id(&item.profile_id) {
+                    if let Some(existing) = current
+                        .handle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if item.handle.as_deref() != Some(existing) && !signature_verified {
+                            eprintln!(
+                                "SECURITY WARNING: iyou_link handle reconcile commit blocked concurrent unsigned overwrite of local handle '{}' for {}",
+                                existing, item.profile_id
+                            );
+                            continue;
+                        }
+                    }
+                }
+                if let Ok(updated) = vault::update_profile_metadata(
+                    &mut fresh_vault,
+                    &item.profile_id,
+                    item.handle,
+                    item.display_name,
+                    item.avatar_url,
+                    item.banner_url,
+                    item.bio,
+                ) {
+                    committed.push(updated);
+                }
+            }
         }
     }
 
@@ -1993,20 +2115,20 @@ pub(crate) async fn reconcile_handles_with_registrar(
         return Ok(HandleReconcileResult {
             checked,
             updated: 0,
+            cleared: 0,
             updated_profiles: vec![],
         });
     }
 
     vault::save_vault(app, &fresh_vault).map_err(|e| e.to_string())?;
+    spawn_manifest_sync_if_paired(app);
 
-    let active_id = vault::get_active_profile(&fresh_vault)
-        .ok()
-        .map(|p| p.profile_id);
+    let active_profile = vault::get_active_profile(&fresh_vault).ok();
+    let active_id = active_profile.as_ref().map(|p| p.profile_id.clone());
 
     let mut projections: Vec<vault::PublicProfileProjection> = Vec::with_capacity(committed.len());
     for updated in &committed {
         let projection = vault::PublicProfileProjection::from(updated);
-        let _ = app.emit("profile://changed", &projection);
         if Some(updated.profile_id.as_str()) == active_id.as_deref() {
             let sync_payload = serde_json::json!({
                 "type": "profile_sync",
@@ -2017,9 +2139,20 @@ pub(crate) async fn reconcile_handles_with_registrar(
         projections.push(projection);
     }
 
+    // Emit `profile://changed` with the active profile's current projection so
+    // App.tsx's active persona pill and ProjectZero's persona list both refresh
+    // immediately without clobbering activeProfile with a non-active burner.
+    if let Some(ref active) = active_profile {
+        let active_projection = vault::PublicProfileProjection::from(active);
+        let _ = app.emit("profile://changed", &active_projection);
+    } else if let Some(first) = projections.first() {
+        let _ = app.emit("profile://changed", first);
+    }
+
     Ok(HandleReconcileResult {
         checked,
         updated: projections.len(),
+        cleared: cleared_count,
         updated_profiles: projections,
     })
 }
@@ -7890,5 +8023,278 @@ mod tests {
         assert!(pairing_transport::verify_nostr_event_signature(&nostr_event).unwrap());
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_authoritative_404_clears_unverified_handle_and_persists() {
+        use axum::{extract::Path as AxumPath, http::StatusCode, routing::get, Json, Router};
+
+        let mut mock_vault = build_signed_claim_test_vault();
+        vault::update_profile_metadata(
+            &mut mock_vault,
+            vault::DEFAULT_PERSONA_PROFILE_ID,
+            Some("zork".to_string()),
+            Some("Zork Display".to_string()),
+            None,
+            None,
+            None,
+        )
+        .expect("seed unverified L1 handle");
+        vault::update_profile_metadata(
+            &mut mock_vault,
+            "burner_2",
+            Some("stale_burner".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("seed unverified L2 handle");
+
+        let anchor_did = mock_vault
+            .get_profile_by_id(vault::ANCHOR_PROFILE_ID)
+            .unwrap()
+            .did
+            .clone();
+        let queried_dids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let queried_clone = queried_dids.clone();
+
+        let app = Router::new().route(
+            "/api/deck/by-did/:did/",
+            get(move |AxumPath(did): AxumPath<String>| {
+                let queried = queried_clone.clone();
+                async move {
+                    queried.lock().unwrap().push(did);
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "error": "deck not found" })),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let (checked, outcomes) =
+            reconcile_vault_handles_with_base_url_inner(&mut mock_vault, &base_url).await;
+        server.abort();
+
+        assert_eq!(checked, 2);
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes
+            .iter()
+            .all(|o| matches!(o, ReconcileOutcome::Cleared { .. })));
+
+        // Air-gap invariant: Level 0 Anchor DID must NEVER be queried.
+        let seen = queried_dids.lock().unwrap();
+        assert!(!seen.iter().any(|d| d == &anchor_did));
+
+        // Persist cleared state atomically and reload to verify round-trip.
+        let path = std::env::temp_dir().join(format!(
+            "iyou_reconcile_404_clear_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        vault::save_vault_inner(&path, &mock_vault).expect("atomic save cleared vault");
+        let reloaded = vault::load_vault_from_path(&path).expect("reload cleared vault");
+        let _ = std::fs::remove_file(&path);
+
+        let primary = reloaded
+            .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap();
+        assert_eq!(primary.handle, None);
+        assert_eq!(primary.nip05, None);
+        // Display name remains intact when unverified handle is cleared.
+        assert_eq!(primary.display_name.as_deref(), Some("Zork Display"));
+
+        let proj = serde_json::to_value(vault::PublicProfileProjection::from(primary)).unwrap();
+        assert!(proj.get("handle").is_none());
+        assert!(proj.get("nip05").is_none());
+
+        let burner = reloaded.get_profile_by_id("burner_2").unwrap();
+        assert_eq!(burner.handle, None);
+        assert_eq!(burner.nip05, None);
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_preserves_handles_on_500_503_and_connection_failure() {
+        use axum::{extract::Path as AxumPath, http::StatusCode, routing::get, Json, Router};
+
+        let mut mock_vault = build_signed_claim_test_vault();
+        vault::update_profile_metadata(
+            &mut mock_vault,
+            vault::DEFAULT_PERSONA_PROFILE_ID,
+            Some("valid_l1".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("seed valid L1 handle");
+        vault::update_profile_metadata(
+            &mut mock_vault,
+            "burner_2",
+            Some("valid_l2".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("seed valid L2 handle");
+
+        let primary_did = mock_vault
+            .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap()
+            .did
+            .clone();
+
+        let app = Router::new().route(
+            "/api/deck/by-did/:did/",
+            get(move |AxumPath(did): AxumPath<String>| {
+                let primary_did = primary_did.clone();
+                async move {
+                    if did == primary_did {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": "db outage" })),
+                        )
+                    } else {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({ "error": "maintenance" })),
+                        )
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let (checked, outcomes) =
+            reconcile_vault_handles_with_base_url_inner(&mut mock_vault, &base_url).await;
+        assert_eq!(checked, 2);
+        assert!(outcomes.is_empty(), "500/503 must be a fail-open no-op");
+        assert_eq!(
+            mock_vault
+                .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+                .unwrap()
+                .handle
+                .as_deref(),
+            Some("valid_l1")
+        );
+        assert_eq!(
+            mock_vault
+                .get_profile_by_id("burner_2")
+                .unwrap()
+                .handle
+                .as_deref(),
+            Some("valid_l2")
+        );
+
+        // Shut down server to simulate offline/connection failure.
+        server.abort();
+        let _ = server.await;
+
+        let (checked_offline, outcomes_offline) =
+            reconcile_vault_handles_with_base_url_inner(&mut mock_vault, &base_url).await;
+        assert_eq!(checked_offline, 2);
+        assert!(
+            outcomes_offline.is_empty(),
+            "Connection failure must be a fail-open no-op"
+        );
+        assert_eq!(
+            mock_vault
+                .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+                .unwrap()
+                .handle
+                .as_deref(),
+            Some("valid_l1")
+        );
+        assert_eq!(
+            mock_vault
+                .get_profile_by_id(vault::DEFAULT_PERSONA_PROFILE_ID)
+                .unwrap()
+                .nip05
+                .as_deref(),
+            Some("valid_l1@iyou.me")
+        );
+        assert_eq!(
+            mock_vault
+                .get_profile_by_id("burner_2")
+                .unwrap()
+                .handle
+                .as_deref(),
+            Some("valid_l2")
+        );
+        assert_eq!(
+            mock_vault
+                .get_profile_by_id("burner_2")
+                .unwrap()
+                .nip05
+                .as_deref(),
+            Some("valid_l2@iyou.me")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_skips_level0_anchor_air_gap_invariant() {
+        use axum::{extract::Path as AxumPath, http::StatusCode, routing::get, Json, Router};
+
+        let mut mock_vault = build_signed_claim_test_vault();
+        let anchor_did = mock_vault
+            .get_profile_by_id(vault::ANCHOR_PROFILE_ID)
+            .unwrap()
+            .did
+            .clone();
+        // Even if a legacy/tampered vault had a handle on L0, the reconciler
+        // must never query L0 over the network or touch L0.
+        mock_vault
+            .profiles
+            .iter_mut()
+            .find(|p| p.profile_id == vault::ANCHOR_PROFILE_ID)
+            .unwrap()
+            .handle = Some("should_not_query".to_string());
+
+        let queried_dids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let queried_clone = queried_dids.clone();
+
+        let app = Router::new().route(
+            "/api/deck/by-did/:did/",
+            get(move |AxumPath(did): AxumPath<String>| {
+                let queried = queried_clone.clone();
+                async move {
+                    queried.lock().unwrap().push(did);
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "error": "not found" })),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let (checked, _outcomes) =
+            reconcile_vault_handles_with_base_url_inner(&mut mock_vault, &base_url).await;
+        server.abort();
+
+        // Only L1 + L2 checked, never L0.
+        assert_eq!(checked, 2);
+        let seen = queried_dids.lock().unwrap();
+        assert!(!seen.iter().any(|d| d == &anchor_did));
     }
 }

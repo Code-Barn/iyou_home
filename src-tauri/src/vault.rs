@@ -204,6 +204,30 @@ pub struct PublicProfileProjection {
 
 impl From<&Profile> for PublicProfileProjection {
     fn from(p: &Profile) -> Self {
+        // Keep PublicProfileProjection honest:
+        // - Never synthesize a handle from profile_name/display_name.
+        // - Never expose handle/nip05 for air-gapped Level 0 Anchor profiles.
+        // - Treat empty/whitespace handles as None, and never emit an orphaned
+        //   nip05 when no claimed handle is present.
+        let clean_handle = if p.is_anchor() || p.is_system_reserved {
+            None
+        } else {
+            p.handle
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let clean_nip05 = if clean_handle.is_none() {
+            None
+        } else {
+            p.nip05
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+
         PublicProfileProjection {
             profile_id: p.profile_id.clone(),
             profile_name: p.profile_name.clone(),
@@ -213,12 +237,12 @@ impl From<&Profile> for PublicProfileProjection {
             level: p.level,
             is_system_reserved: p.is_system_reserved,
             active: p.active,
-            handle: p.handle.clone(),
+            handle: clean_handle,
             display_name: p.display_name.clone(),
             avatar_url: p.avatar_url.clone(),
             banner_url: p.banner_url.clone(),
             bio: p.bio.clone(),
-            nip05: p.nip05.clone(),
+            nip05: clean_nip05,
         }
     }
 }
@@ -1829,6 +1853,32 @@ pub fn update_profile_metadata(
     if let Some(bio) = bio {
         target.bio = Some(bio.trim().to_string());
     }
+
+    Ok(target.clone())
+}
+
+/// Clear an unverified or revoked `@handle` and its derived `nip05` on a
+/// scoped non-anchor persona (e.g. after an authoritative HTTP 404 from
+/// `iyou_link`). Enforces the Level 0 Air-Gap Invariant fail-closed.
+pub fn clear_profile_handle(
+    vault: &mut VaultStore,
+    profile_id: &str,
+) -> Result<Profile, String> {
+    let target = vault
+        .profiles
+        .iter_mut()
+        .find(|p| p.profile_id == profile_id)
+        .ok_or_else(|| format!("ERR_PROFILE_NOT_FOUND: profile '{}'", profile_id))?;
+
+    if target.derivation_index == 0 || target.level == 0 || target.is_system_reserved {
+        return Err(
+            "ERR_AIR_GAP_VIOLATION: Level 0 identity is air-gapped from public profile metadata"
+                .to_string(),
+        );
+    }
+
+    target.handle = None;
+    target.nip05 = None;
 
     Ok(target.clone())
 }
@@ -5696,5 +5746,50 @@ mod tests {
             .expect("legacy profile without linked_credential_ids must deserialize");
         assert!(parsed.linked_credential_ids.is_empty());
         assert_eq!(parsed.profile_id, "primary");
+    }
+
+    #[test]
+    fn test_public_profile_projection_never_synthesizes_unclaimed_handle() {
+        let mut vault = rfc006_test_vault();
+        let primary = vault
+            .profiles
+            .iter_mut()
+            .find(|p| p.profile_id == DEFAULT_PERSONA_PROFILE_ID)
+            .unwrap();
+        primary.profile_name = "zork".to_string();
+        primary.display_name = Some("Zork Display".to_string());
+        primary.handle = None;
+        primary.nip05 = None;
+
+        let proj = PublicProfileProjection::from(&*primary);
+        assert_eq!(proj.handle, None);
+        assert_eq!(proj.nip05, None);
+        let json = serde_json::to_value(&proj).unwrap();
+        assert!(json.get("handle").is_none());
+        assert!(json.get("nip05").is_none());
+        assert_eq!(json["profile_name"], "zork");
+
+        // Orphaned nip05 without a claimed handle must never leak in projection.
+        primary.nip05 = Some("zork@iyou.me".to_string());
+        let proj_orphan = PublicProfileProjection::from(&*primary);
+        assert_eq!(proj_orphan.handle, None);
+        assert_eq!(proj_orphan.nip05, None);
+
+        // Whitespace-only handle also projects as None.
+        primary.handle = Some("   ".to_string());
+        let proj_blank = PublicProfileProjection::from(&*primary);
+        assert_eq!(proj_blank.handle, None);
+        assert_eq!(proj_blank.nip05, None);
+
+        // clear_profile_handle clears handle+nip05 on L1 and fails closed on L0.
+        primary.handle = Some("zork".to_string());
+        primary.nip05 = Some("zork@iyou.me".to_string());
+        let cleared = clear_profile_handle(&mut vault, DEFAULT_PERSONA_PROFILE_ID)
+            .expect("clear L1 handle succeeds");
+        assert_eq!(cleared.handle, None);
+        assert_eq!(cleared.nip05, None);
+
+        let anchor_err = clear_profile_handle(&mut vault, ANCHOR_PROFILE_ID).unwrap_err();
+        assert!(anchor_err.contains("ERR_AIR_GAP_VIOLATION"));
     }
 }
