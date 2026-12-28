@@ -17,6 +17,7 @@
     var MAX_RESOLVE_KEYS = 256;
     var PERSONA_QUERY_TIMEOUT_MS = 2500;
     var REMOTE_DECK_TIMEOUT_MS = 2500;
+    var REMOTE_DECK_NEGATIVE_TTL_MS = 60000;
     var DEFAULT_IDP_BASE_URL = "https://iyou.me";
     var DEFAULT_LINK_BASE_URL = "https://link.iyou.me";
     var OMNI_RELAYS_KEY = "omni_relays";
@@ -1448,6 +1449,33 @@
             });
     };
 
+    TauriBridgeClient.prototype._getServerSessionHandleState = function () {
+        var wrapper = (typeof document !== "undefined" && document && typeof document.getElementById === "function")
+            ? document.getElementById("persona-switcher-container")
+            : null;
+        var linkBaseUrl = DEFAULT_LINK_BASE_URL;
+        if (wrapper && typeof wrapper.getAttribute === "function") {
+            linkBaseUrl = wrapper.getAttribute("data-link-base-url") ||
+                (typeof window !== "undefined" && window.IYOU_LINK_BASE_URL) ||
+                DEFAULT_LINK_BASE_URL;
+            var rawHandle = wrapper.getAttribute("data-session-handle");
+            var normalized = rawHandle ? String(rawHandle).replace(/^@/, "").trim() : "";
+            return {
+                present: true,
+                handle: normalized,
+                linkBaseUrl: String(linkBaseUrl || DEFAULT_LINK_BASE_URL).replace(/\/+$/, "")
+            };
+        }
+        if (typeof window !== "undefined" && window.IYOU_LINK_BASE_URL) {
+            linkBaseUrl = window.IYOU_LINK_BASE_URL;
+        }
+        return {
+            present: false,
+            handle: "",
+            linkBaseUrl: String(linkBaseUrl || DEFAULT_LINK_BASE_URL).replace(/\/+$/, "")
+        };
+    };
+
     TauriBridgeClient.prototype.hydrateCachedPersona = function () {
         try {
             var raw = localStorage.getItem(OMNI_ACTIVE_PERSONA_KEY);
@@ -1456,6 +1484,10 @@
             if (!cached || !cached.did) return;
             var sessionDid = (typeof window.CURRENT_SESSION_DID === "string") ? window.CURRENT_SESSION_DID : "";
             if (sessionDid && cached.did !== sessionDid) return;
+            var serverState = this._getServerSessionHandleState();
+            if (serverState.present && !serverState.handle && cached.handle) {
+                cached = Object.assign({}, cached, { handle: "" });
+            }
             this.updateActivePersonaUI(cached);
         } catch (e) { /* ignore parse error */ }
     };
@@ -1470,11 +1502,16 @@
         if (sessionDid && profile.did && String(profile.did).trim() !== sessionDid) {
             return;
         }
+        var cleanHandle = profile.handle ? String(profile.handle).replace(/^@/, "").trim() : "";
+        var explicitlyNoHandle = (profile.handle === "" || profile.handle === null);
+        var cleanDisplay = String(profile.display_name || profile.profile_name || profile.name || profile.label || "").trim();
+
         if (profile && profile.did) {
             try {
                 localStorage.setItem(OMNI_ACTIVE_PERSONA_KEY, JSON.stringify({
-                    name: profile.name || profile.profile_name || profile.label || '',
-                    handle: profile.handle || '',
+                    name: cleanDisplay,
+                    display_name: profile.display_name ? String(profile.display_name).trim() : "",
+                    handle: cleanHandle,
                     level: profile.level !== undefined ? profile.level : profile.derivation_index,
                     did: profile.did
                 }));
@@ -1486,12 +1523,12 @@
         var dotEl = document.getElementById("active-persona-dot");
 
         var nameStr = "";
-        if (profile.handle) {
-            nameStr = "@" + String(profile.handle).replace(/^@/, "");
-        } else if (labelEl && labelEl.textContent && labelEl.textContent.trim().startsWith("@")) {
+        if (cleanHandle) {
+            nameStr = "@" + cleanHandle;
+        } else if (!explicitlyNoHandle && labelEl && labelEl.textContent && labelEl.textContent.trim().startsWith("@")) {
             nameStr = labelEl.textContent.trim();
-        } else if (profile.name || profile.profile_name || profile.label) {
-            nameStr = profile.name || profile.profile_name || profile.label;
+        } else if (cleanDisplay) {
+            nameStr = cleanDisplay;
         } else if (profile.npub) {
             nameStr = profile.npub.slice(0, 14) + "...";
         } else if (profile.did) {
@@ -1897,7 +1934,15 @@
         var self = this;
         if (!did || typeof fetch !== "function") return Promise.resolve(null);
         if (this._remoteDeckCache.has(did)) {
-            return Promise.resolve(this._remoteDeckCache.get(did));
+            var cached = this._remoteDeckCache.get(did);
+            if (cached && cached.unclaimed === true) {
+                if (typeof cached.checkedAt === "number" && (Date.now() - cached.checkedAt) < REMOTE_DECK_NEGATIVE_TTL_MS) {
+                    return Promise.resolve(cached);
+                }
+                this._remoteDeckCache.delete(did);
+            } else {
+                return Promise.resolve(cached);
+            }
         }
         if (this._remoteDeckInFlight.has(did)) {
             return this._remoteDeckInFlight.get(did);
@@ -1916,12 +1961,30 @@
 
         var promise = fetch(url, reqOpts)
             .then(function (res) {
+                if (res && res.status === 404) {
+                    return { __unclaimed404: true };
+                }
                 if (!res || !res.ok) return null;
                 return res.json().catch(function () { return null; });
             })
             .then(function (data) {
                 if (timer) clearTimeout(timer);
                 self._remoteDeckInFlight.delete(did);
+                if (data && data.__unclaimed404 === true) {
+                    var unclaimedEntry = {
+                        did: did,
+                        handle: "",
+                        displayName: "",
+                        nip05: "",
+                        avatar_url: "",
+                        nostr_pubkey_hex: "",
+                        npub: "",
+                        unclaimed: true,
+                        checkedAt: Date.now()
+                    };
+                    self._remoteDeckCache.set(did, unclaimedEntry);
+                    return unclaimedEntry;
+                }
                 if (!data || typeof data !== "object") return null;
                 var enriched = {
                     did: did,
@@ -1930,7 +1993,9 @@
                     nip05: data.nip05 ? String(data.nip05).trim() : "",
                     avatar_url: data.avatar_url ? String(data.avatar_url).trim() : "",
                     nostr_pubkey_hex: isHex64(data.nostr_pubkey_hex) ? String(data.nostr_pubkey_hex).toLowerCase() : "",
-                    npub: isHex64(data.nostr_pubkey_hex) ? hexToNpub(data.nostr_pubkey_hex) : ""
+                    npub: isHex64(data.nostr_pubkey_hex) ? hexToNpub(data.nostr_pubkey_hex) : "",
+                    unclaimed: false,
+                    checkedAt: Date.now()
                 };
                 self._remoteDeckCache.set(did, enriched);
                 return enriched;
@@ -2235,7 +2300,7 @@
         if (identity.did) {
             this._hydrateRemoteSessionFromLink(identity.did, identity.linkBaseUrl)
                 .then(function (enriched) {
-                    if (!enriched || self.isBridgeConnected()) return;
+                    if (!enriched || enriched.unclaimed || self.isBridgeConnected()) return;
                     var merged = Object.assign({}, identity, {
                         handle: enriched.handle || identity.handle,
                         displayName: enriched.displayName || identity.displayName,
@@ -2433,27 +2498,95 @@
                     this._updateCrossTabDriftIndicator(null);
                     var previousPubkey = window.activeProfile ? (window.activeProfile.nostr_pubkey_hex || window.activeProfile.pubkey_hex) : null;
                     var previousDid = window.activeProfile ? window.activeProfile.did : null;
-                    window.activeProfile = prof;
-                    this.updateActivePersonaUI(prof);
-                    if (window.enclavePersonas && window.enclavePersonas.length > 0) {
-                        this.renderPersonaDropdownList(window.enclavePersonas);
-                    }
-                    window.dispatchEvent(new CustomEvent("meshProfileSync", { detail: prof }));
-                    window.dispatchEvent(new CustomEvent("persona:changed", { detail: prof }));
 
-                    var newPubkey = prof.nostr_pubkey_hex || prof.pubkey_hex;
-                    var identityChanged =
-                        (previousPubkey && newPubkey && previousPubkey !== newPubkey) ||
-                        (previousDid && prof.did && previousDid !== prof.did);
-                    if (identityChanged) {
-                        this.clearAliasCache();
+                    var rawProfHandle = prof.handle ? String(prof.handle).replace(/^@/, "").trim() : "";
+                    var serverState = this._getServerSessionHandleState();
+                    var needsLinkVerification = !!(
+                        sessionDid &&
+                        profDid &&
+                        profDid === sessionDid &&
+                        rawProfHandle &&
+                        serverState.present &&
+                        !serverState.handle
+                    );
+
+                    var applySyncedProfile = function (resolvedProf, emitEvents) {
+                        window.activeProfile = resolvedProf;
+                        this.updateActivePersonaUI(resolvedProf);
+                        if (window.enclavePersonas && window.enclavePersonas.length > 0) {
+                            this.renderPersonaDropdownList(window.enclavePersonas);
+                        }
+                        if (emitEvents) {
+                            window.dispatchEvent(new CustomEvent("meshProfileSync", { detail: resolvedProf }));
+                            window.dispatchEvent(new CustomEvent("persona:changed", { detail: resolvedProf }));
+                        }
+                    }.bind(this);
+
+                    var finalizeIdentitySideEffects = function (resolvedProf) {
+                        var newPubkey = resolvedProf.nostr_pubkey_hex || resolvedProf.pubkey_hex;
+                        var identityChanged =
+                            (previousPubkey && newPubkey && previousPubkey !== newPubkey) ||
+                            (previousDid && resolvedProf.did && previousDid !== resolvedProf.did);
+                        if (identityChanged) {
+                            this.clearAliasCache();
+                        }
+                        if (window.trustLens && typeof window.trustLens.reset === "function") {
+                            window.trustLens.reset();
+                        }
+                        if (window.trustLens && typeof window.trustLens.scan === "function") {
+                            window.trustLens.scan();
+                        }
+                    }.bind(this);
+
+                    if (needsLinkVerification) {
+                        // Server SSR confirmed no claimed handle (data-session-handle="").
+                        // Render clean display name immediately while verifying against iyou_link.
+                        var sanitizedProf = Object.assign({}, prof, { handle: "", nip05: "" });
+                        applySyncedProfile(sanitizedProf, false);
+                        finalizeIdentitySideEffects(sanitizedProf);
+
+                        var self = this;
+                        this._hydrateRemoteSessionFromLink(profDid, serverState.linkBaseUrl)
+                            .then(function (enriched) {
+                                var activeSessionDid = (typeof window !== "undefined" && typeof window.CURRENT_SESSION_DID === "string")
+                                    ? window.CURRENT_SESSION_DID.trim()
+                                    : "";
+                                if (activeSessionDid && activeSessionDid !== profDid) {
+                                    return;
+                                }
+                                if (enriched && !enriched.unclaimed && enriched.handle) {
+                                    var verifiedProf = Object.assign({}, prof, {
+                                        handle: enriched.handle,
+                                        nip05: enriched.nip05 || prof.nip05 || "",
+                                        display_name: enriched.displayName || prof.display_name || prof.profile_name || prof.name || "",
+                                        avatar_url: enriched.avatar_url || prof.avatar_url || "",
+                                        nostr_pubkey_hex: enriched.nostr_pubkey_hex || prof.nostr_pubkey_hex || "",
+                                        npub: enriched.npub || prof.npub || ""
+                                    });
+                                    applySyncedProfile(verifiedProf, true);
+                                    return;
+                                }
+                                if (enriched && (enriched.unclaimed || !enriched.handle)) {
+                                    var unclaimedProf = Object.assign({}, sanitizedProf, {
+                                        handle: "",
+                                        nip05: "",
+                                        display_name: enriched.displayName || prof.display_name || prof.profile_name || prof.name || ""
+                                    });
+                                    applySyncedProfile(unclaimedProf, true);
+                                    return;
+                                }
+                                // Network error / timeout / 5xx (not 404): fail open gracefully without
+                                // breaking offline display or inventing an unverified @handle.
+                                applySyncedProfile(sanitizedProf, true);
+                            })
+                            .catch(function () {
+                                applySyncedProfile(sanitizedProf, true);
+                            });
+                        return;
                     }
-                    if (window.trustLens && typeof window.trustLens.reset === "function") {
-                        window.trustLens.reset();
-                    }
-                    if (window.trustLens && typeof window.trustLens.scan === "function") {
-                        window.trustLens.scan();
-                    }
+
+                    applySyncedProfile(prof, true);
+                    finalizeIdentitySideEffects(prof);
                 }
                 return;
             }

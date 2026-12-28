@@ -585,23 +585,35 @@
       var p = e.detail;
       if (!p) return;
 
-      if (p.handle) {
-        var cleanHandle = String(p.handle).replace(/^@/, "");
+      var cleanHandle = p.handle ? String(p.handle).replace(/^@/, "").trim() : "";
+      var cleanDisplayName = String(p.display_name || p.profile_name || p.name || "").trim();
+      var handleEl = document.getElementById("persona-identity-handle");
+      var nipEl = document.getElementById("persona-identity-nip05");
+      var headerNameEl = document.getElementById("active-persona-display-name");
+
+      if (cleanHandle) {
         document.querySelectorAll(".mesh-user-handle").forEach(function (el) {
           el.textContent = "@" + cleanHandle;
         });
-        var handleEl = document.getElementById("persona-identity-handle");
         if (handleEl) {
           handleEl.textContent = "@" + cleanHandle;
           handleEl.classList.remove("hidden");
         }
-      }
-
-      if (p.nip05) {
-        var nipEl = document.getElementById("persona-identity-nip05");
-        if (nipEl) {
+        if (p.nip05 && nipEl) {
           nipEl.textContent = String(p.nip05);
           nipEl.classList.remove("hidden");
+        }
+      } else {
+        if (handleEl) {
+          handleEl.textContent = "";
+          handleEl.classList.add("hidden");
+        }
+        if (nipEl) {
+          nipEl.textContent = "";
+          nipEl.classList.add("hidden");
+        }
+        if (headerNameEl && cleanDisplayName) {
+          headerNameEl.textContent = cleanDisplayName;
         }
       }
 
@@ -620,8 +632,8 @@
       var container = document.getElementById("persona-switcher-container");
       if (container) {
         if (p.did) container.setAttribute("data-session-did", String(p.did));
-        if (p.handle) container.setAttribute("data-session-handle", String(p.handle).replace(/^@/, ""));
-        if (p.display_name || p.name) container.setAttribute("data-session-display-name", String(p.display_name || p.name));
+        container.setAttribute("data-session-handle", cleanHandle);
+        if (cleanDisplayName) container.setAttribute("data-session-display-name", cleanDisplayName);
       }
       var isSovereign = !container || container.getAttribute("data-account-tier") === "sovereign";
       var rawLevel = (p.level !== undefined && p.level !== null) ? p.level : p.persona_level;
@@ -640,12 +652,11 @@
       }
 
       var profileLink = document.getElementById("persona-public-profile-link");
-      if (profileLink && (p.handle || p.did)) {
+      if (profileLink && (cleanHandle || p.did)) {
         var geo = profileLink.getAttribute("data-geo-scope") || "";
         var host = (geo ? geo + "." : "") + "wun.iyou.me";
-        var profileHandle = p.handle ? String(p.handle).replace(/^@/, "").trim() : "";
-        if (profileHandle) {
-          var encodedHandle = encodeURIComponent(profileHandle)
+        if (cleanHandle) {
+          var encodedHandle = encodeURIComponent(cleanHandle)
             .replace(/%5B/gi, "[")
             .replace(/%5D/gi, "]");
           profileLink.href = "https://" + host + "/@" + encodedHandle;
