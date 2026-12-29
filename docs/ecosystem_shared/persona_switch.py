@@ -297,6 +297,8 @@ def evaluate_persona_admin_posture(user: Any) -> None:
 
 def _hydrate_profile_from_link(request: HttpRequest, target_did: str) -> dict[str, str]:
     """Fail-open profile lookup against ``iyou_link`` ``/api/deck/by-did/<did>/``."""
+    if not getattr(settings, "IYOU_LINK_BY_DID_ENABLED", True):
+        return {}
     result: dict[str, str] = {"handle": "", "display_name": "", "nip05": "", "avatar_url": "", "nostr_pubkey_hex": ""}
     if _requests is None or not target_did:
         return result
