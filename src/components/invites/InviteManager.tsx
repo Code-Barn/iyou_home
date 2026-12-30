@@ -39,6 +39,8 @@ import type {
   InviteRecord,
   InviteTier,
   IssuerStatus,
+  PeerContact,
+  StewardDelegationResult,
 } from "../../lib/types";
 import {
   GENESIS_BADGE_TOOLTIP,
@@ -132,12 +134,14 @@ export function resolveInviteStatus(token: Pick<InviteRecord, "status" | "uses_c
 
 const ROLE_LABEL: Record<InviteTier, string> = {
   admin: "Admin",
+  steward: "Founding Steward",
   member: "Member",
   guest: "Guest",
 };
 
 const ROLE_STYLE: Record<InviteTier, CSSProperties> = {
   admin: badgeTone("genesis"),
+  steward: badgeTone("info"),
   member: badgeTone("ok"),
   guest: badgeTone("neutral"),
 };
@@ -223,11 +227,25 @@ export default function InviteManager() {
   // Issuer standing inputs: contact book size and the operator-tunable
   // threshold. None of this is a developer affordance — the enclave enforces
   // the real policy; this only decides what the panel has to show.
-  const [contacts, setContacts] = useState<{ peer_id: string }[]>([]);
+  const [contacts, setContacts] = useState<Pick<PeerContact, "peer_id" | "display_name">[]>([]);
   const [thresholdDraft, setThresholdDraft] = useState<number | null>(null);
   const [thresholdSaved, setThresholdSaved] = useState<number | null>(null);
   const [thresholdError, setThresholdError] = useState<string | null>(null);
   const [savingThreshold, setSavingThreshold] = useState(false);
+
+  // Admin / Network Seeding: promote a friend to Founding Steward.
+  const [stewardFriendDid, setStewardFriendDid] = useState("");
+  const [stewardValidDays, setStewardValidDays] = useState<number>(90);
+  const [mintingSteward, setMintingSteward] = useState(false);
+  const [stewardMintError, setStewardMintError] = useState<string | null>(null);
+  const [mintedStewardVc, setMintedStewardVc] = useState<StewardDelegationResult | null>(null);
+  const [copiedStewardVc, setCopiedStewardVc] = useState(false);
+
+  // Import Steward Credential: paste a signed StewardDelegation JSON VC.
+  const [stewardImportJson, setStewardImportJson] = useState("");
+  const [importingSteward, setImportingSteward] = useState(false);
+  const [stewardImportError, setStewardImportError] = useState<string | null>(null);
+  const [stewardImportSuccess, setStewardImportSuccess] = useState<string | null>(null);
 
   const contactCount = contacts.length;
   const threshold = clampThreshold(issuer?.vetting?.min_contacts_required ?? 5);
@@ -273,8 +291,8 @@ export default function InviteManager() {
         invoke<IssuerStatus>("get_issuer_status"),
         invoke<InviteRecord[]>("list_invites"),
         // Best-effort: drives the "root identity with an empty contact book"
-        // bootstrap case. The enclave also computes this server-side.
-        invoke<{ peer_id: string }[]>("list_contacts").catch(() => []),
+        // bootstrap case and contact picker for Founding Steward promotion.
+        invoke<Pick<PeerContact, "peer_id" | "display_name">[]>("list_contacts").catch(() => []),
       ]);
       setIssuer(status);
       setInvites(records ?? []);
@@ -486,6 +504,74 @@ export default function InviteManager() {
     }
   };
 
+  const handleMintStewardDelegation = async () => {
+    const trimmed = stewardFriendDid.trim();
+    if (!trimmed) {
+      setStewardMintError("Enter a friend's did:key:z6Mk... DID or select a contact.");
+      return;
+    }
+    setMintingSteward(true);
+    setStewardMintError(null);
+    setMintedStewardVc(null);
+    setCopiedStewardVc(false);
+    try {
+      const result = await invoke<StewardDelegationResult>("mint_steward_delegation", {
+        friendDid: trimmed,
+        validDays: Math.max(1, Math.min(365, stewardValidDays || 90)),
+      });
+      setMintedStewardVc(result);
+    } catch (err) {
+      setStewardMintError(String(err));
+    } finally {
+      setMintingSteward(false);
+    }
+  };
+
+  const handleCopyStewardVc = async () => {
+    if (!mintedStewardVc?.vc_json) return;
+    try {
+      await writeText(mintedStewardVc.vc_json);
+      setCopiedStewardVc(true);
+      setTimeout(() => setCopiedStewardVc(false), 1800);
+    } catch {
+      try {
+        await navigator.clipboard.writeText(mintedStewardVc.vc_json);
+        setCopiedStewardVc(true);
+        setTimeout(() => setCopiedStewardVc(false), 1800);
+      } catch {
+        // clipboard unavailable
+      }
+    }
+  };
+
+  const handleImportStewardCredential = async () => {
+    const raw = stewardImportJson.trim();
+    if (!raw) {
+      setStewardImportError("Paste a signed StewardDelegation JSON credential first.");
+      return;
+    }
+    setImportingSteward(true);
+    setStewardImportError(null);
+    setStewardImportSuccess(null);
+    try {
+      const updated = await invoke<IssuerStatus>("import_steward_credential", {
+        credentialJson: raw,
+      });
+      if (updated) {
+        setIssuer(updated);
+      }
+      setStewardImportJson("");
+      setStewardImportSuccess(
+        "Founding Steward credential verified and saved. Steward invite minting is now active.",
+      );
+      await refresh();
+    } catch (err) {
+      setStewardImportError(String(err));
+    } finally {
+      setImportingSteward(false);
+    }
+  };
+
   const quotaLabel = (): string => {
     if (!issuer) return "…";
     return quota.label;
@@ -603,7 +689,9 @@ export default function InviteManager() {
                 data-testid={badge.testId}
                 title={badge.tooltip}
                 style={{
-                  ...badgeTone("genesis"),
+                  ...(standing.is_steward && !standing.is_admin
+                    ? badgeTone("info")
+                    : badgeTone("genesis")),
                   fontSize: "0.72rem",
                   padding: "0.15rem 0.55rem",
                   borderRadius: "999px",
@@ -644,6 +732,219 @@ export default function InviteManager() {
           {error}
         </div>
       )}
+
+      {/* Network Seeding & Founding Stewards */}
+      <details
+        data-testid="steward-seeding-section"
+        style={{
+          marginBottom: "1rem",
+          padding: "0.65rem 0.85rem",
+          borderRadius: "8px",
+          background: tone("surface-sunken", "#f9fafb"),
+          border: `1px solid ${tone("border", "#e5e7eb")}`,
+        }}
+      >
+        <summary
+          data-testid="steward-seeding-summary"
+          style={{
+            cursor: "pointer",
+            fontSize: "0.84rem",
+            fontWeight: 700,
+            color: tone("text", "#0f172a"),
+          }}
+        >
+          {"\uD83C\uDF31"} Network Seeding &amp; Founding Stewards
+        </summary>
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.9rem", marginTop: "0.75rem" }}>
+          {(standing.is_admin || standing.is_genesis) && (
+            <div
+              data-testid="steward-promote-panel"
+              style={{
+                padding: "0.75rem",
+                borderRadius: "8px",
+                background: tone("surface", "#ffffff"),
+                border: `1px solid ${tone("border", "#e5e7eb")}`,
+              }}
+            >
+              <div style={{ fontSize: "0.84rem", fontWeight: 700, color: tone("text", "#0f172a"), marginBottom: "0.25rem" }}>
+                Promote Friend to Founding Steward
+              </div>
+              <p style={{ fontSize: "0.76rem", color: tone("text-muted", "#6b7280"), margin: "0 0 0.6rem" }}>
+                Mint a signed StewardDelegation credential (up to 25 uses/invite, 10 invites per 30 days) and register their DID as a Steward.
+              </p>
+
+              {contacts.length > 0 && (
+                <label style={{ display: "block", fontSize: "0.78rem", fontWeight: 600, color: tone("text", "#0f172a"), marginBottom: "0.5rem" }}>
+                  Select from contacts (optional)
+                  <select
+                    data-testid="steward-contact-picker"
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) setStewardFriendDid(e.target.value);
+                    }}
+                    style={{ display: "block", width: "100%", marginTop: "0.25rem", fontSize: "0.8rem" }}
+                  >
+                    <option value="">Choose a contact…</option>
+                    {contacts.map((c) => (
+                      <option key={c.peer_id} value={c.peer_id}>
+                        {c.display_name ? `${c.display_name} (${shortNonce(c.peer_id)})` : c.peer_id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "flex-end" }}>
+                <label style={{ flex: 2, minWidth: 220, fontSize: "0.78rem", fontWeight: 600, color: tone("text", "#0f172a") }}>
+                  Friend DID
+                  <input
+                    type="text"
+                    data-testid="steward-friend-did-input"
+                    value={stewardFriendDid}
+                    onChange={(e) => setStewardFriendDid(e.target.value)}
+                    placeholder="did:key:z6Mk..."
+                    style={{
+                      display: "block",
+                      width: "100%",
+                      marginTop: "0.25rem",
+                      fontSize: "0.8rem",
+                      fontFamily: "monospace",
+                      boxSizing: "border-box",
+                    }}
+                  />
+                </label>
+                <label style={{ width: 110, fontSize: "0.78rem", fontWeight: 600, color: tone("text", "#0f172a") }}>
+                  Valid days
+                  <input
+                    type="number"
+                    data-testid="steward-valid-days-input"
+                    min={1}
+                    max={365}
+                    value={stewardValidDays}
+                    onChange={(e) => setStewardValidDays(Math.max(1, Math.min(365, Number(e.target.value) || 90)))}
+                    style={{ display: "block", width: "100%", marginTop: "0.25rem", fontSize: "0.8rem", boxSizing: "border-box" }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  data-testid="steward-mint-btn"
+                  onClick={() => void handleMintStewardDelegation()}
+                  disabled={mintingSteward}
+                  style={{ fontSize: "0.8rem", padding: "0.4rem 0.75rem" }}
+                >
+                  {mintingSteward ? "Signing…" : "Mint Steward Credential"}
+                </button>
+              </div>
+
+              {stewardMintError && (
+                <div
+                  data-testid="steward-mint-error"
+                  style={{ ...NOTICE_STYLE, ...badgeTone("danger"), marginTop: "0.6rem", marginBottom: 0 }}
+                >
+                  {stewardMintError}
+                </div>
+              )}
+
+              {mintedStewardVc && (
+                <div style={{ marginTop: "0.65rem" }}>
+                  <div style={{ fontSize: "0.76rem", fontWeight: 600, color: tone("text", "#0f172a"), marginBottom: "0.3rem" }}>
+                    Signed StewardDelegation Credential (share with friend):
+                  </div>
+                  <textarea
+                    data-testid="steward-minted-vc-json"
+                    readOnly
+                    rows={5}
+                    value={mintedStewardVc.vc_json}
+                    style={{
+                      width: "100%",
+                      fontFamily: "monospace",
+                      fontSize: "0.68rem",
+                      padding: "0.45rem",
+                      borderRadius: "6px",
+                      border: `1px solid ${tone("border", "#d1d5db")}`,
+                      background: tone("surface-sunken", "#f9fafb"),
+                      color: tone("text", "#0f172a"),
+                      boxSizing: "border-box",
+                    }}
+                  />
+                  <div style={{ marginTop: "0.4rem" }}>
+                    <button
+                      type="button"
+                      data-testid="steward-copy-vc-btn"
+                      onClick={() => void handleCopyStewardVc()}
+                      style={{ fontSize: "0.78rem" }}
+                    >
+                      {copiedStewardVc ? "✓ Copied Credential" : "Copy Steward Credential"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div
+            data-testid="steward-import-panel"
+            style={{
+              padding: "0.75rem",
+              borderRadius: "8px",
+              background: tone("surface", "#ffffff"),
+              border: `1px solid ${tone("border", "#e5e7eb")}`,
+            }}
+          >
+            <div style={{ fontSize: "0.84rem", fontWeight: 700, color: tone("text", "#0f172a"), marginBottom: "0.25rem" }}>
+              Import Steward Credential
+            </div>
+            <p style={{ fontSize: "0.76rem", color: tone("text-muted", "#6b7280"), margin: "0 0 0.5rem" }}>
+              Paste a signed StewardDelegation JSON credential from a Network Administrator to enable Founding Steward invite minting.
+            </p>
+            <textarea
+              data-testid="steward-import-textarea"
+              rows={4}
+              value={stewardImportJson}
+              onChange={(e) => setStewardImportJson(e.target.value)}
+              placeholder='{"@context":["https://www.w3.org/2018/credentials/v1"],"type":["VerifiableCredential","StewardDelegation"],...}'
+              style={{
+                width: "100%",
+                fontFamily: "monospace",
+                fontSize: "0.7rem",
+                padding: "0.45rem",
+                borderRadius: "6px",
+                border: `1px solid ${tone("border", "#d1d5db")}`,
+                background: tone("surface-sunken", "#f9fafb"),
+                color: tone("text", "#0f172a"),
+                boxSizing: "border-box",
+              }}
+            />
+            <div style={{ marginTop: "0.45rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
+              <button
+                type="button"
+                data-testid="steward-import-btn"
+                onClick={() => void handleImportStewardCredential()}
+                disabled={importingSteward}
+                style={{ fontSize: "0.8rem", padding: "0.4rem 0.75rem" }}
+              >
+                {importingSteward ? "Verifying…" : "Import Steward Credential"}
+              </button>
+            </div>
+            {stewardImportError && (
+              <div
+                data-testid="steward-import-error"
+                style={{ ...NOTICE_STYLE, ...badgeTone("danger"), marginTop: "0.55rem", marginBottom: 0 }}
+              >
+                {stewardImportError}
+              </div>
+            )}
+            {stewardImportSuccess && (
+              <div
+                data-testid="steward-import-success"
+                style={{ ...NOTICE_STYLE, ...badgeTone("ok"), marginTop: "0.55rem", marginBottom: 0 }}
+              >
+                ✓ {stewardImportSuccess}
+              </div>
+            )}
+          </div>
+        </div>
+      </details>
 
       {/* Issued token ledger */}
       <div style={{ overflowX: "auto" }}>
@@ -909,11 +1210,13 @@ export default function InviteManager() {
                 <h3 style={{ margin: "0 0 0.25rem", fontSize: "1.05rem", color: tone("text", "#0f172a") }}>
                   Issue Invite
                 </h3>
-                <p style={{ fontSize: "0.8rem", color: tone("text-muted", "#6b7280"), margin: "0 0 1rem" }}>
+                  <p style={{ fontSize: "0.8rem", color: tone("text-muted", "#6b7280"), margin: "0 0 1rem" }}>
                   Mint a signed capability token bound to your Level 1 identity.
                   {quota.limit === null
                     ? " No 30-day issuance quota applies to you."
-                    : ` Members: ≤ ${quota.limit} per rolling 30 days, member tier only.`}
+                    : standing.is_steward
+                      ? ` Founding Stewards: ≤ ${quota.limit} per rolling 30 days (up to ${maxUsesLimitValue} uses per invite).`
+                      : ` Members: ≤ ${quota.limit} per rolling 30 days, member tier only.`}
                 </p>
 
                 {/* Standing summary. A waived issuer gets a capability badge; an
@@ -925,7 +1228,9 @@ export default function InviteManager() {
                       data-testid="invite-modal-standing-badge"
                       title={badge.tooltip}
                       style={{
-                        ...badgeTone("genesis"),
+                        ...(standing.is_steward && !standing.is_genesis && !standing.is_admin
+                          ? badgeTone("info")
+                          : badgeTone("genesis")),
                         display: "inline-block",
                         fontSize: "0.78rem",
                         padding: "0.25rem 0.65rem",
@@ -1100,6 +1405,19 @@ export default function InviteManager() {
                       }}
                     >
                       Community-scale codes enabled for Genesis / Operator
+                    </span>
+                  )}
+                  {standing.is_steward && !standing.is_genesis && !standing.is_admin && maxUsesLimitValue > 4 && (
+                    <span
+                      data-testid="invite-max-uses-hint"
+                      style={{
+                        alignSelf: "flex-end",
+                        fontSize: "0.74rem",
+                        color: tone("text-muted", "#6b7280"),
+                        marginBottom: "1.35rem",
+                      }}
+                    >
+                      Founding Steward delegation active (up to {maxUsesLimitValue} uses)
                     </span>
                   )}
                   <label style={{ fontSize: "0.85rem", fontWeight: 600, flex: 1 }}>

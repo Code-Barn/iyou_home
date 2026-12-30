@@ -52,9 +52,10 @@
 //! after the fact cannot launder Sybil volume back into a fresh budget.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -71,6 +72,8 @@ use tauri::{AppHandle, Manager};
 pub const TOKEN_VERSION: u8 = 1;
 /// Member issuance cap per rolling 30-day window.
 pub const MEMBER_MONTHLY_QUOTA: u32 = 3;
+/// Founding Steward issuance cap per rolling 30-day window.
+pub const STEWARD_MONTHLY_QUOTA: u32 = 10;
 /// Member vetting: account must be older than 14 days.
 pub const MEMBER_ACCOUNT_AGE_DAYS: i64 = 14;
 /// Member vetting: default mutual-contact requirement (5).
@@ -92,10 +95,14 @@ pub const MIN_CONTACTS_THRESHOLD_FLOOR: usize = 1;
 pub const MAX_CONTACTS_THRESHOLD_CEILING: usize = 50;
 /// Upper bound on `valid_days` when minting (RFC §5.1: expiry ≤ 90 d).
 pub const MAX_VALID_DAYS: u64 = 90;
+/// Upper bound on `valid_days` when minting a `StewardDelegation` VC.
+pub const MAX_STEWARD_DELEGATION_DAYS: u64 = 365;
 /// `max_uses` clamp for ordinary peer issuers (RFC §5.1: shared family tokens
 /// ≤ 4). Genesis/Admin identities mint community-scale codes and are held to
 /// `MAX_USES_PER_TOKEN_GENESIS` instead — see `max_uses_limit_for`.
 pub const MAX_USES_PER_TOKEN: u32 = 4;
+/// `max_uses` ceiling for Founding Stewards (delegated network seeders).
+pub const MAX_USES_PER_TOKEN_STEWARD: u32 = 25;
 /// `max_uses` ceiling for Genesis / Operator issuers, who mint community-scale
 /// onboarding codes (e.g. a 10–50 use campus or mesh invite).
 ///
@@ -103,6 +110,8 @@ pub const MAX_USES_PER_TOKEN: u32 = 4;
 /// the link can consume a use. Issuers minting community codes should treat the
 /// QR/link as a secret and prefer short `valid_days`.
 pub const MAX_USES_PER_TOKEN_GENESIS: u32 = 100;
+/// W3C Verifiable Credential type name for delegated Founding Stewards.
+pub const STEWARD_DELEGATION_VC_TYPE: &str = "StewardDelegation";
 /// Airlock landing page for scannable invites.
 ///
 /// QR codes and share links point at an absolute HTTPS URL rather than the raw
@@ -116,11 +125,12 @@ pub const NONCE_MIN_BYTES: usize = 16;
 // ---------- wire types ----------
 
 /// Issuer / invite role. Wire values are the lowercase variant names:
-/// "admin" | "member" | "guest".
+/// "admin" | "steward" | "member" | "guest".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InviteTier {
     Admin,
+    Steward,
     Member,
     Guest,
 }
@@ -129,10 +139,11 @@ impl InviteTier {
     pub fn parse(s: &str) -> Result<InviteTier, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "admin" => Ok(InviteTier::Admin),
+            "steward" => Ok(InviteTier::Steward),
             "member" => Ok(InviteTier::Member),
             "guest" => Ok(InviteTier::Guest),
             other => Err(format!(
-                "Unknown invite tier '{}' (expected admin | member | guest)",
+                "Unknown invite tier '{}' (expected admin | steward | member | guest)",
                 other
             )),
         }
@@ -141,6 +152,7 @@ impl InviteTier {
     pub fn as_str(&self) -> &'static str {
         match self {
             InviteTier::Admin => "admin",
+            InviteTier::Steward => "steward",
             InviteTier::Member => "member",
             InviteTier::Guest => "guest",
         }
@@ -160,7 +172,7 @@ pub struct InviteCapabilityToken {
     pub nonce: String,
     pub max_uses: u32,
     pub uses_count: u32,
-    /// "admin" | "member" | "guest".
+    /// "admin" | "steward" | "member" | "guest".
     pub tier: String,
     pub created_at: u64,
     pub expires_at: u64,
@@ -169,6 +181,21 @@ pub struct InviteCapabilityToken {
     /// the signed payload.
     #[serde(default)]
     pub signature: String,
+    /// Active W3C `StewardDelegation` VC embedded when minted under delegated
+    /// Founding Steward standing so `iyou_idp` can verify the delegation chain.
+    /// Omitted when `None` so standard tokens remain byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_vc: Option<serde_json::Value>,
+}
+
+/// Signed W3C `StewardDelegation` credential handoff returned when an Admin
+/// promotes a friend to Founding Steward.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StewardDelegationResult {
+    pub vc_json: String,
+    pub subject_did: String,
+    pub issuer_did: String,
+    pub expires_at: u64,
 }
 
 /// Outcome of a token gate evaluation. `reason` carries the RFC-002 denial
@@ -230,6 +257,12 @@ pub struct VettingStatus {
     /// account-age and mutual-contact gates, which are otherwise impossible to
     /// satisfy during first-run bootstrap.
     pub is_genesis: bool,
+    /// True when the issuer has Founding Steward standing (either `steward` in
+    /// `invites.db` or a valid, unexpired `StewardDelegation` VC in the vault).
+    pub is_steward: bool,
+    /// True specifically when the vault holds a valid, unexpired
+    /// `StewardDelegation` VC bound to the active DID.
+    pub has_steward_credential: bool,
     /// Human-readable explanation of why the mutual-vetting gate is not being
     /// applied, or `None` when ordinary vetting is in force.
     pub bypass_reason: Option<String>,
@@ -381,11 +414,27 @@ pub fn clamp_min_contacts(value: u32) -> usize {
     )
 }
 
-/// Effective `max_uses` ceiling for an issuer: community-scale for Genesis /
-/// Operator, RFC-002's family-token bound of 4 for everyone else.
+/// Effective `max_uses` ceiling for an issuer: community-scale (100) for
+/// Genesis / Operator, Founding Steward bound (25) for Stewards, and RFC-002's
+/// family-token bound of 4 for ordinary peers.
+#[allow(dead_code)]
 pub fn max_uses_limit_for(snapshot: &VettingSnapshot) -> u32 {
     if snapshot.is_genesis {
         MAX_USES_PER_TOKEN_GENESIS
+    } else if snapshot.is_steward {
+        MAX_USES_PER_TOKEN_STEWARD
+    } else {
+        MAX_USES_PER_TOKEN
+    }
+}
+
+/// Role-aware `max_uses` ceiling: `Admin` and `Genesis` get 100, `Steward` (DB
+/// role or valid `StewardDelegation` VC) gets 25, ordinary `Member` gets 4.
+pub fn max_uses_limit_for_role(role: InviteTier, snapshot: &VettingSnapshot) -> u32 {
+    if role == InviteTier::Admin || snapshot.is_genesis {
+        MAX_USES_PER_TOKEN_GENESIS
+    } else if role == InviteTier::Steward || snapshot.is_steward {
+        MAX_USES_PER_TOKEN_STEWARD
     } else {
         MAX_USES_PER_TOKEN
     }
@@ -440,6 +489,9 @@ pub struct VettingSnapshot {
     /// True when the issuer is the vault's root / Genesis identity. Genesis
     /// issuers are exempt from the account-age and mutual-contact gates.
     pub is_genesis: bool,
+    /// True when the issuer has Founding Steward standing (via `invites.db`
+    /// role `steward` or a valid, unexpired `StewardDelegation` VC).
+    pub is_steward: bool,
 }
 
 impl Default for VettingSnapshot {
@@ -450,6 +502,7 @@ impl Default for VettingSnapshot {
             active_moderation_flags: 0,
             min_contacts_required: MEMBER_MIN_CONTACTS,
             is_genesis: false,
+            is_steward: false,
         }
     }
 }
@@ -458,31 +511,38 @@ impl Default for VettingSnapshot {
 /// `None` when ordinary vetting is in force. Surfaced verbatim to the UI so
 /// the operator sees *why* issuance is permitted rather than a silent hole.
 pub fn genesis_bypass_reason(snapshot: &VettingSnapshot) -> Option<String> {
-    if !snapshot.is_genesis {
-        return None;
+    if snapshot.is_genesis {
+        return Some(format!(
+            "Operator bootstrap mode: mutual vetting bypassed (Genesis / Operator identity, {} contact(s) — threshold {} not applied)",
+            snapshot.contact_count, snapshot.min_contacts_required
+        ));
     }
-    Some(format!(
-        "Operator bootstrap mode: mutual vetting bypassed (Genesis / Operator identity, {} contact(s) — threshold {} not applied)",
-        snapshot.contact_count, snapshot.min_contacts_required
-    ))
+    if snapshot.is_steward {
+        return Some(format!(
+            "Founding Steward delegation active: mutual vetting waived ({} contact(s), up to {} uses/token, {} tokens/30d)",
+            snapshot.contact_count, MAX_USES_PER_TOKEN_STEWARD, STEWARD_MONTHLY_QUOTA
+        ));
+    }
+    None
 }
 
 /// Member vetting: account age > 14 days, ≥ `min_contacts_required` contacts,
 /// 0 flags.
 ///
-/// Genesis / Operator issuers bypass the account-age and mutual-contact gates
-/// (see `enforce_issuance_policy`) but are **never** exempt from the
-/// moderation-flag gate: a flagged identity stops issuing regardless of tier.
+/// Genesis / Operator and Founding Steward issuers bypass the account-age and
+/// mutual-contact gates (see `enforce_issuance_policy`) but are **never**
+/// exempt from the moderation-flag gate: a flagged identity stops issuing
+/// regardless of tier.
 pub fn member_eligible(snapshot: &VettingSnapshot, now: u64) -> Result<(), String> {
-    // Safety gate first, and it applies to everyone including Genesis: an
-    // issuer carrying active moderation flags must not mint.
+    // Safety gate first, and it applies to everyone including Genesis/Steward:
+    // an issuer carrying active moderation flags must not mint.
     if snapshot.active_moderation_flags > 0 {
         return Err(format!(
             "Member vetting: issuer has {} active moderation flags",
             snapshot.active_moderation_flags
         ));
     }
-    if snapshot.is_genesis {
+    if snapshot.is_genesis || snapshot.is_steward {
         return Ok(());
     }
     let age_days = ((now as i64).saturating_sub(snapshot.joined_unix)) / 86_400;
@@ -509,17 +569,15 @@ pub fn member_eligible(snapshot: &VettingSnapshot, now: u64) -> Result<(), Strin
 /// UI as `IssuerStatus::issuance_quota_limit`, so the enclave and the modal
 /// can never disagree about whether a cap is in force.
 ///
-/// **Uncapped issuers:**
-///   * `Admin` — an explicit `issuers` registry entry (unlimited, any tier).
-///   * Genesis / Operator — the vault's root identity. The rolling quota is a
-///     Sybil control aimed at *ordinary peers*; applied literally it deadlocks
-///     the operator the same way mutual vetting would, since the root
-///     identity is precisely the party that has to keep onboarding people.
-///     See `enforce_issuance_policy` — the tier and moderation gates are
-///     untouched by this waiver.
+/// **Tier ceilings:**
+///   * `Admin` / Genesis — `None` (unlimited).
+///   * `Steward` (role or valid `StewardDelegation` VC) — `Some(10)`.
+///   * Ordinary `Member` — `Some(3)`.
 pub fn issuance_quota_limit(role: InviteTier, snapshot: &VettingSnapshot) -> Option<u32> {
     if role == InviteTier::Admin || snapshot.is_genesis {
         None
+    } else if role == InviteTier::Steward || snapshot.is_steward {
+        Some(STEWARD_MONTHLY_QUOTA)
     } else {
         Some(MEMBER_MONTHLY_QUOTA)
     }
@@ -550,10 +608,33 @@ pub fn enforce_issuance_policy(
     vetting: &VettingSnapshot,
     now: u64,
 ) -> Result<(), String> {
+    // Moderation-flag safety gate applies strictly across ALL tiers.
+    if vetting.active_moderation_flags > 0 {
+        return Err(format!(
+            "Member vetting: issuer has {} active moderation flags",
+            vetting.active_moderation_flags
+        ));
+    }
+
     match caller_role {
         InviteTier::Guest => Err("Guest issuers cannot mint invite tokens".to_string()),
         InviteTier::Admin => {
-            // Pre-vetted operators: unlimited issuance of any tier.
+            // Pre-vetted operators: unlimited issuance of any tier (0 moderation flags already verified).
+            Ok(())
+        }
+        InviteTier::Steward => {
+            if requested != InviteTier::Member {
+                return Err(format!(
+                    "Stewards may only mint member-tier invites ({} tokens require an admin issuer)",
+                    requested.as_str()
+                ));
+            }
+            // Founding Stewards bypass account-age and mutual-contact gates,
+            // subject to the Steward rolling 30-day quota (10 tokens) unless Genesis.
+            if !vetting.is_genesis {
+                let effective_limit = quota_limit.or(Some(STEWARD_MONTHLY_QUOTA));
+                check_issuance_quota(used_last_30d, effective_limit)?;
+            }
             Ok(())
         }
         InviteTier::Member => {
@@ -569,11 +650,279 @@ pub fn enforce_issuance_policy(
             // `quota_limit` argument so the waiver holds even for a caller that
             // passes a stale `Some(MEMBER_MONTHLY_QUOTA)`.
             if !vetting.is_genesis {
-                check_issuance_quota(used_last_30d, quota_limit)?;
+                let effective_limit = if vetting.is_steward {
+                    quota_limit.or(Some(STEWARD_MONTHLY_QUOTA))
+                } else {
+                    quota_limit
+                };
+                check_issuance_quota(used_last_30d, effective_limit)?;
             }
             Ok(())
         }
     }
+}
+
+// ---------- StewardDelegation W3C Verifiable Credential ----------
+
+/// Mint and sign a W3C `StewardDelegation` Verifiable Credential delegating
+/// Founding Steward invite privileges (`max_uses <= 25`, `10` tokens / 30d) to
+/// `subject_did` (`did:key:z6Mk...`).
+pub fn mint_steward_delegation_vc(
+    signing_key: &SigningKey,
+    issuer_did: &str,
+    subject_did: &str,
+    valid_days: u64,
+    now: u64,
+) -> Result<StewardDelegationResult, String> {
+    let issuer = issuer_did.trim();
+    let subject = subject_did.trim();
+    if issuer.is_empty() {
+        return Err("Issuer DID must not be empty".to_string());
+    }
+    if subject.is_empty() {
+        return Err("Friend DID must not be empty".to_string());
+    }
+    // Validate both DIDs are well-formed Ed25519 did:key URIs.
+    let _ = did_to_verifying_key(issuer)?;
+    let _ = did_to_verifying_key(subject)
+        .map_err(|e| format!("Invalid friend DID '{}': {}", subject, e))?;
+    if subject == issuer {
+        return Err("Cannot mint a StewardDelegation credential to yourself".to_string());
+    }
+
+    let clamped_days = valid_days.clamp(1, MAX_STEWARD_DELEGATION_DAYS);
+    let expires_at = now.saturating_add(clamped_days.saturating_mul(86_400));
+
+    let issuance_dt = DateTime::<Utc>::from_timestamp(now as i64, 0)
+        .ok_or_else(|| "Invalid issuance timestamp".to_string())?;
+    let expiry_dt = DateTime::<Utc>::from_timestamp(expires_at as i64, 0)
+        .ok_or_else(|| "Invalid expiration timestamp".to_string())?;
+
+    let payload = serde_json::json!({
+        "@context": ["https://www.w3.org/2018/credentials/v1"],
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": ["VerifiableCredential", STEWARD_DELEGATION_VC_TYPE],
+        "issuer": issuer,
+        "issuanceDate": issuance_dt.to_rfc3339(),
+        "expirationDate": expiry_dt.to_rfc3339(),
+        "credentialSubject": {
+            "id": subject,
+            "role": "steward",
+            "maxUsesPerToken": MAX_USES_PER_TOKEN_STEWARD,
+            "monthlyQuota": STEWARD_MONTHLY_QUOTA
+        }
+    });
+
+    let key_b58 = bs58::encode(signing_key.to_bytes()).into_string();
+    let vc_json = did_rust::issue_vc(&payload.to_string(), issuer, &key_b58)
+        .map_err(|e| format!("Failed to sign StewardDelegation credential: {}", e))?;
+
+    Ok(StewardDelegationResult {
+        vc_json,
+        subject_did: subject.to_string(),
+        issuer_did: issuer.to_string(),
+        expires_at,
+    })
+}
+
+/// Verify a W3C `StewardDelegation` Verifiable Credential fail-closed:
+/// 1. Valid JSON object with `@context` and `type` containing both
+///    `"VerifiableCredential"` and `"StewardDelegation"`.
+/// 2. `issuer` is a valid Ed25519 `did:key:z6Mk...` and != `expected_subject_did`
+///    (prevents self-signed delegation forgery).
+/// 3. `credentialSubject.id` matches `expected_subject_did`.
+/// 4. `expirationDate` is present, valid RFC-3339, and strictly greater than `now`.
+/// 5. Cryptographic signature verifies via `did_rust::verify_vc`, and if
+///    `proof.verificationMethod` is present it is bound to `issuer`.
+/// 6. Signer authority:
+///    - When `trusted_admin_dids` is `Some(admins)`, `issuer` MUST appear in `admins`.
+///    - When `conn` is `Some(db)`, if `issuer` has an explicit row in `issuers`
+///      whose role is NOT `admin` (e.g. `member` or `guest`), reject fail-closed.
+pub fn verify_steward_delegation_vc(
+    vc_json: &str,
+    expected_subject_did: &str,
+    now: u64,
+    trusted_admin_dids: Option<&[String]>,
+    conn: Option<&Connection>,
+) -> Result<serde_json::Value, String> {
+    let trimmed = vc_json.trim();
+    if trimmed.is_empty() {
+        return Err("StewardDelegation credential JSON must not be empty".to_string());
+    }
+    let vc: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Invalid StewardDelegation JSON: {}", e))?;
+
+    if vc.get("@context").is_none() {
+        return Err("StewardDelegation missing '@context'".to_string());
+    }
+
+    let types: Vec<&str> = match vc.get("type") {
+        Some(serde_json::Value::Array(arr)) => {
+            arr.iter().filter_map(|v| v.as_str()).collect()
+        }
+        Some(serde_json::Value::String(s)) => vec![s.as_str()],
+        _ => return Err("StewardDelegation missing 'type'".to_string()),
+    };
+    if !types.contains(&"VerifiableCredential") || !types.contains(&STEWARD_DELEGATION_VC_TYPE) {
+        return Err(
+            "Credential 'type' must include both 'VerifiableCredential' and 'StewardDelegation'"
+                .to_string(),
+        );
+    }
+
+    let issuer = match vc.get("issuer") {
+        Some(serde_json::Value::String(s)) => s.trim(),
+        Some(serde_json::Value::Object(obj)) => obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or(""),
+        _ => "",
+    };
+    if issuer.is_empty() {
+        return Err("StewardDelegation missing 'issuer' DID".to_string());
+    }
+    let _ = did_to_verifying_key(issuer)
+        .map_err(|e| format!("StewardDelegation issuer is not a valid Ed25519 did:key: {}", e))?;
+
+    let subject = vc
+        .get("credentialSubject")
+        .and_then(|s| s.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if subject.is_empty() {
+        return Err("StewardDelegation missing 'credentialSubject.id'".to_string());
+    }
+    if subject != expected_subject_did.trim() {
+        return Err(format!(
+            "StewardDelegation subject '{}' does not match active identity '{}'",
+            subject,
+            expected_subject_did.trim()
+        ));
+    }
+    if issuer == subject {
+        return Err(
+            "StewardDelegation cannot be self-signed (issuer matches subject DID)".to_string(),
+        );
+    }
+
+    // Expiration check (fail-closed if missing, malformed, or expired).
+    let exp_str = vc
+        .get("expirationDate")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "StewardDelegation missing required 'expirationDate'".to_string())?;
+    let exp_dt = DateTime::parse_from_rfc3339(exp_str)
+        .map_err(|e| format!("StewardDelegation has invalid 'expirationDate': {}", e))?;
+    if exp_dt.timestamp() <= now as i64 {
+        return Err("StewardDelegation credential has expired".to_string());
+    }
+
+    // Verify proof object & bind verificationMethod to issuer DID.
+    let proof = vc
+        .get("proof")
+        .and_then(|p| p.as_object())
+        .ok_or_else(|| "StewardDelegation missing cryptographic 'proof'".to_string())?;
+    if let Some(vm) = proof.get("verificationMethod").and_then(|v| v.as_str()) {
+        let vm_did = vm.split('#').next().unwrap_or("");
+        if vm_did != issuer {
+            return Err(
+                "StewardDelegation proof verificationMethod does not match issuer DID".to_string(),
+            );
+        }
+    }
+
+    // Cryptographic signature verification via did_rust.
+    let verification_raw = did_rust::verify_vc(trimmed);
+    let verification: serde_json::Value = serde_json::from_str(&verification_raw)
+        .map_err(|_| "Failed to parse StewardDelegation verification result".to_string())?;
+    if !verification["valid"].as_bool().unwrap_or(false) {
+        return Err(format!(
+            "StewardDelegation signature verification failed: {}",
+            verification["error"].as_str().unwrap_or("invalid signature")
+        ));
+    }
+
+    // Authority check: explicit trusted Admin/Genesis DID list when provided.
+    if let Some(admins) = trusted_admin_dids {
+        if !admins.iter().any(|a| a.trim() == issuer) {
+            return Err(format!(
+                "StewardDelegation issuer '{}' is not an authorized Admin / Genesis DID",
+                issuer
+            ));
+        }
+    }
+
+    // If the local registry explicitly records the issuer with a non-Admin role,
+    // reject fail-closed (never honor a StewardDelegation signed by a known Guest/Member).
+    if let Some(db) = conn {
+        if let Ok(Some(recorded_role)) = db
+            .query_row(
+                "SELECT role FROM issuers WHERE did = ?1",
+                params![issuer],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            if InviteTier::parse(&recorded_role).ok() != Some(InviteTier::Admin) {
+                return Err(format!(
+                    "StewardDelegation issuer '{}' holds non-admin role '{}'",
+                    issuer, recorded_role
+                ));
+            }
+        }
+    }
+
+    Ok(vc)
+}
+
+/// Scan the vault's credentials for a valid, unexpired `StewardDelegation` VC
+/// issued to `subject_did`. Returns the parsed VC JSON object on match.
+pub fn find_active_steward_delegation_vc_in_vault(
+    vault: &crate::vault::VaultStore,
+    subject_did: &str,
+    now: u64,
+    trusted_admin_dids: Option<&[String]>,
+    conn: Option<&Connection>,
+) -> Option<serde_json::Value> {
+    let target_did = subject_did.trim();
+    if target_did.is_empty() {
+        return None;
+    }
+    for profile in &vault.profiles {
+        for cred in &profile.credentials {
+            if cred.credential_type != STEWARD_DELEGATION_VC_TYPE
+                && !cred.raw_payload.contains(STEWARD_DELEGATION_VC_TYPE)
+            {
+                continue;
+            }
+            if let Ok(valid_vc) = verify_steward_delegation_vc(
+                &cred.raw_payload,
+                target_did,
+                now,
+                trusted_admin_dids,
+                conn,
+            ) {
+                return Some(valid_vc);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve an active `StewardDelegation` VC for `subject_did` from the app vault.
+pub fn find_active_steward_delegation_vc(
+    app: &AppHandle,
+    subject_did: &str,
+    conn: Option<&Connection>,
+    now: u64,
+) -> Option<serde_json::Value> {
+    let Ok(vault) = crate::vault::load_vault(app) else {
+        return None;
+    };
+    find_active_steward_delegation_vc_in_vault(&vault, subject_did, now, None, conn)
 }
 
 /// Resolve whether `did` is the vault's root / Genesis (operator) identity.
@@ -630,8 +979,24 @@ pub fn synthesize_vetting_snapshot(app: &AppHandle) -> VettingSnapshot {
         clamp_min_contacts(crate::load_preferences(app).invite_min_contacts);
     // Genesis is evaluated against the *active* L1 DID — the same identity
     // `mint_invite_token` signs with, resolved via the shared helper.
-    let is_genesis = crate::resolve_profile_keypair(app, None)
-        .map(|(_, did)| is_genesis_identity(app, &did))
+    let active_did = crate::resolve_profile_keypair(app, None)
+        .map(|(_, did)| did)
+        .ok();
+    let is_genesis = active_did
+        .as_deref()
+        .map(|did| is_genesis_identity(app, did))
+        .unwrap_or(false);
+    let is_steward = active_did
+        .as_deref()
+        .map(|did| {
+            let conn = invites_connection(app).ok();
+            let db_steward = conn
+                .as_ref()
+                .map(|c| resolve_issuer_role(c, did) == InviteTier::Steward)
+                .unwrap_or(false);
+            db_steward
+                || find_active_steward_delegation_vc(app, did, conn.as_ref(), unix_now()).is_some()
+        })
         .unwrap_or(false);
     VettingSnapshot {
         joined_unix,
@@ -639,12 +1004,15 @@ pub fn synthesize_vetting_snapshot(app: &AppHandle) -> VettingSnapshot {
         active_moderation_flags: 0,
         min_contacts_required,
         is_genesis,
+        is_steward,
     }
 }
 
 // ---------- SQLite ledger ----------
 
 /// Mandated DDL from RFC-002 §4 plus the local token/issuer stores.
+/// Includes an idempotent migration upgrading legacy `issuers` tables whose
+/// `CHECK` constraint did not yet include `'steward'`.
 pub fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         r#"
@@ -677,12 +1045,44 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         );
         CREATE TABLE IF NOT EXISTS issuers (
             did        TEXT PRIMARY KEY,
-            role       TEXT NOT NULL CHECK (role IN ('admin','member','guest')),
+            role       TEXT NOT NULL CHECK (role IN ('admin','steward','member','guest')),
             updated_at INTEGER NOT NULL
         );
         "#,
     )
-    .map_err(|e| format!("Failed to init invite ledger schema: {}", e))
+    .map_err(|e| format!("Failed to init invite ledger schema: {}", e))?;
+
+    // Migrate pre-existing `issuers` tables created before the `'steward'` role existed.
+    let existing_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'issuers'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to inspect issuers schema: {}", e))?;
+    if let Some(sql) = existing_sql {
+        if !sql.contains("'steward'") {
+            conn.execute_batch(
+                r#"
+                BEGIN;
+                CREATE TABLE issuers_migrated (
+                    did        TEXT PRIMARY KEY,
+                    role       TEXT NOT NULL CHECK (role IN ('admin','steward','member','guest')),
+                    updated_at INTEGER NOT NULL
+                );
+                INSERT INTO issuers_migrated (did, role, updated_at)
+                    SELECT did, role, updated_at FROM issuers;
+                DROP TABLE issuers;
+                ALTER TABLE issuers_migrated RENAME TO issuers;
+                COMMIT;
+                "#,
+            )
+            .map_err(|e| format!("Failed to migrate issuers table for steward role: {}", e))?;
+        }
+    }
+
+    Ok(())
 }
 
 pub fn invites_db_path(app: &AppHandle) -> PathBuf {
@@ -694,17 +1094,54 @@ pub fn invites_db_path(app: &AppHandle) -> PathBuf {
     path
 }
 
-/// Open (creating if needed) the invite ledger database.
-pub fn invites_connection(app: &AppHandle) -> Result<Connection, String> {
-    let path = invites_db_path(app);
+/// Open (creating if needed) an invite ledger database at `path`.
+pub fn invites_connection_at_path(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create invite ledger directory: {}", e))?;
     }
-    let conn = Connection::open(&path)
+    let conn = Connection::open(path)
         .map_err(|e| format!("Failed to open invite ledger: {}", e))?;
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
     init_schema(&conn)?;
     Ok(conn)
+}
+
+/// Open (creating if needed) the invite ledger database.
+pub fn invites_connection(app: &AppHandle) -> Result<Connection, String> {
+    invites_connection_at_path(&invites_db_path(app))
+}
+
+/// Auto-enroll the vault's primary Level 1 persona (`profile_id == "primary"`,
+/// `level == 1`, `!is_system_reserved`) as `admin` in `invites.db` inside
+/// `data_dir` so freshly bootstrapped or regenerated vaults immediately have
+/// unrestricted operator standing at `0` contacts and `0d` account age.
+pub fn enroll_primary_admin_at_dir(
+    data_dir: &Path,
+    vault: &crate::vault::VaultStore,
+) -> Result<Option<String>, String> {
+    let Some(primary) = vault.profiles.iter().find(|p| {
+        p.profile_id == crate::vault::DEFAULT_PERSONA_PROFILE_ID
+            && p.level == 1
+            && !p.is_system_reserved
+    }) else {
+        return Ok(None);
+    };
+    let conn = invites_connection_at_path(&data_dir.join("invites.db"))?;
+    set_issuer_role_in_db(&conn, &primary.did, InviteTier::Admin)?;
+    Ok(Some(primary.did.clone()))
+}
+
+/// AppHandle wrapper for `enroll_primary_admin_at_dir`.
+pub fn enroll_primary_admin(
+    app: &AppHandle,
+    vault: &crate::vault::VaultStore,
+) -> Result<Option<String>, String> {
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    enroll_primary_admin_at_dir(&data_dir, vault)
 }
 
 /// Record a minted token in both the referral graph and the token store.
@@ -1087,9 +1524,39 @@ pub fn mint_invite_token(
     scope: Vec<String>,
     satellite_id: Option<String>,
 ) -> Result<InviteCapabilityToken, String> {
-    let vetting = synthesize_vetting_snapshot(app);
+    let now = unix_now();
+    let mut vetting = synthesize_vetting_snapshot(app);
     let mut conn = invites_connection(app)?;
-    mint_token_core(
+    if !issuer_did.is_empty() && is_genesis_identity(app, issuer_did) {
+        vetting.is_genesis = true;
+        // Ensure active primary L1 identity is enrolled as Admin in invites.db.
+        let has_row: bool = conn
+            .query_row(
+                "SELECT 1 FROM issuers WHERE did = ?1",
+                params![issuer_did],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap_or(None)
+            .is_some();
+        if !has_row {
+            let _ = set_issuer_role_in_db(&conn, issuer_did, InviteTier::Admin);
+        }
+    }
+    let active_delegation_vc =
+        find_active_steward_delegation_vc(app, issuer_did, Some(&conn), now);
+    let db_role = resolve_issuer_role(&conn, issuer_did);
+    if db_role == InviteTier::Steward || active_delegation_vc.is_some() {
+        vetting.is_steward = true;
+    }
+    // Embed the active StewardDelegation VC in Airlock invite payloads when
+    // minted under Steward standing so iyou_idp can verify delegated seeders.
+    let embed_vc = if !vetting.is_genesis && db_role != InviteTier::Admin {
+        active_delegation_vc
+    } else {
+        None
+    };
+    mint_token_core_with_delegation(
         &mut conn,
         signing_key,
         issuer_did,
@@ -1099,11 +1566,13 @@ pub fn mint_invite_token(
         scope,
         satellite_id,
         &vetting,
-        unix_now(),
+        now,
+        embed_vc,
     )
 }
 
 /// Testable core of `mint_invite_token` with injected connection/snapshot/now.
+#[cfg(test)]
 pub(crate) fn mint_token_core(
     conn: &mut Connection,
     signing_key: &SigningKey,
@@ -1116,8 +1585,39 @@ pub(crate) fn mint_token_core(
     vetting: &VettingSnapshot,
     now: u64,
 ) -> Result<InviteCapabilityToken, String> {
+    mint_token_core_with_delegation(
+        conn,
+        signing_key,
+        issuer_did,
+        tier,
+        max_uses,
+        valid_days,
+        scope,
+        satellite_id,
+        vetting,
+        now,
+        None,
+    )
+}
+
+/// Full testable core supporting an optional embedded W3C `StewardDelegation` VC.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mint_token_core_with_delegation(
+    conn: &mut Connection,
+    signing_key: &SigningKey,
+    issuer_did: &str,
+    tier: &str,
+    max_uses: u32,
+    valid_days: u64,
+    scope: Vec<String>,
+    satellite_id: Option<String>,
+    vetting: &VettingSnapshot,
+    now: u64,
+    delegation_vc: Option<serde_json::Value>,
+) -> Result<InviteCapabilityToken, String> {
     let requested = InviteTier::parse(tier)?;
-    let max_uses_limit = max_uses_limit_for(vetting);
+    let role = resolve_issuer_role(conn, issuer_did);
+    let max_uses_limit = max_uses_limit_for_role(role, vetting);
     if max_uses == 0 || max_uses > max_uses_limit {
         return Err(format!(
             "max_uses must be between 1 and {}",
@@ -1126,10 +1626,9 @@ pub(crate) fn mint_token_core(
     }
     let valid_days = valid_days.clamp(1, MAX_VALID_DAYS);
 
-    let role = resolve_issuer_role(conn, issuer_did);
     let used_last_30d = quota_used_last_30d(conn, issuer_did, now);
-    // Single authority for the cap: `None` (unlimited) for `Admin` registry
-    // entries and for the Genesis / Operator identity, `Some(3)` otherwise.
+    // Single authority for the cap: `None` (unlimited) for `Admin` / Genesis,
+    // `Some(10)` for `Steward`, `Some(3)` for ordinary members.
     let quota_limit = issuance_quota_limit(role, vetting);
     enforce_issuance_policy(role, requested, used_last_30d, quota_limit, vetting, now)?;
 
@@ -1145,6 +1644,7 @@ pub(crate) fn mint_token_core(
         expires_at: now.saturating_add(valid_days.saturating_mul(86_400)),
         scope,
         signature: String::new(),
+        delegation_vc,
     };
     let signature = sign_token(&token, signing_key)?;
     token.signature = signature;
@@ -1158,39 +1658,70 @@ pub(crate) fn mint_token_core(
 pub fn issuer_status(app: &AppHandle, did: &str) -> Result<IssuerStatus, String> {
     let conn = invites_connection(app)?;
     let now = unix_now();
-    let role = resolve_issuer_role(&conn, did);
-    let quota_used_last_30d = quota_used_last_30d(&conn, did, now);
     let mut snapshot = synthesize_vetting_snapshot(app);
     // `did` is resolved by the caller from the active persona; trust that
     // parameter over the independently-synthesized active DID so the badge can
     // never disagree with the identity the mint command would use.
     if !did.is_empty() {
         snapshot.is_genesis = snapshot.is_genesis || is_genesis_identity(app, did);
+        if snapshot.is_genesis {
+            let has_row: bool = conn
+                .query_row(
+                    "SELECT 1 FROM issuers WHERE did = ?1",
+                    params![did],
+                    |_| Ok(()),
+                )
+                .optional()
+                .unwrap_or(None)
+                .is_some();
+            if !has_row {
+                let _ = set_issuer_role_in_db(&conn, did, InviteTier::Admin);
+            }
+        }
     }
+    let db_role = resolve_issuer_role(&conn, did);
+    let has_steward_credential =
+        find_active_steward_delegation_vc(app, did, Some(&conn), now).is_some();
+    let is_steward = db_role == InviteTier::Steward || has_steward_credential;
+    snapshot.is_steward = is_steward;
+
+    // Effective role surfaced to the UI: promotes an ordinary `Member` who
+    // holds a valid `StewardDelegation` VC to `"steward"` without overwriting
+    // an `Admin` or explicit `Guest` role.
+    let effective_role = if db_role == InviteTier::Member && has_steward_credential {
+        InviteTier::Steward
+    } else {
+        db_role
+    };
+
+    let quota_used_last_30d = quota_used_last_30d(&conn, did, now);
     let age_days = (((now as i64).saturating_sub(snapshot.joined_unix)) / 86_400).max(0);
     let account_age_ok = age_days > MEMBER_ACCOUNT_AGE_DAYS;
     let contacts_ok = snapshot.contact_count >= snapshot.min_contacts_required;
     let flags_ok = snapshot.active_moderation_flags == 0;
     let bypass_reason = genesis_bypass_reason(&snapshot);
-    // Genesis and Admin issuers skip the age/contact gates entirely. Moderation
-    // flags are never waived for anyone.
+    // Genesis, Admin, and Steward issuers skip the age/contact gates entirely.
+    // Moderation flags are never waived for anyone.
     let is_genesis = snapshot.is_genesis;
-    let bypassed = is_genesis || role == InviteTier::Admin;
+    let bypassed = is_genesis
+        || effective_role == InviteTier::Admin
+        || effective_role == InviteTier::Steward
+        || is_steward;
     let eligible = flags_ok && (bypassed || (account_age_ok && contacts_ok));
     let contacts_remaining =
         (snapshot.min_contacts_required as i64) - (snapshot.contact_count as i64);
-    // Resolved after the Genesis / Admin promotion above so the surfaced cap
-    // matches the identity the mint command would actually use.
-    let issuance_quota_limit = issuance_quota_limit(role, &snapshot);
+    // Resolved after the Genesis / Admin / Steward standing check above so the
+    // surfaced cap matches the identity the mint command would actually use.
+    let issuance_quota_limit = issuance_quota_limit(effective_role, &snapshot);
     Ok(IssuerStatus {
         did: did.to_string(),
-        role: role.as_str().to_string(),
+        role: effective_role.as_str().to_string(),
         quota_used_last_30d,
         // Legacy numeric projection of `issuance_quota_limit`, where 0 encodes
         // "unlimited" (Admin and Genesis / Operator).
         quota_limit: issuance_quota_limit.unwrap_or(0),
         issuance_quota_limit,
-        max_uses_limit: max_uses_limit_for(&snapshot),
+        max_uses_limit: max_uses_limit_for_role(effective_role, &snapshot),
         vetting: VettingStatus {
             account_age_days: age_days,
             contact_count: snapshot.contact_count,
@@ -1202,6 +1733,8 @@ pub fn issuer_status(app: &AppHandle, did: &str) -> Result<IssuerStatus, String>
             flags_ok,
             eligible,
             is_genesis,
+            is_steward,
+            has_steward_credential,
             bypass_reason,
         },
     })
@@ -1237,6 +1770,7 @@ mod tests {
             expires_at: 1_710_000_000,
             scope: vec!["join".to_string()],
             signature: String::new(),
+            delegation_vc: None,
         }
     }
 
@@ -1439,6 +1973,7 @@ mod tests {
             active_moderation_flags: 0,
             min_contacts_required: MEMBER_MIN_CONTACTS,
             is_genesis: true,
+            ..Default::default()
         };
         assert_eq!(member_eligible(&genesis, now), Ok(()));
         assert!(enforce_issuance_policy(
@@ -1477,6 +2012,7 @@ mod tests {
             active_moderation_flags: 2,
             min_contacts_required: MEMBER_MIN_CONTACTS,
             is_genesis: true,
+            ..Default::default()
         };
         let err = member_eligible(&flagged_genesis, now).unwrap_err();
         assert!(err.contains("moderation"), "unexpected: {}", err);
@@ -1563,6 +2099,7 @@ mod tests {
             active_moderation_flags: 0,
             min_contacts_required: MEMBER_MIN_CONTACTS,
             is_genesis: true,
+            ..Default::default()
         };
         assert_eq!(issuance_quota_limit(InviteTier::Member, &genesis), None);
 
@@ -1814,6 +2351,7 @@ mod tests {
             active_moderation_flags: 0,
             min_contacts_required: MEMBER_MIN_CONTACTS,
             is_genesis: false,
+            ..Default::default()
         };
         // Default threshold of 5 rejects a 3-contact issuer.
         let err = member_eligible(&base, now).unwrap_err();
@@ -1876,6 +2414,7 @@ mod tests {
             active_moderation_flags: 0,
             min_contacts_required: MEMBER_MIN_CONTACTS,
             is_genesis: true,
+            ..Default::default()
         };
         let token = mint_token_core(
             &mut conn,
@@ -2288,5 +2827,410 @@ mod tests {
         assert!(!is_genesis_identity_in_vault(&vault, &burner_did));
         assert!(!is_genesis_identity_in_vault(&vault, &retired_did));
         assert!(!is_genesis_identity_in_vault(&vault, "did:key:z6Mkunknown"));
+    }
+
+    #[test]
+    fn fresh_vault_bootstrap_auto_enrolls_primary_admin_and_mints_at_zero_contacts() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "iyou_invite_auto_admin_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let vault_path = tmp_dir.join("vault.json");
+
+        // Bootstrapping a brand-new vault must automatically enroll primary L1 as `admin`.
+        let vault = crate::vault::load_or_bootstrap_vault_at_path(&vault_path)
+            .expect("bootstrap fresh vault");
+        let anchor = vault
+            .get_profile_by_id(crate::vault::ANCHOR_PROFILE_ID)
+            .expect("anchor");
+        let primary = vault
+            .get_profile_by_id(crate::vault::DEFAULT_PERSONA_PROFILE_ID)
+            .expect("primary");
+
+        let mut conn =
+            invites_connection_at_path(&tmp_dir.join("invites.db")).expect("open invites.db");
+        assert_eq!(resolve_issuer_role(&conn, &primary.did), InviteTier::Admin);
+        assert_eq!(resolve_issuer_role(&conn, &anchor.did), InviteTier::Member);
+
+        // Brand-new account: 0 contacts, 0d account age.
+        let now = now();
+        let fresh_snapshot = VettingSnapshot {
+            joined_unix: now as i64,
+            contact_count: 0,
+            active_moderation_flags: 0,
+            min_contacts_required: MEMBER_MIN_CONTACTS,
+            is_genesis: true,
+            is_steward: false,
+        };
+        let kp = crate::vault::get_profile_keypair(&vault, &primary.profile_id)
+            .expect("primary keypair");
+
+        // Mints member and community-scale admin invites with 0 contacts / 0d age.
+        let member_invite = mint_token_core(
+            &mut conn,
+            &kp.signing_key,
+            &primary.did,
+            "member",
+            50,
+            30,
+            vec!["join".to_string()],
+            None,
+            &fresh_snapshot,
+            now,
+        )
+        .expect("auto-enrolled primary admin must mint member invite at 0 contacts");
+        assert_eq!(member_invite.max_uses, 50);
+        assert!(verify_token_signature(&member_invite).is_ok());
+
+        let admin_invite = mint_token_core(
+            &mut conn,
+            &kp.signing_key,
+            &primary.did,
+            "admin",
+            10,
+            30,
+            vec!["join".to_string()],
+            None,
+            &fresh_snapshot,
+            now,
+        )
+        .expect("auto-enrolled primary admin must mint admin invite at 0 contacts");
+        assert_eq!(admin_invite.tier, "admin");
+        assert!(verify_token_signature(&admin_invite).is_ok());
+
+        // Safety gate: moderation flags are strictly enforced even for Admin.
+        let flagged_admin = VettingSnapshot {
+            active_moderation_flags: 1,
+            ..fresh_snapshot
+        };
+        let err = mint_token_core(
+            &mut conn,
+            &kp.signing_key,
+            &primary.did,
+            "member",
+            1,
+            30,
+            vec!["join".to_string()],
+            None,
+            &flagged_admin,
+            now,
+        )
+        .unwrap_err();
+        assert!(err.contains("moderation flags"), "unexpected: {}", err);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn steward_delegation_vc_bypasses_vetting_up_to_25_uses_and_embeds_vc() {
+        let admin_kp = crate::vault::derive_deterministic_keypair(&[0x11; 32], 1);
+        let friend_seed = [0x22; 32];
+        let friend_kp = crate::vault::derive_deterministic_keypair(&friend_seed, 1);
+        let mut friend_vault = crate::vault::VaultStore {
+            root_seed_base58: bs58::encode(friend_seed).into_string(),
+            profiles: crate::vault::initial_profiles(&friend_seed),
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+
+        let mut conn = mem_db();
+        set_issuer_role_in_db(&conn, &admin_kp.did, InviteTier::Admin).expect("seed admin");
+
+        let now = unix_now();
+        let delegation = mint_steward_delegation_vc(
+            &admin_kp.signing_key,
+            &admin_kp.did,
+            &friend_kp.did,
+            90,
+            now,
+        )
+        .expect("mint StewardDelegation VC");
+
+        // Verify VC and import into friend's vault.
+        let verified = verify_steward_delegation_vc(
+            &delegation.vc_json,
+            &friend_kp.did,
+            now + 60,
+            Some(&[admin_kp.did.clone()]),
+            Some(&conn),
+        )
+        .expect("valid StewardDelegation VC must verify");
+        crate::vault::add_credential_to_profile(
+            &mut friend_vault,
+            crate::vault::DEFAULT_PERSONA_PROFILE_ID,
+            verified.clone(),
+        )
+        .expect("store StewardDelegation VC in friend vault");
+
+        // Vault scan locates the active StewardDelegation VC.
+        let found_vc = find_active_steward_delegation_vc_in_vault(
+            &friend_vault,
+            &friend_kp.did,
+            now + 60,
+            Some(&[admin_kp.did.clone()]),
+            Some(&conn),
+        )
+        .expect("must find active StewardDelegation VC in vault");
+
+        // Friend has 0 contacts, 0d account age, and is NOT Genesis — ordinary vetting fails,
+        // but StewardDelegation standing waives age/contacts up to max_uses=25 and 10 tokens/30d.
+        let unvetted_member = VettingSnapshot {
+            joined_unix: now as i64,
+            contact_count: 0,
+            active_moderation_flags: 0,
+            min_contacts_required: MEMBER_MIN_CONTACTS,
+            is_genesis: false,
+            is_steward: false,
+        };
+        assert!(member_eligible(&unvetted_member, now + 60).is_err());
+
+        let steward_snapshot = VettingSnapshot {
+            is_steward: true,
+            ..unvetted_member
+        };
+        assert_eq!(member_eligible(&steward_snapshot, now + 60), Ok(()));
+        assert_eq!(
+            max_uses_limit_for_role(InviteTier::Member, &steward_snapshot),
+            MAX_USES_PER_TOKEN_STEWARD
+        );
+        assert_eq!(
+            issuance_quota_limit(InviteTier::Member, &steward_snapshot),
+            Some(STEWARD_MONTHLY_QUOTA)
+        );
+
+        // Exceeding max_uses=25 is rejected.
+        let over_uses_err = mint_token_core_with_delegation(
+            &mut conn,
+            &friend_kp.signing_key,
+            &friend_kp.did,
+            "member",
+            26,
+            30,
+            vec!["join".to_string()],
+            None,
+            &steward_snapshot,
+            now + 60,
+            Some(found_vc.clone()),
+        )
+        .unwrap_err();
+        assert!(
+            over_uses_err.contains("between 1 and 25"),
+            "unexpected: {}",
+            over_uses_err
+        );
+
+        // Minting up to 10 tokens with max_uses=25 succeeds and embeds the StewardDelegation VC.
+        let mut first_token = None;
+        for i in 1..=10 {
+            let tok = mint_token_core_with_delegation(
+                &mut conn,
+                &friend_kp.signing_key,
+                &friend_kp.did,
+                "member",
+                25,
+                30,
+                vec!["join".to_string()],
+                None,
+                &steward_snapshot,
+                now + 60,
+                Some(found_vc.clone()),
+            )
+            .unwrap_or_else(|e| panic!("steward token {} must mint: {}", i, e));
+            assert_eq!(tok.max_uses, 25);
+            assert!(verify_token_signature(&tok).is_ok());
+            assert_eq!(tok.delegation_vc.as_ref(), Some(&found_vc));
+            if first_token.is_none() {
+                first_token = Some(tok);
+            }
+        }
+
+        // Embedded StewardDelegation VC fits inside an Airlock QR payload.
+        let token_json = serde_json::to_string(&first_token.unwrap()).expect("serialize");
+        let qr = render_invite_qr_payload(&token_json)
+            .expect("steward invite with embedded VC must fit in QR");
+        assert!(qr.qr_data_url.starts_with("data:image/png;base64,"));
+
+        // 11th token in 30-day rolling window is rejected.
+        let quota_err = mint_token_core_with_delegation(
+            &mut conn,
+            &friend_kp.signing_key,
+            &friend_kp.did,
+            "member",
+            5,
+            30,
+            vec!["join".to_string()],
+            None,
+            &steward_snapshot,
+            now + 60,
+            Some(found_vc.clone()),
+        )
+        .unwrap_err();
+        assert!(
+            quota_err.contains("quota exhausted (10 of 10 used)"),
+            "unexpected: {}",
+            quota_err
+        );
+
+        // Moderation flags still block a Steward issuer.
+        let flagged_steward = VettingSnapshot {
+            active_moderation_flags: 1,
+            ..steward_snapshot
+        };
+        let flag_err = member_eligible(&flagged_steward, now + 60).unwrap_err();
+        assert!(flag_err.contains("moderation flags"), "unexpected: {}", flag_err);
+    }
+
+    #[test]
+    fn steward_delegation_vc_rejects_expired_forged_self_signed_and_wrong_subject() {
+        let admin_kp = crate::vault::derive_deterministic_keypair(&[0x31; 32], 1);
+        let friend_kp = crate::vault::derive_deterministic_keypair(&[0x32; 32], 1);
+        let attacker_kp = crate::vault::derive_deterministic_keypair(&[0x33; 32], 1);
+        let now = unix_now();
+
+        let delegation = mint_steward_delegation_vc(
+            &admin_kp.signing_key,
+            &admin_kp.did,
+            &friend_kp.did,
+            10,
+            now,
+        )
+        .expect("mint delegation");
+
+        // 1. Expired VC is rejected fail-closed.
+        let expired_err = verify_steward_delegation_vc(
+            &delegation.vc_json,
+            &friend_kp.did,
+            delegation.expires_at,
+            Some(&[admin_kp.did.clone()]),
+            None,
+        )
+        .unwrap_err();
+        assert!(expired_err.contains("expired"), "unexpected: {}", expired_err);
+
+        // 2. Tampered / forged payload fails cryptographic signature verification.
+        let mut tampered: serde_json::Value =
+            serde_json::from_str(&delegation.vc_json).expect("parse vc");
+        tampered["credentialSubject"]["maxUsesPerToken"] = serde_json::json!(999);
+        let tampered_err = verify_steward_delegation_vc(
+            &tampered.to_string(),
+            &friend_kp.did,
+            now + 60,
+            Some(&[admin_kp.did.clone()]),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            tampered_err.contains("signature verification failed"),
+            "unexpected: {}",
+            tampered_err
+        );
+
+        // 3. Wrong subject DID is rejected.
+        let wrong_subj_err = verify_steward_delegation_vc(
+            &delegation.vc_json,
+            &attacker_kp.did,
+            now + 60,
+            Some(&[admin_kp.did.clone()]),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            wrong_subj_err.contains("does not match active identity"),
+            "unexpected: {}",
+            wrong_subj_err
+        );
+
+        // 4. Forged VC signed by a non-Admin attacker is rejected against trusted admins
+        //    and against a local invites.db where the attacker is a non-admin.
+        let attacker_vc = mint_steward_delegation_vc(
+            &attacker_kp.signing_key,
+            &attacker_kp.did,
+            &friend_kp.did,
+            30,
+            now,
+        )
+        .expect("attacker signs vc");
+        let untrusted_err = verify_steward_delegation_vc(
+            &attacker_vc.vc_json,
+            &friend_kp.did,
+            now + 60,
+            Some(&[admin_kp.did.clone()]),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            untrusted_err.contains("not an authorized Admin"),
+            "unexpected: {}",
+            untrusted_err
+        );
+
+        let conn = mem_db();
+        set_issuer_role_in_db(&conn, &attacker_kp.did, InviteTier::Member).expect("seed member");
+        let non_admin_db_err = verify_steward_delegation_vc(
+            &attacker_vc.vc_json,
+            &friend_kp.did,
+            now + 60,
+            None,
+            Some(&conn),
+        )
+        .unwrap_err();
+        assert!(
+            non_admin_db_err.contains("non-admin role"),
+            "unexpected: {}",
+            non_admin_db_err
+        );
+
+        // 5. Self-signed VC is rejected (cannot mint or verify).
+        assert!(mint_steward_delegation_vc(
+            &friend_kp.signing_key,
+            &friend_kp.did,
+            &friend_kp.did,
+            30,
+            now
+        )
+        .is_err());
+
+        let self_payload = serde_json::json!({
+            "@context": ["https://www.w3.org/2018/credentials/v1"],
+            "id": "urn:uuid:self-signed-test",
+            "type": ["VerifiableCredential", STEWARD_DELEGATION_VC_TYPE],
+            "issuer": friend_kp.did,
+            "issuanceDate": DateTime::<Utc>::from_timestamp(now as i64, 0).unwrap().to_rfc3339(),
+            "expirationDate": DateTime::<Utc>::from_timestamp((now + 86_400) as i64, 0).unwrap().to_rfc3339(),
+            "credentialSubject": { "id": friend_kp.did, "role": "steward" }
+        });
+        let self_key_b58 = bs58::encode(friend_kp.signing_key.to_bytes()).into_string();
+        let self_vc = did_rust::issue_vc(&self_payload.to_string(), &friend_kp.did, &self_key_b58)
+            .expect("sign self vc");
+        let self_err =
+            verify_steward_delegation_vc(&self_vc, &friend_kp.did, now + 60, None, None)
+                .unwrap_err();
+        assert!(self_err.contains("self-signed"), "unexpected: {}", self_err);
+    }
+
+    #[test]
+    fn legacy_issuers_table_migrates_cleanly_to_allow_steward_role() {
+        let conn = Connection::open_in_memory().expect("mem db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE issuers (
+                did        TEXT PRIMARY KEY,
+                role       TEXT NOT NULL CHECK (role IN ('admin','member','guest')),
+                updated_at INTEGER NOT NULL
+            );
+            INSERT INTO issuers (did, role, updated_at) VALUES ('did:key:z6MkOldAdmin', 'admin', 1700000000);
+            "#,
+        )
+        .expect("seed legacy schema");
+
+        init_schema(&conn).expect("migrate legacy issuers schema");
+        assert_eq!(resolve_issuer_role(&conn, "did:key:z6MkOldAdmin"), InviteTier::Admin);
+        set_issuer_role_in_db(&conn, "did:key:z6MkFriend", InviteTier::Steward)
+            .expect("steward role must succeed after migration");
+        assert_eq!(resolve_issuer_role(&conn, "did:key:z6MkFriend"), InviteTier::Steward);
     }
 }

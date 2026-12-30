@@ -1337,9 +1337,11 @@ fn import_did(
             "Imported Identity".to_string(),
         )?;
         vault::save_vault(&app, &vault)?;
+        let _ = invites::enroll_primary_admin(&app, &vault);
         let mut active = state.active_did.lock().unwrap();
         *active = Some(profile.did);
     } else {
+        let _ = invites::enroll_primary_admin(&app, &vault);
         let mut active = state.active_did.lock().unwrap();
         *active = Some(did);
     }
@@ -2353,9 +2355,15 @@ fn get_issuer_status(app: AppHandle) -> Result<invites::IssuerStatus, String> {
     invites::issuer_status(&app, &did)
 }
 
+/// Alias for `get_issuer_status` returning full invite vetting and role standing.
+#[tauri::command]
+fn get_invite_vetting_status(app: AppHandle) -> Result<invites::IssuerStatus, String> {
+    get_issuer_status(app)
+}
+
 /// Operator configuration: upsert an issuer role in the local registry.
 /// This mirrors the RFC-002 node-side `admin_dids` list for the stand-alone
-/// client so Admin tier (unlimited) issuance can be exercised locally.
+/// client so Admin / Steward issuance can be exercised locally.
 #[tauri::command]
 fn set_issuer_role(app: AppHandle, did: String, role: String) -> Result<(), String> {
     if did.trim().is_empty() {
@@ -2364,6 +2372,86 @@ fn set_issuer_role(app: AppHandle, did: String, role: String) -> Result<(), Stri
     let role_enum = invites::InviteTier::parse(&role)?;
     let conn = invites::invites_connection(&app)?;
     invites::set_issuer_role_in_db(&conn, &did, role_enum)
+}
+
+/// Admin / Network Seeding action: mint a signed W3C `StewardDelegation`
+/// Verifiable Credential for `friend_did` (`did:key:z6Mk...`) and record them
+/// as `steward` in `invites.db` so they can seed the network immediately.
+#[tauri::command]
+fn mint_steward_delegation(
+    app: AppHandle,
+    friend_did: String,
+    valid_days: Option<u64>,
+) -> Result<invites::StewardDelegationResult, String> {
+    if crate::enclave_is_locked(&app) {
+        return Err("Enclave is locked. Unlock iyou_home to authorize signing.".to_string());
+    }
+    // Fail closed with 403 Forbidden unless active L1 identity is Admin/Genesis.
+    let admin_did = moderation::require_admin(&app)?;
+    let (signing_key, resolved_did) = resolve_profile_keypair(&app, None)?;
+    if resolved_did != admin_did {
+        return Err("403 Forbidden: active signing key does not match admin DID".to_string());
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let delegation = invites::mint_steward_delegation_vc(
+        &signing_key,
+        &admin_did,
+        &friend_did,
+        valid_days.unwrap_or(90),
+        now,
+    )?;
+
+    let conn = invites::invites_connection(&app)?;
+    invites::set_issuer_role_in_db(&conn, &delegation.subject_did, invites::InviteTier::Steward)?;
+
+    Ok(delegation)
+}
+
+/// Import a signed W3C `StewardDelegation` JSON credential into the active
+/// profile's vault, immediately unlocking Founding Steward invite minting
+/// (`max_uses <= 25`, `10` tokens / 30d, 0-contact / 0d-age waiver).
+#[tauri::command]
+fn import_steward_credential(
+    app: AppHandle,
+    credential_json: String,
+) -> Result<invites::IssuerStatus, String> {
+    if crate::enclave_is_locked(&app) {
+        return Err("Enclave is locked. Unlock iyou_home to import credentials.".to_string());
+    }
+    let mut vault = vault::load_vault(&app).map_err(|e| e.to_string())?;
+    let active_profile = vault::get_active_profile(&vault)?;
+    if active_profile.is_anchor() || active_profile.is_system_reserved {
+        return Err("ERR_AIR_GAP_VIOLATION: Level 0 Anchor cannot hold Steward credentials".to_string());
+    }
+    let active_profile_id = active_profile.profile_id.clone();
+    let active_did = active_profile.did.clone();
+
+    let conn = invites::invites_connection(&app)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let verified_vc = invites::verify_steward_delegation_vc(
+        &credential_json,
+        &active_did,
+        now,
+        None,
+        Some(&conn),
+    )?;
+
+    vault::add_credential_to_profile(&mut vault, &active_profile_id, verified_vc)?;
+    vault::save_vault(&app, &vault)?;
+
+    // Record Steward standing in invites.db unless the caller is already Admin.
+    if invites::resolve_issuer_role(&conn, &active_did) != invites::InviteTier::Admin {
+        let _ = invites::set_issuer_role_in_db(&conn, &active_did, invites::InviteTier::Steward);
+    }
+
+    invites::issuer_status(&app, &active_did)
 }
 
 /// Operator-tunable RFC-002 §5.2 mutual-contact threshold.
@@ -4763,6 +4851,7 @@ fn import_graduated_dependent(
     let new_vault = vault::import_graduated_dependent(&bundle)?;
 
     vault::save_vault(&app, &new_vault)?;
+    let _ = invites::enroll_primary_admin(&app, &new_vault);
     let _ = vault::refresh_persona_cache_from_vault(&app, &new_vault);
 
     // Hydrate in-memory enclave state with the fresh independent root seed.
@@ -4890,6 +4979,7 @@ fn rotate_primary_persona(
     let mut vault = vault::load_vault(&app)?;
     let new_profile = vault::rotate_public_persona(&mut vault)?;
     vault::save_vault(&app, &vault)?;
+    let _ = invites::enroll_primary_admin(&app, &vault);
 
     // Point the active signer at the new primary.
     {
@@ -4936,6 +5026,7 @@ fn bootstrap_from_seed(
     seed_phrase_or_hex: String,
 ) -> Result<String, String> {
     let vault = vault::bootstrap_vault_from_seed(&app, &seed_phrase_or_hex)?;
+    let _ = invites::enroll_primary_admin(&app, &vault);
 
     // Point the active signer and preferences at the canonical L1 primary.
     let persona = vault
@@ -5440,6 +5531,7 @@ fn restore_vault_backup(
 
     // Reload vault into memory so the running state stays consistent.
     if let Ok(v) = vault::load_vault(&app) {
+        let _ = invites::enroll_primary_admin(&app, &v);
         if let Some(profile) = v.public_persona() {
             let mut active = state.active_did.lock().unwrap();
             *active = Some(profile.did.clone());
@@ -6559,7 +6651,10 @@ pub fn run() {
             revoke_invite,
             validate_invite_token,
             get_issuer_status,
+            get_invite_vetting_status,
             set_issuer_role,
+            mint_steward_delegation,
+            import_steward_credential,
             set_vetting_threshold,
             render_invite_qr,
             admin_probe,

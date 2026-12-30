@@ -410,8 +410,8 @@ export interface LocalCaActionResult {
 
 // ---------- Invite Capability Tokens (RFC-002) ----------
 
-/** Issuer / invite tier. Wire values are lowercase: "admin" | "member" | "guest". */
-export type InviteTier = "admin" | "member" | "guest";
+/** Issuer / invite tier. Wire values are lowercase: "admin" | "steward" | "member" | "guest". */
+export type InviteTier = "admin" | "steward" | "member" | "guest";
 
 /** Mirrors the Rust `invites::InviteCapabilityToken` (RFC-002 §3). */
 export interface InviteCapabilityToken {
@@ -429,6 +429,16 @@ export interface InviteCapabilityToken {
   scope: string[];
   /** Base58 Ed25519 signature over SHA-256(canonical payload). */
   signature: string;
+  /** Active W3C StewardDelegation VC embedded when minted under Steward standing. */
+  delegation_vc?: Record<string, unknown> | null;
+}
+
+/** Signed W3C StewardDelegation credential returned by `mint_steward_delegation`. */
+export interface StewardDelegationResult {
+  vc_json: string;
+  subject_did: string;
+  issuer_did: string;
+  expires_at: number;
 }
 
 /** Outcome of the admission-gate preview (`validate_invite_token`). */
@@ -484,6 +494,10 @@ export interface VettingStatus {
    * it cannot be claimed by asserting a DID.
    */
   is_genesis: boolean;
+  /** True when the issuer has Founding Steward standing (role or StewardDelegation VC). */
+  is_steward?: boolean;
+  /** True when the local vault holds a valid, unexpired StewardDelegation VC. */
+  has_steward_credential?: boolean;
   /** Why the mutual-vetting gate is not applied, or null when it is. */
   bypass_reason: string | null;
 }
@@ -534,9 +548,11 @@ export interface InviteIssuanceStanding {
   is_genesis: boolean;
   /** True when the issuer carries an `admin` role in the RFC-002 registry. */
   is_admin: boolean;
+  /** True when the issuer has Founding Steward standing (`steward` role or valid StewardDelegation VC). */
+  is_steward: boolean;
   /** True when a frontend dev build is waiving the gate for convenience. */
   dev_bypass: boolean;
-  /** Tier label to render: "Genesis / Operator", "Admin", or the raw role. */
+  /** Tier label to render: "Genesis / Operator", "Admin", "Founding Steward", or the raw role. */
   tier_label: string;
   /** True when the "Mint & Sign Invite" button should be enabled. */
   can_mint: boolean;

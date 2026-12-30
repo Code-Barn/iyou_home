@@ -1104,6 +1104,11 @@ pub fn bootstrap_vault_from_seed_at_path(
     let seed = parse_root_seed(seed_phrase_or_hex)?;
     let vault = vault_from_seed(&seed);
     save_vault_inner(path, &vault)?;
+    if path.file_name().and_then(|n| n.to_str()) == Some("vault.json") {
+        if let Some(dir) = path.parent() {
+            let _ = crate::invites::enroll_primary_admin_at_dir(dir, &vault);
+        }
+    }
     Ok(vault)
 }
 
@@ -1438,21 +1443,37 @@ pub fn heal_reserved_profiles(vault: &mut VaultStore) -> Result<bool, String> {
 /// vault file does not exist, and self-heals partially-provisioned legacy
 /// vaults (persisting atomically). Corruption and IO faults are returned
 /// as-is — a damaged-but-quarantineable vault is never silently replaced.
+///
+/// Whenever a canonical `vault.json` is initialized or loaded here, the
+/// primary Level 1 persona (`profile_id == "primary"`, `level == 1`,
+/// `!is_system_reserved`) is automatically enrolled as `admin` in the sibling
+/// `invites.db` registry so freshly bootstrapped or regenerated enclaves can
+/// mint invites immediately at 0 contacts and 0d account age.
 pub fn load_or_bootstrap_vault_at_path(path: &Path) -> Result<VaultStore, VaultLoadError> {
-    match load_vault_from_path(path) {
+    let vault = match load_vault_from_path(path) {
         Ok(mut vault) => {
             if heal_reserved_profiles(&mut vault).map_err(VaultLoadError::Io)? {
                 save_vault_inner(path, &vault).map_err(VaultLoadError::Io)?;
             }
-            Ok(vault)
+            vault
         }
-        Err(VaultLoadError::NotFound) => create_vault_at_path(path).map_err(VaultLoadError::Io),
-        Err(other) => Err(other),
+        Err(VaultLoadError::NotFound) => create_vault_at_path(path).map_err(VaultLoadError::Io)?,
+        Err(other) => return Err(other),
+    };
+
+    if path.file_name().and_then(|n| n.to_str()) == Some("vault.json") {
+        if let Some(dir) = path.parent() {
+            let _ = crate::invites::enroll_primary_admin_at_dir(dir, &vault);
+        }
     }
+
+    Ok(vault)
 }
 
 pub fn load_or_bootstrap_vault(app: &AppHandle) -> Result<VaultStore, VaultLoadError> {
-    load_or_bootstrap_vault_at_path(&get_storage_path(app))
+    let vault = load_or_bootstrap_vault_at_path(&get_storage_path(app))?;
+    let _ = crate::invites::enroll_primary_admin(app, &vault);
+    Ok(vault)
 }
 
 /// Generic atomic write: stage to `<name>.tmp` in the same directory,

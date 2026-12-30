@@ -60,6 +60,8 @@ export const MIN_CONTACTS_FLOOR = 1;
 export const MAX_CONTACTS_CEILING = 50;
 /** Mirrors `invites::MAX_USES_PER_TOKEN` (RFC-002 family-token bound). */
 export const MEMBER_MAX_USES = 4;
+/** Mirrors `invites::MAX_USES_PER_TOKEN_STEWARD` (Founding Steward seeder bound). */
+export const STEWARD_MAX_USES = 25;
 /**
  * Mirrors `invites::MAX_USES_PER_TOKEN_GENESIS`. Genesis / Operator issuers mint
  * community-scale onboarding codes, so they are held to a higher ceiling than
@@ -68,6 +70,8 @@ export const MEMBER_MAX_USES = 4;
 export const GENESIS_MAX_USES = 100;
 /** Mirrors `invites::MEMBER_MONTHLY_QUOTA` — the ordinary member issuance cap. */
 export const MEMBER_MONTHLY_QUOTA = 3;
+/** Mirrors `invites::STEWARD_MONTHLY_QUOTA` — the Founding Steward issuance cap. */
+export const STEWARD_MONTHLY_QUOTA = 10;
 /** Mirrors `invites::MEMBER_ACCOUNT_AGE_DAYS`. */
 export const MEMBER_MIN_ACCOUNT_AGE_DAYS = 14;
 
@@ -87,6 +91,10 @@ export const GENESIS_BADGE_TOOLTIP =
 export const ADMIN_BADGE_LABEL = "Network Administrator";
 export const ADMIN_BADGE_TOOLTIP =
   "Registry-managed issuer — unrestricted creation across all tiers.";
+/** Badge shown to a delegated Founding Steward. */
+export const STEWARD_BADGE_LABEL = "Founding Steward";
+export const STEWARD_BADGE_TOOLTIP =
+  "Delegated network seeder — up to 25 uses per invite and 10 invites per 30 days.";
 /** Badge shown only in a `vite dev` build with no waived standing of its own. */
 export const DEV_BADGE_LABEL = "Development Build";
 export const DEV_BADGE_TOOLTIP =
@@ -103,8 +111,7 @@ export interface StandingBadge {
  * The badge describing an issuer's standing, or `null` for an ordinary member
  * whose standing is described by the plain requirements line instead.
  *
- * Genesis wins over Admin: the root identity is a sponsor first, and an Admin
- * registry role is an implementation detail of how it got there.
+ * Genesis wins over Admin, which wins over Founding Steward.
  */
 export function standingBadge(standing: InviteIssuanceStanding): StandingBadge | null {
   if (standing.is_genesis) {
@@ -112,6 +119,9 @@ export function standingBadge(standing: InviteIssuanceStanding): StandingBadge |
   }
   if (standing.is_admin) {
     return { label: ADMIN_BADGE_LABEL, tooltip: ADMIN_BADGE_TOOLTIP, testId: "invite-admin-badge" };
+  }
+  if (standing.is_steward) {
+    return { label: STEWARD_BADGE_LABEL, tooltip: STEWARD_BADGE_TOOLTIP, testId: "invite-steward-badge" };
   }
   // A dev build only claims the badge when nothing stronger applies, so it can
   // never be mistaken for a real standing.
@@ -161,7 +171,9 @@ export function maxUsesLimit(standing: InviteIssuanceStanding, issuer: IssuerSta
   if (typeof reported === "number" && Number.isFinite(reported) && reported >= 1) {
     return Math.trunc(reported);
   }
-  return standing.is_genesis || standing.is_admin ? GENESIS_MAX_USES : MEMBER_MAX_USES;
+  if (standing.is_genesis || standing.is_admin) return GENESIS_MAX_USES;
+  if (standing.is_steward) return STEWARD_MAX_USES;
+  return MEMBER_MAX_USES;
 }
 
 /**
@@ -202,6 +214,8 @@ export function quotaStanding(standing: InviteIssuanceStanding, issuer: IssuerSt
     limit = reported >= 1 ? Math.trunc(reported) : null;
   } else if (standing.is_genesis || standing.is_admin) {
     limit = null;
+  } else if (standing.is_steward) {
+    limit = STEWARD_MONTHLY_QUOTA;
   } else {
     const legacy = issuer?.quota_limit;
     limit =
@@ -241,13 +255,23 @@ export function deriveInviteStanding({
   const vetting = issuer?.vetting;
   const is_admin = issuer?.role === "admin";
   const is_genesis = vetting?.is_genesis === true;
+  const is_steward =
+    issuer?.role === "steward" ||
+    vetting?.is_steward === true ||
+    vetting?.has_steward_credential === true;
   const is_flagged = (vetting?.active_moderation_flags ?? 0) > 0;
 
-  // A root identity bootstrapping an empty contact book is the canonical
-  // chicken-and-egg case: the gate is not merely unmet, it is unsatisfiable.
-  const bypassed = is_admin || is_genesis || devMode;
+  // A root identity bootstrapping an empty contact book, an Admin, or a
+  // delegated Founding Steward waives ordinary age/contact vetting.
+  const bypassed = is_admin || is_genesis || is_steward || devMode;
 
-  const tier_label = is_genesis ? "Genesis / Operator" : is_admin ? "Admin" : null;
+  const tier_label = is_genesis
+    ? "Genesis / Operator"
+    : is_admin
+      ? "Admin"
+      : is_steward
+        ? STEWARD_BADGE_LABEL
+        : null;
 
   // Blocked reasons, evaluated only when no waiver is in force. Mirrors the
   // gate order in `invites::member_eligible`: flags, then age, then contacts.
@@ -273,7 +297,8 @@ export function deriveInviteStanding({
     bypassed,
     is_genesis,
     is_admin,
-    dev_bypass: devMode && !is_admin && !is_genesis,
+    is_steward,
+    dev_bypass: devMode && !is_admin && !is_genesis && !is_steward,
     tier_label: tier_label ?? (issuer?.role ?? "member"),
     can_mint: blocked_reason === null,
     blocked_reason,

@@ -1194,3 +1194,173 @@ describe("InviteManager — dev build affordance", () => {
     expect(screen.getByTestId("invite-submit")).not.toBeDisabled();
   });
 });
+
+describe("InviteManager — Founding Steward promotion & credential import", () => {
+  beforeEach(() => {
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation(defaultHandler);
+    vi.stubEnv("DEV", false);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("lets an Admin/Genesis issuer promote a friend and mint a copyable StewardDelegation VC", async () => {
+    const { writeText } = await import("@tauri-apps/plugin-clipboard-manager");
+    const friendDid = "did:key:z6MkFriend11111111111111111111111111111111";
+    const signedVcJson = JSON.stringify({
+      "@context": ["https://www.w3.org/2018/credentials/v1"],
+      type: ["VerifiableCredential", "StewardDelegation"],
+      issuer: "did:key:z6Mkprimary",
+      credentialSubject: { id: friendDid, role: "steward" },
+    });
+
+    mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_issuer_status") return Promise.resolve(genesisStatus());
+      if (cmd === "list_contacts") {
+        return Promise.resolve([{ peer_id: friendDid, display_name: "Trusted Friend" }]);
+      }
+      if (cmd === "list_invites") return Promise.resolve([]);
+      if (cmd === "mint_steward_delegation") {
+        return Promise.resolve({
+          vc_json: signedVcJson,
+          subject_did: friendDid,
+          issuer_did: "did:key:z6Mkprimary",
+          expires_at: 1800000000,
+        });
+      }
+      return defaultHandler(cmd, args);
+    });
+
+    render(<InviteManager />);
+    await screen.findByTestId("invite-genesis-badge");
+
+    // Pick friend from contacts dropdown and mint StewardDelegation VC.
+    const picker = screen.getByTestId("steward-contact-picker");
+    fireEvent.change(picker, { target: { value: friendDid } });
+    expect(screen.getByTestId("steward-friend-did-input")).toHaveValue(friendDid);
+
+    fireEvent.click(screen.getByTestId("steward-mint-btn"));
+
+    const vcArea = await screen.findByTestId("steward-minted-vc-json");
+    expect((vcArea as HTMLTextAreaElement).value).toContain("StewardDelegation");
+    expect(mockInvoke).toHaveBeenCalledWith("mint_steward_delegation", {
+      friendDid,
+      validDays: 90,
+    });
+
+    fireEvent.click(screen.getByTestId("steward-copy-vc-btn"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(signedVcJson);
+    });
+  });
+
+  it("lets a 0-contact friend import a StewardDelegation VC and immediately unlocks Founding Steward minting", async () => {
+    const unvettedStatus: IssuerStatus = {
+      did: "did:key:z6MkFriend",
+      role: "member",
+      quota_used_last_30d: 0,
+      quota_limit: 3,
+      issuance_quota_limit: 3,
+      max_uses_limit: 4,
+      vetting: {
+        account_age_days: 0,
+        contact_count: 0,
+        min_contacts_required: 5,
+        contacts_remaining: 5,
+        active_moderation_flags: 0,
+        account_age_ok: false,
+        contacts_ok: false,
+        flags_ok: true,
+        eligible: false,
+        is_genesis: false,
+        is_steward: false,
+        has_steward_credential: false,
+        bypass_reason: null,
+      },
+    };
+    const stewardStatus: IssuerStatus = {
+      ...unvettedStatus,
+      role: "steward",
+      quota_limit: 10,
+      issuance_quota_limit: 10,
+      max_uses_limit: 25,
+      vetting: {
+        ...unvettedStatus.vetting,
+        eligible: true,
+        is_steward: true,
+        has_steward_credential: true,
+      },
+    };
+
+    let promoted = false;
+    mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_issuer_status") {
+        return Promise.resolve(promoted ? stewardStatus : unvettedStatus);
+      }
+      if (cmd === "list_contacts") return Promise.resolve([]);
+      if (cmd === "list_invites") return Promise.resolve([]);
+      if (cmd === "import_steward_credential") {
+        promoted = true;
+        return Promise.resolve(stewardStatus);
+      }
+      return defaultHandler(cmd, args);
+    });
+
+    render(<InviteManager />);
+    await waitFor(() => {
+      expect(screen.getByTestId("invite-role")).toHaveTextContent("Member");
+    });
+    expect(screen.queryByTestId("steward-promote-panel")).not.toBeInTheDocument();
+
+    const pastedVc = JSON.stringify({
+      "@context": ["https://www.w3.org/2018/credentials/v1"],
+      type: ["VerifiableCredential", "StewardDelegation"],
+      issuer: "did:key:z6MkAdmin",
+      credentialSubject: { id: "did:key:z6MkFriend", role: "steward" },
+    });
+
+    fireEvent.change(screen.getByTestId("steward-import-textarea"), {
+      target: { value: pastedVc },
+    });
+    fireEvent.click(screen.getByTestId("steward-import-btn"));
+
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("import_steward_credential", {
+        credentialJson: pastedVc,
+      });
+    });
+
+    // Founding Steward badge, 0 / 10 quota, and max_uses up to 25 are unlocked!
+    expect(await screen.findByTestId("invite-steward-badge")).toHaveTextContent("Founding Steward");
+    expect(screen.getByTestId("invite-quota")).toHaveTextContent("0 / 10 used");
+    expect(screen.getByTestId("steward-import-success")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("invite-issue-button"));
+    const maxUsesInput = screen.getByTestId("invite-max-uses") as HTMLInputElement;
+    expect(maxUsesInput).toHaveAttribute("max", "25");
+    expect(screen.getByTestId("invite-submit")).not.toBeDisabled();
+  });
+
+  it("surfaces backend rejection when an invalid or expired Steward credential is imported", async () => {
+    mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "import_steward_credential") {
+        return Promise.reject("StewardDelegation credential has expired");
+      }
+      return defaultHandler(cmd, args);
+    });
+
+    render(<InviteManager />);
+    await screen.findByTestId("invite-role");
+
+    fireEvent.change(screen.getByTestId("steward-import-textarea"), {
+      target: { value: '{"expired":true}' },
+    });
+    fireEvent.click(screen.getByTestId("steward-import-btn"));
+
+    expect(await screen.findByTestId("steward-import-error")).toHaveTextContent(
+      "StewardDelegation credential has expired",
+    );
+  });
+});

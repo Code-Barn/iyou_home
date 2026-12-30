@@ -28,6 +28,10 @@ import {
   MEMBER_MAX_USES,
   MIN_CONTACTS_FLOOR,
   MEMBER_MONTHLY_QUOTA,
+  STEWARD_BADGE_LABEL,
+  STEWARD_BADGE_TOOLTIP,
+  STEWARD_MAX_USES,
+  STEWARD_MONTHLY_QUOTA,
   clampThreshold,
   deriveInviteStanding,
   maxUsesLimit,
@@ -440,5 +444,65 @@ describe("deriveInviteStanding — loading state", () => {
     // No data yet: fail CLOSED rather than enable minting speculatively.
     expect(standing.can_mint).toBe(false);
     expect(standing.blocked_reason).toBe("Verifying issuer standing…");
+  });
+});
+
+describe("deriveInviteStanding — Founding Steward standing", () => {
+  it("grants Founding Steward standing with 0 contacts / 0d age, max_uses=25, and 10/30d quota", () => {
+    const stewardIssuer = issuer(
+      {
+        role: "steward",
+        quota_used_last_30d: 2,
+        quota_limit: STEWARD_MONTHLY_QUOTA,
+        issuance_quota_limit: STEWARD_MONTHLY_QUOTA,
+        max_uses_limit: STEWARD_MAX_USES,
+      },
+      {
+        account_age_days: 0,
+        account_age_ok: false,
+        contact_count: 0,
+        contacts_ok: false,
+        eligible: true,
+        is_genesis: false,
+        is_steward: true,
+        has_steward_credential: true,
+      },
+    );
+
+    const standing = deriveInviteStanding({
+      issuer: stewardIssuer,
+      devMode: false,
+      contactCount: 0,
+    });
+    expect(standing.is_steward).toBe(true);
+    expect(standing.bypassed).toBe(true);
+    expect(standing.can_mint).toBe(true);
+    expect(standing.blocked_reason).toBeNull();
+    expect(standingBadge(standing)).toEqual({
+      label: STEWARD_BADGE_LABEL,
+      tooltip: STEWARD_BADGE_TOOLTIP,
+      testId: "invite-steward-badge",
+    });
+    expect(maxUsesLimit(standing, stewardIssuer)).toBe(25);
+    expect(quotaStanding(standing, stewardIssuer)).toMatchObject({
+      used: 2,
+      limit: 10,
+      exhausted: false,
+      label: "2 / 10 used",
+    });
+  });
+
+  it("still blocks a flagged Founding Steward", () => {
+    const flaggedSteward = issuer(
+      { role: "steward" },
+      { active_moderation_flags: 1, flags_ok: false, is_steward: true },
+    );
+    const standing = deriveInviteStanding({
+      issuer: flaggedSteward,
+      devMode: false,
+      contactCount: 0,
+    });
+    expect(standing.can_mint).toBe(false);
+    expect(standing.blocked_reason).toContain("active moderation flag");
   });
 });
