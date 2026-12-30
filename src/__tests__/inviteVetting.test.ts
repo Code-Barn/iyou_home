@@ -36,6 +36,7 @@ import {
   deriveInviteStanding,
   maxUsesLimit,
   memberRequirements,
+  normalizeAccountAgeDays,
   quotaStanding,
   standingBadge,
 } from "../components/invites/inviteVetting";
@@ -504,5 +505,27 @@ describe("deriveInviteStanding — Founding Steward standing", () => {
     });
     expect(standing.can_mint).toBe(false);
     expect(standing.blocked_reason).toContain("active moderation flag");
+  });
+});
+
+describe("normalizeAccountAgeDays", () => {
+  it("clamps joined_unix == 0 epoch artifacts (e.g. 20817d) and invalid values to 0", () => {
+    expect(normalizeAccountAgeDays(20817, 0)).toBe(0);
+    expect(normalizeAccountAgeDays(20817, 3)).toBe(0);
+    expect(normalizeAccountAgeDays(-5, 0)).toBe(0);
+    expect(normalizeAccountAgeDays(Number.NaN, 0)).toBe(0);
+    expect(normalizeAccountAgeDays(0, 0)).toBe(0);
+    expect(normalizeAccountAgeDays(15, 5)).toBe(15);
+    expect(normalizeAccountAgeDays(60, 6)).toBe(60);
+  });
+
+  it("blocks an unvetted member whose account_age_days is a 20817d epoch artifact", () => {
+    const standing = deriveInviteStanding({
+      issuer: issuer({}, { account_age_days: 20817, account_age_ok: true, contact_count: 0, contacts_ok: false }),
+      devMode: false,
+      contactCount: 0,
+    });
+    expect(standing.can_mint).toBe(false);
+    expect(standing.blocked_reason).toContain("currently 0d");
   });
 });

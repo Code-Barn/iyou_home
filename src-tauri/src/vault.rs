@@ -170,6 +170,19 @@ impl Profile {
     pub fn is_anchor(&self) -> bool {
         self.level == 0 || self.derivation_index == 0
     }
+
+    /// True when this profile is the vault's primary Level 1 operator identity
+    /// (`level == 1 && !is_system_reserved` and either canonical `profile_id == "primary"`,
+    /// legacy `derivation_index == 0`, or standard primary `derivation_index == 1`),
+    /// supporting renamed primary profiles while strictly excluding Level 0
+    /// anchors, retired primaries (`level == 2`), and Level 2+ burners.
+    pub fn is_primary_l1(&self) -> bool {
+        self.level == 1
+            && !self.is_system_reserved
+            && (self.profile_id == DEFAULT_PERSONA_PROFILE_ID
+                || self.derivation_index == 0
+                || self.derivation_index == 1)
+    }
 }
 
 /// Wire-safe public projection of a `Profile` for bridge `profile_sync` /
@@ -299,6 +312,21 @@ pub struct VaultStore {
 }
 
 impl VaultStore {
+    /// Locate the primary Level 1 operator identity eligible for automatic
+    /// `admin` enrollment in `invites.db`, preferring the canonical `"primary"`
+    /// profile id and falling back to any renamed primary L1 profile
+    /// (`level == 1 && !is_system_reserved && (derivation_index == 0 || derivation_index == 1)`).
+    pub fn primary_admin_profile(&self) -> Option<&Profile> {
+        self.profiles
+            .iter()
+            .find(|p| {
+                p.level == 1
+                    && !p.is_system_reserved
+                    && p.profile_id == DEFAULT_PERSONA_PROFILE_ID
+            })
+            .or_else(|| self.profiles.iter().find(|p| p.is_primary_l1()))
+    }
+
     /// The default public-facing identity: first profile at Level 1+ /
     /// derivation index 1+. Never returns the Level 0 anchor.
     pub fn public_persona(&self) -> Option<&Profile> {

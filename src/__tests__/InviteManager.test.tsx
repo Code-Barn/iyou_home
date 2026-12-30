@@ -665,6 +665,9 @@ describe("InviteManager (RFC-002)", () => {
         "surface-sunken",
         "text",
         "text-muted",
+        "warn-bg",
+        "warn-border",
+        "warn-fg",
       ].sort(),
     );
   });
@@ -1362,5 +1365,34 @@ describe("InviteManager — Founding Steward promotion & credential import", () 
     expect(await screen.findByTestId("steward-import-error")).toHaveTextContent(
       "StewardDelegation credential has expired",
     );
+  });
+
+  it("displays 0d instead of 20817d when joined_unix == 0 and only renders Fully Vetted when both age > 14d and contacts pass", async () => {
+    mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_issuer_status") {
+        return Promise.resolve({
+          ...genesisStatus({
+            account_age_days: 20817,
+            account_age_ok: true,
+            contact_count: 0,
+            contacts_ok: false,
+            min_contacts_required: 5,
+            active_moderation_flags: 0,
+            flags_ok: true,
+            is_genesis: true,
+          }),
+          role: "admin",
+        });
+      }
+      if (cmd === "list_contacts") return Promise.resolve([]);
+      if (cmd === "list_invites") return Promise.resolve([]);
+      return defaultHandler(cmd, args);
+    });
+
+    render(<InviteManager />);
+    const standingPill = await screen.findByTestId("invite-standing");
+    expect(standingPill).toHaveTextContent("✗ Under-Vetted (0d · 0/5 mutuals · 0 flags)");
+    expect(standingPill).not.toHaveTextContent("20817d");
+    expect(standingPill).not.toHaveTextContent("Fully Vetted");
   });
 });

@@ -45,11 +45,13 @@ import type {
 import {
   GENESIS_BADGE_TOOLTIP,
   MAX_CONTACTS_CEILING,
+  MEMBER_MIN_ACCOUNT_AGE_DAYS,
   MIN_CONTACTS_FLOOR,
   clampThreshold,
   deriveInviteStanding,
   maxUsesLimit,
   memberRequirements,
+  normalizeAccountAgeDays,
   quotaStanding,
   standingBadge,
 } from "./inviteVetting";
@@ -581,8 +583,11 @@ export default function InviteManager() {
     if (!issuer) return null;
     const v = issuer.vetting;
     const required = v.min_contacts_required ?? 5;
-    const isFullyVetted = standing.bypassed || (v.account_age_ok && v.contacts_ok && v.flags_ok);
+    const ageDays = normalizeAccountAgeDays(v.account_age_days, v.contact_count);
+    const agePass = ageDays > MEMBER_MIN_ACCOUNT_AGE_DAYS;
+    const contactsPass = v.contact_count >= required;
     const isFlagged = !v.flags_ok;
+    const isFullyVetted = !isFlagged && agePass && contactsPass;
 
     let icon = "✓";
     let statusText = "Fully Vetted";
@@ -620,7 +625,7 @@ export default function InviteManager() {
           fontWeight: 700,
         }}
       >
-        {icon} {statusText} ({v.account_age_days}d · {contactsLabel} · {v.active_moderation_flags} flags)
+        {icon} {statusText} ({ageDays}d · {contactsLabel} · {v.active_moderation_flags} flags)
       </span>
     );
   };

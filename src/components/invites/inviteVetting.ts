@@ -74,6 +74,32 @@ export const MEMBER_MONTHLY_QUOTA = 3;
 export const STEWARD_MONTHLY_QUOTA = 10;
 /** Mirrors `invites::MEMBER_ACCOUNT_AGE_DAYS`. */
 export const MEMBER_MIN_ACCOUNT_AGE_DAYS = 14;
+/**
+ * Upper sanity bound above which `account_age_days` is a Unix-epoch artifact
+ * from `joined_unix === 0` (e.g. `Math.floor(now / 86400) ≈ 20817`).
+ */
+const EPOCH_ARTIFACT_AGE_DAYS = 18_000;
+
+/**
+ * Normalize an enclave-reported `account_age_days` value, clamping negative,
+ * non-finite, or Unix-epoch (`joined_unix === 0` → ~20817d) artifacts to `0`.
+ */
+export function normalizeAccountAgeDays(
+  accountAgeDays: number | undefined | null,
+  contactCount?: number,
+): number {
+  if (typeof accountAgeDays !== "number" || !Number.isFinite(accountAgeDays) || accountAgeDays <= 0) {
+    return 0;
+  }
+  const days = Math.trunc(accountAgeDays);
+  if (days >= EPOCH_ARTIFACT_AGE_DAYS) {
+    return 0;
+  }
+  if (contactCount === 0 && days > 365 * 20) {
+    return 0;
+  }
+  return days;
+}
 
 // ---------- Presentation labels ----------
 //
@@ -279,12 +305,14 @@ export function deriveInviteStanding({
   let blocked_reason: string | null = null;
   if (!bypassed) {
     const required = vetting?.min_contacts_required ?? 5;
+    const ageDays = normalizeAccountAgeDays(vetting?.account_age_days, contactCount);
+    const ageOk = Boolean(vetting?.account_age_ok) && ageDays > MEMBER_MIN_ACCOUNT_AGE_DAYS;
     if (!vetting) {
       blocked_reason = "Verifying issuer standing…";
     } else if (is_flagged) {
       blocked_reason = `Issuer carries ${vetting.active_moderation_flags} active moderation flag(s).`;
-    } else if (!vetting.account_age_ok) {
-      blocked_reason = `Account must be older than ${MEMBER_MIN_ACCOUNT_AGE_DAYS} days before it can issue invites (currently ${vetting.account_age_days}d).`;
+    } else if (!ageOk) {
+      blocked_reason = `Account must be older than ${MEMBER_MIN_ACCOUNT_AGE_DAYS} days before it can issue invites (currently ${ageDays}d).`;
     } else if (!vetting.contacts_ok) {
       blocked_reason = `Issuer needs ${required} mutual contacts before it can issue invites (currently ${contactCount}).`;
     }

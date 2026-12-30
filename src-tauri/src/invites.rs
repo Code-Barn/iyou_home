@@ -526,6 +526,16 @@ pub fn genesis_bypass_reason(snapshot: &VettingSnapshot) -> Option<String> {
     None
 }
 
+/// Compute whole-day account age from `joined_unix` to `now`.
+/// When `joined_unix <= 0` (e.g. a brand-new account with 0 contacts), returns
+/// `0` instead of `now / 86_400` (~20817 days since Unix epoch).
+pub fn compute_account_age_days(joined_unix: i64, now: u64) -> i64 {
+    if joined_unix <= 0 {
+        return 0;
+    }
+    ((now as i64).saturating_sub(joined_unix) / 86_400).max(0)
+}
+
 /// Member vetting: account age > 14 days, ≥ `min_contacts_required` contacts,
 /// 0 flags.
 ///
@@ -545,7 +555,7 @@ pub fn member_eligible(snapshot: &VettingSnapshot, now: u64) -> Result<(), Strin
     if snapshot.is_genesis || snapshot.is_steward {
         return Ok(());
     }
-    let age_days = ((now as i64).saturating_sub(snapshot.joined_unix)) / 86_400;
+    let age_days = compute_account_age_days(snapshot.joined_unix, now);
     if age_days <= MEMBER_ACCOUNT_AGE_DAYS {
         return Err(format!(
             "Member vetting: account age {}d must exceed {}d before issuance",
@@ -927,14 +937,15 @@ pub fn find_active_steward_delegation_vc(
 
 /// Resolve whether `did` is the vault's root / Genesis (operator) identity.
 ///
-/// Check if a DID matches the enclave's primary Genesis identity (`profile_id == "primary"`).
+/// Matches any non-system-reserved Level 1 primary identity
+/// (`level == 1 && !is_system_reserved && (profile_id == "primary" || derivation_index == 0 || derivation_index == 1)`),
+/// so renamed primary profiles retain Genesis/Admin standing while Level 0
+/// anchors, retired primaries (`level == 2`), and Level 2+ burners remain excluded.
 pub fn is_genesis_identity_in_vault(vault: &crate::vault::VaultStore, did: &str) -> bool {
-    vault.profiles.iter().any(|p| {
-        p.did == did
-            && p.profile_id == crate::vault::DEFAULT_PERSONA_PROFILE_ID
-            && p.level == 1
-            && !p.is_system_reserved
-    })
+    vault
+        .profiles
+        .iter()
+        .any(|p| p.did == did && p.is_primary_l1())
 }
 
 /// Genesis is defined *structurally* — the DID must be a profile that actually
@@ -1112,19 +1123,16 @@ pub fn invites_connection(app: &AppHandle) -> Result<Connection, String> {
     invites_connection_at_path(&invites_db_path(app))
 }
 
-/// Auto-enroll the vault's primary Level 1 persona (`profile_id == "primary"`,
-/// `level == 1`, `!is_system_reserved`) as `admin` in `invites.db` inside
-/// `data_dir` so freshly bootstrapped or regenerated vaults immediately have
-/// unrestricted operator standing at `0` contacts and `0d` account age.
+/// Auto-enroll the vault's primary Level 1 persona (`level == 1`,
+/// `!is_system_reserved`, matching `profile_id == "primary"` or
+/// `derivation_index == 0` / `1`) as `admin` in `invites.db` inside
+/// `data_dir` so freshly bootstrapped, renamed, or regenerated vaults
+/// immediately have unrestricted operator standing at `0` contacts and `0d` age.
 pub fn enroll_primary_admin_at_dir(
     data_dir: &Path,
     vault: &crate::vault::VaultStore,
 ) -> Result<Option<String>, String> {
-    let Some(primary) = vault.profiles.iter().find(|p| {
-        p.profile_id == crate::vault::DEFAULT_PERSONA_PROFILE_ID
-            && p.level == 1
-            && !p.is_system_reserved
-    }) else {
+    let Some(primary) = vault.primary_admin_profile() else {
         return Ok(None);
     };
     let conn = invites_connection_at_path(&data_dir.join("invites.db"))?;
@@ -1695,7 +1703,7 @@ pub fn issuer_status(app: &AppHandle, did: &str) -> Result<IssuerStatus, String>
     };
 
     let quota_used_last_30d = quota_used_last_30d(&conn, did, now);
-    let age_days = (((now as i64).saturating_sub(snapshot.joined_unix)) / 86_400).max(0);
+    let age_days = compute_account_age_days(snapshot.joined_unix, now);
     let account_age_ok = age_days > MEMBER_ACCOUNT_AGE_DAYS;
     let contacts_ok = snapshot.contact_count >= snapshot.min_contacts_required;
     let flags_ok = snapshot.active_moderation_flags == 0;
@@ -3232,5 +3240,67 @@ mod tests {
         set_issuer_role_in_db(&conn, "did:key:z6MkFriend", InviteTier::Steward)
             .expect("steward role must succeed after migration");
         assert_eq!(resolve_issuer_role(&conn, "did:key:z6MkFriend"), InviteTier::Steward);
+    }
+
+    #[test]
+    fn renamed_primary_l1_profile_matches_genesis_and_enrolls_admin() {
+        let seed = [0x77u8; 32];
+        let mut profiles = crate::vault::initial_profiles(&seed);
+        // Simulate a renamed primary Level 1 persona at derivation_index 0 (non-reserved).
+        let renamed_did = profiles[1].did.clone();
+        profiles[1].profile_id = "operator_custom".to_string();
+        profiles[1].derivation_index = 0;
+        profiles[1].level = 1;
+        profiles[1].is_system_reserved = false;
+
+        let vault = crate::vault::VaultStore {
+            root_seed_base58: bs58::encode(seed).into_string(),
+            profiles,
+            sovereign_identities: vec![],
+            dependents: vec![],
+            roles: vec![],
+            businesses: vec![],
+            child_pods: vec![],
+        };
+
+        assert!(is_genesis_identity_in_vault(&vault, &renamed_did));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "iyou_renamed_primary_admin_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let enrolled = enroll_primary_admin_at_dir(&tmp_dir, &vault)
+            .expect("enroll renamed primary")
+            .expect("enrolled did");
+        assert_eq!(enrolled, renamed_did);
+
+        let conn = invites_connection_at_path(&tmp_dir.join("invites.db")).expect("open db");
+        assert_eq!(resolve_issuer_role(&conn, &renamed_did), InviteTier::Admin);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn zero_joined_unix_reports_zero_days_not_unix_epoch_age() {
+        let now = unix_now();
+        assert_eq!(compute_account_age_days(0, now), 0);
+        assert_eq!(compute_account_age_days(-100, now), 0);
+        assert_eq!(compute_account_age_days((now as i64) - 15 * 86_400, now), 15);
+
+        let no_contacts_member = VettingSnapshot {
+            joined_unix: 0,
+            contact_count: 0,
+            active_moderation_flags: 0,
+            min_contacts_required: MEMBER_MIN_CONTACTS,
+            is_genesis: false,
+            is_steward: false,
+        };
+        let err = member_eligible(&no_contacts_member, now).unwrap_err();
+        assert!(
+            err.contains("account age 0d must exceed 14d"),
+            "joined_unix == 0 must report 0d (not ~20817d): {}",
+            err
+        );
     }
 }
